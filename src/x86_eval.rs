@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     BinaryOp, Effect, EffectiveAddress, FlagRule, Location, SelectCondition, Value, X86BitUpdate,
-    X86Flag, X86Repeat, X86StringOp,
+    X86Flag, X86Repeat, X86RotateCarrySemantics, X86StringOp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,6 +136,9 @@ impl Machine {
                 (self.register(&slice.root) >> slice.low_bit) & mask(u16::from(slice.bits))
             }
             Location::Memory { address, bits } => self.load(self.address(address), *bits),
+            // A segment base is write-only in the IR; the evaluator that runs
+            // native profiles never reads one.
+            Location::SegmentBase { .. } => panic!("a segment base is not read"),
         }
     }
 
@@ -168,6 +171,7 @@ impl Machine {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { bits, .. } => *bits,
+                Location::SegmentBase { .. } => panic!("a segment base has no value width"),
             },
             Value::Constant { bits, .. }
             | Value::Address { bits, .. }
@@ -244,6 +248,7 @@ impl Machine {
                 let new = (old & !field) | ((value & mask(bits)) << slice.low_bit);
                 after.registers.insert(slice.root.as_str().to_owned(), new);
             }
+            Location::SegmentBase { .. } => panic!("a segment base is not written here"),
             Location::Memory { address, bits } => {
                 after.store(self.address(address), *bits, value);
             }
@@ -276,9 +281,15 @@ impl Machine {
                     self.flag_rule(*rule, *op, self.value(left), self.value(right), *bits);
             }
             Effect::X86FlagUpdate { flag, update } => {
+                // The status flags `packflags` packs besides DF are only
+                // tracked for real mode, and this harness runs native
+                // profiles only.
                 let target = match flag {
                     X86Flag::Carry => &mut after.flags.cf,
                     X86Flag::Direction => &mut after.flags.df,
+                    X86Flag::Interrupt | X86Flag::Trap | X86Flag::NestedTask => {
+                        panic!("the packed status flags are only modeled for real mode")
+                    }
                 };
                 *target = match update {
                     X86BitUpdate::Set => Some(true),
@@ -305,7 +316,12 @@ impl Machine {
                 count,
                 left,
                 bits,
+                semantics,
             } => {
+                assert!(
+                    *semantics != X86RotateCarrySemantics::Ghidra || matches!(*bits, 8 | 16),
+                    "Ghidra carry rotates are 8- or 16-bit only"
+                );
                 let old = self.read(destination);
                 let masked = self.value(count) & if *bits == 64 { 63 } else { 31 };
                 let steps = match bits {
@@ -315,24 +331,43 @@ impl Machine {
                 } as u32;
                 let width = u32::from(*bits) + 1;
                 let ring = (1u128 << width) - 1;
-                let old_carry = self.flags.cf.expect("defined carry");
-                let wide = u128::from(old) | (u128::from(old_carry) << bits);
-                let rotated = if steps == 0 {
-                    wide
-                } else if *left {
-                    ((wide << steps) | (wide >> (width - steps))) & ring
-                } else {
-                    ((wide >> steps) | (wide << (width - steps))) & ring
+                let zero = match semantics {
+                    X86RotateCarrySemantics::Masked => masked == 0,
+                    X86RotateCarrySemantics::Ghidra => steps == 0,
                 };
-                let new = rotated as u64 & mask(*bits);
-                let carry = (rotated >> bits) & 1 == 1;
-                self.update(after, destination, new);
-                if masked != 0 {
+                if zero {
+                    self.update(after, destination, old);
+                } else {
+                    let old_carry = self.flags.cf.expect("defined carry");
+                    let wide = u128::from(old) | (u128::from(old_carry) << bits);
+                    let rotated = if steps == 0 {
+                        wide
+                    } else if *left {
+                        ((wide << steps) | (wide >> (width - steps))) & ring
+                    } else {
+                        ((wide >> steps) | (wide << (width - steps))) & ring
+                    };
+                    let new = rotated as u64 & mask(*bits);
+                    let carry = (rotated >> bits) & 1 == 1;
+                    self.update(after, destination, new);
                     after.flags.cf = Some(carry);
-                    after.flags.of = match (masked, left) {
-                        (1, true) => Some(msb(new, *bits) != carry),
-                        (1, false) => Some(msb(old, *bits) != old_carry),
-                        _ => None,
+                    after.flags.of = match semantics {
+                        X86RotateCarrySemantics::Masked => match (masked, left) {
+                            (1, true) => Some(msb(new, *bits) != carry),
+                            (1, false) => Some(msb(old, *bits) != old_carry),
+                            _ => None,
+                        },
+                        X86RotateCarrySemantics::Ghidra => {
+                            if steps == 1 {
+                                Some(if *left {
+                                    msb(new, *bits) != carry
+                                } else {
+                                    msb(old, *bits) != old_carry
+                                })
+                            } else {
+                                after.flags.of
+                            }
+                        }
                     };
                 }
             }
@@ -354,7 +389,9 @@ impl Machine {
                         Location::Register { slice } => {
                             after.undefined.insert(slice.root.as_str().to_owned());
                         }
-                        Location::Memory { .. } => panic!("undefined memory is not evaluated"),
+                        Location::Memory { .. } | Location::SegmentBase { .. } => {
+                            panic!("undefined memory is not evaluated")
+                        }
                     }
                     after.flags = Flags {
                         df: self.flags.df,
@@ -406,6 +443,31 @@ impl Machine {
                         self.write(after, destination, old, false);
                     }
                 }
+            }
+            // `lockable.sinc:1228-1249`: one always-locked transaction. Both
+            // operands are read before either result commits.
+            Effect::X86Exchange {
+                address,
+                register,
+                bits,
+            } => {
+                let memory = Location::Memory {
+                    address: address.clone(),
+                    bits: *bits,
+                };
+                let old_memory = self.read(&memory);
+                let old_register = self.read(&Location::Register {
+                    slice: register.clone(),
+                });
+                self.write(after, &memory, old_register, false);
+                self.write(
+                    after,
+                    &Location::Register {
+                        slice: register.clone(),
+                    },
+                    old_memory,
+                    false,
+                );
             }
             Effect::X86CountBranch {
                 target,
@@ -582,6 +644,32 @@ impl Machine {
                 Flags {
                     cf: Some(carry),
                     of: (masked == 1).then_some(overflow),
+                    ..self.flags
+                }
+            }
+            FlagRule::X86RotatePreserveOf => {
+                let masked = right & if bits == 64 { 63 } else { 31 };
+                if masked == 0 {
+                    return self.flags;
+                }
+                let result = binary(op, left, right, bits);
+                let (carry, overflow) = match op {
+                    BinaryOp::RotateLeft => {
+                        (result & 1 == 1, msb(result, bits) != (result & 1 == 1))
+                    }
+                    BinaryOp::RotateRight => (
+                        msb(result, bits),
+                        msb(result, bits) != ((result >> (bits - 2)) & 1 == 1),
+                    ),
+                    other => panic!("rotate rule with {other:?}"),
+                };
+                Flags {
+                    cf: Some(carry),
+                    of: if masked == 1 {
+                        Some(overflow)
+                    } else {
+                        self.flags.of
+                    },
                     ..self.flags
                 }
             }

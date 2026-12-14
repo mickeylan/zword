@@ -324,7 +324,7 @@ fn spills_parameters(entry: &IrBlock, params: &[&str], schema: u32) -> bool {
             let read = |value: &Value| match value {
                 Value::Read { location } => match location.as_ref() {
                     Location::Register { slice } => Some(slice.root.to_string()),
-                    Location::Memory { .. } => None,
+                    Location::Memory { .. } | Location::SegmentBase { .. } => None,
                 },
                 _ => None,
             };

@@ -22,10 +22,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::analysis::AnalysisStatus;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode, Aarch64VectorFloatOp,
-    Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule,
-    FunctionIr, InstructionIr, IrBlock, LiftStatus, Location, RegisterSlice, SelectCondition,
-    Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, aarch64_vector_index,
-    r5900_gpr_slice, supports_schema,
+    Arm32Condition, BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress,
+    EffectiveAddressParts, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
+    RegisterSlice, SelectCondition, Value, X86BitUpdate, X86PortOp, X86Repeat, X86StringOp,
+    X86SystemOp, aarch64_vector_index, r5900_gpr_slice, supports_schema,
 };
 use crate::ssa::Variable;
 
@@ -777,6 +777,7 @@ fn var_type(variable: &Variable) -> (u16, Class) {
         Variable::Flags | Variable::Nzcv => (0, Class::Flags),
         Variable::Memory => (0, Class::Mem),
         Variable::DirectionFlag => (1, Class::Int),
+        Variable::X86ControlFlag { .. } => (1, Class::Int),
     }
 }
 
@@ -823,6 +824,8 @@ fn direct_value_bits(value: &Value) -> Option<u16> {
         Value::Read { location } => match location.as_ref() {
             Location::Register { slice } => Some(u16::from(slice.bits)),
             Location::Memory { bits, .. } => Some(*bits),
+            // Write-only: a segment base is never the value of an expression.
+            Location::SegmentBase { .. } => None,
         },
         _ => None,
     }
@@ -897,6 +900,7 @@ impl<S: Sink> Lower<'_, S> {
         right: &Value,
         bits: u16,
         fallback: u8,
+        schema_version: u32,
     ) -> Result<(), Stop> {
         if !matches!(bits, 32 | 64)
             || code >= 16
@@ -909,7 +913,7 @@ impl<S: Sink> Lower<'_, S> {
         let Some((fixed_op, fixed_a, fixed_b)) =
             constant_nzcv(fallback, bits).filter(|_| code < 14)
         else {
-            return self.intrinsic_effect(effect);
+            return self.intrinsic_effect(effect, schema_version);
         };
         let rule = |op| match op {
             BinaryOp::Add => FlagRule::Aarch64Add,
@@ -1338,6 +1342,115 @@ impl<S: Sink> Lower<'_, S> {
         self.sink.defer_store(self.effect_index, address, value)
     }
 
+    fn enter_address(
+        &mut self,
+        segment: &str,
+        base: RegisterSlice,
+        displacement: i64,
+    ) -> Result<Val, Stop> {
+        self.address(&EffectiveAddress::from(EffectiveAddressParts {
+            segment: Some(segment.to_owned()),
+            linear_bits: Some(32),
+            base: Some(base),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement,
+            address_bits: 16,
+            absolute: None,
+        }))
+    }
+
+    fn enter_store(&mut self, memory: Val, address: Val, value: Val) -> Result<Val, Stop> {
+        self.sink.emit(
+            Op::Store {
+                mem_in: memory.id,
+                addr: address.id,
+                v: value.id,
+            },
+            0,
+            Class::Mem,
+            Basis::Derived,
+        )
+    }
+
+    fn enter_load(&mut self, memory: Val, address: Val) -> Result<Val, Stop> {
+        self.sink.emit(
+            Op::Load {
+                mem: memory.id,
+                addr: address.id,
+            },
+            16,
+            Class::Int,
+            Basis::Derived,
+        )
+    }
+
+    /// `ia.sinc:3406`/`:3412`/`:3447`: a deferred store list cannot express
+    /// the generic copy loop's read-after-write order, so this emits an
+    /// explicit memory chain and one final memory definition. BP and SP are
+    /// final 16-bit views of their roots.
+    fn x86_enter(
+        &mut self,
+        allocation: u16,
+        frames: u8,
+        source_segment: Option<&str>,
+    ) -> Result<(), Stop> {
+        let (copies, pushes_frame_word) = crate::ir::x86_enter_shape(frames);
+        if copies > 0 && !pushes_frame_word {
+            return Err(Stop::Malformed);
+        }
+        let source_segment = source_segment.unwrap_or("ds");
+        if !matches!(source_segment, "ds" | "cs" | "ss" | "es") {
+            return Err(Stop::Malformed);
+        }
+        let sp_slice = RegisterSlice {
+            root: "esp".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let bp_slice = RegisterSlice {
+            root: "ebp".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let entry_sp = self.read_slice(&sp_slice)?;
+        let entry_bp = self.read_slice(&bp_slice)?;
+        let entry_sp = self.fit(entry_sp, 16)?;
+        let entry_bp = self.fit(entry_bp, 16)?;
+        let (memory_var, mut memory) = self.memory()?;
+        let two = self.sink.constant(2, 16)?;
+        let frame_temp = self.binary(BinaryOp::Subtract, entry_sp, two)?;
+        let address = self.enter_address("ss", sp_slice.clone(), -2)?;
+        memory = self.enter_store(memory, address, entry_bp)?;
+        for copy in 1..=i64::from(copies) {
+            let source =
+                self.enter_address(source_segment, bp_slice.clone(), copy.wrapping_mul(-2))?;
+            let value = self.enter_load(memory, source)?;
+            let destination =
+                self.enter_address("ss", sp_slice.clone(), -(2 + copy.wrapping_mul(2)))?;
+            memory = self.enter_store(memory, destination, value)?;
+        }
+        if pushes_frame_word {
+            let destination = self.enter_address(
+                "ss",
+                sp_slice.clone(),
+                -(4 + i64::from(crate::ir::x86_enter_frame_words(frames)) * 2),
+            )?;
+            memory = self.enter_store(memory, destination, frame_temp)?;
+        }
+        let pushed = 2
+            + u128::from(crate::ir::x86_enter_frame_words(frames)) * 2
+            + u128::from(pushes_frame_word) * 2;
+        let pushed = self.sink.constant(pushed, 16)?;
+        let after_pushes = self.binary(BinaryOp::Subtract, entry_sp, pushed)?;
+        let allocation = self.sink.constant(u128::from(allocation), 16)?;
+        let final_sp = self.binary(BinaryOp::Subtract, after_pushes, allocation)?;
+        self.sink.write(memory_var, memory)?;
+        self.write_slice(&bp_slice, frame_temp, false)?;
+        self.write_slice(&sp_slice, final_sp, false)
+    }
+
     fn condition(&mut self, condition: &SelectCondition) -> Result<Val, Stop> {
         let (cc, variable) = match condition {
             SelectCondition::X86 { code } => (
@@ -1440,6 +1553,15 @@ impl<S: Sink> Lower<'_, S> {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => self.read_slice(slice),
                 Location::Memory { address, bits } => self.load(address, *bits),
+                // `MOV Rmr16,Sreg` (ia.sinc:4012) reads the definition the
+                // matching move wrote.
+                Location::SegmentBase { segment } => {
+                    let variable = Variable::SegmentBase {
+                        segment: segment.clone(),
+                    };
+                    let var = self.sink.var(&variable)?;
+                    self.sink.read(var)
+                }
             },
             Value::Constant { value, bits } => {
                 if !(1..=128).contains(bits) {
@@ -1746,7 +1868,11 @@ impl<S: Sink> Lower<'_, S> {
         let right = if right.bits > bits
             && matches!(
                 rule,
-                FlagRule::X86Shift | FlagRule::X86Rotate | FlagRule::X86Bextr | FlagRule::X86Bzhi
+                FlagRule::X86Shift
+                    | FlagRule::X86Rotate
+                    | FlagRule::X86RotatePreserveOf
+                    | FlagRule::X86Bextr
+                    | FlagRule::X86Bzhi
             ) {
             right
         } else {
@@ -1921,7 +2047,7 @@ impl<S: Sink> Lower<'_, S> {
     /// authentication the instruction performs, as an intrinsic whose
     /// result is the authenticated pointer. The register itself keeps its
     /// value; the transfer of the same instruction continues to the result.
-    fn authenticated_target(&mut self, effect: &Effect) -> Result<bool, Stop> {
+    fn authenticated_target(&mut self, effect: &Effect, schema_version: u32) -> Result<bool, Stop> {
         let Effect::Aarch64PointerAuth {
             op: Aarch64PacOp::Authenticate,
             key,
@@ -1950,7 +2076,7 @@ impl<S: Sink> Lower<'_, S> {
             modifier2: modifier2.clone(),
             destination: Some(slice.clone()),
         };
-        let (reads, writes) = effect_access(&checked)?;
+        let (reads, writes) = effect_access(&checked, schema_version)?;
         let retained_reads = if S::KEEPS_INTRINSICS { reads.len() } else { 0 };
         let mut read_vars = Vec::with_capacity(retained_reads);
         let mut args = Vec::with_capacity(retained_reads);
@@ -2120,7 +2246,13 @@ impl<S: Sink> Lower<'_, S> {
                 zero_flag,
                 ..
             } => {
-                if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64)
+                // Real-mode `JCXZ`/`LOOP` use the 16-bit slice of the same
+                // counter, whose root is `ecx` in this IR.
+                let real_mode = counter.root == "ecx" && counter.bits == 16;
+                if !real_mode
+                    && (counter.root != "rcx"
+                        || counter.low_bit != 0
+                        || !matches!(counter.bits, 32 | 64))
                 {
                     return Err(Stop::Malformed);
                 }
@@ -2176,8 +2308,8 @@ impl<S: Sink> Lower<'_, S> {
     }
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
-    fn intrinsic_effect(&mut self, effect: &Effect) -> Result<(), Stop> {
-        let (reads, writes) = effect_access(effect)?;
+    fn intrinsic_effect(&mut self, effect: &Effect, schema_version: u32) -> Result<(), Stop> {
+        let (reads, writes) = effect_access(effect, schema_version)?;
         let retained_reads = if S::KEEPS_INTRINSICS { reads.len() } else { 0 };
         let mut read_vars = Vec::with_capacity(retained_reads);
         let mut args = Vec::with_capacity(retained_reads);
@@ -2206,6 +2338,7 @@ impl<S: Sink> Lower<'_, S> {
                     | X86SystemOp::Halt
             } | Effect::Aarch64System { .. }
                 | Effect::Arm32System { .. }
+                | Effect::X86Exchange { .. }
         );
         let name = self.sink.intrinsic(|| IntrinsicDef::Effect {
             effect: Box::new(effect.clone()),
@@ -2253,16 +2386,20 @@ impl<S: Sink> Lower<'_, S> {
         index: &Value,
         update: X86BitUpdate,
         bits: u16,
+        schema_version: u32,
     ) -> Result<(), Stop> {
         if !matches!(bits, 16 | 32 | 64) {
             return Err(Stop::Malformed);
         }
-        self.intrinsic_effect(&Effect::X86BitTest {
-            target: target.clone(),
-            index: index.clone(),
-            update: None,
-            bits,
-        })?;
+        self.intrinsic_effect(
+            &Effect::X86BitTest {
+                target: target.clone(),
+                index: index.clone(),
+                update: None,
+                bits,
+            },
+            schema_version,
+        )?;
         let old = match target {
             Location::Register { slice } => {
                 if u16::from(slice.bits) != bits {
@@ -2270,6 +2407,7 @@ impl<S: Sink> Lower<'_, S> {
                 }
                 self.read_slice(slice)?
             }
+            Location::SegmentBase { .. } => return Err(Stop::Malformed),
             Location::Memory {
                 address,
                 bits: width,
@@ -2302,6 +2440,9 @@ impl<S: Sink> Lower<'_, S> {
                 let address = self.address(address)?;
                 self.store(address, new)
             }
+            // A bit test updates its destination in place; a segment base has
+            // no such update form.
+            Location::SegmentBase { .. } => Err(Stop::Malformed),
         }
     }
 
@@ -2312,7 +2453,7 @@ impl<S: Sink> Lower<'_, S> {
         schema_version: u32,
     ) -> Result<(), Stop> {
         self.nodes = 0;
-        if self.control(effect, values)? || self.authenticated_target(effect)? {
+        if self.control(effect, values)? || self.authenticated_target(effect, schema_version)? {
             return Ok(());
         }
         match effect {
@@ -2360,6 +2501,19 @@ impl<S: Sink> Lower<'_, S> {
                         let value = self.fit(value, *bits)?;
                         let address = self.address(address)?;
                         self.store(address, value)
+                    }
+                    // `MOV Sreg,Rmr16` (ia.sinc): the base is the selector
+                    // shifted left four, which is this tree's segment base.
+                    Location::SegmentBase { segment } => {
+                        if schema_version < crate::ir::X86_16_SEGMENT_IR_SCHEMA_VERSION {
+                            return Err(Stop::Malformed);
+                        }
+                        let variable = Variable::SegmentBase {
+                            segment: segment.clone(),
+                        };
+                        let var = self.sink.var(&variable)?;
+                        let value = self.fit(value, 64)?;
+                        self.sink.write(var, value)
                     }
                 }
             }
@@ -2468,7 +2622,7 @@ impl<S: Sink> Lower<'_, S> {
                 index,
                 update: Some(update),
                 bits,
-            } => self.bit_test_update(target, index, *update, *bits),
+            } => self.bit_test_update(target, index, *update, *bits, schema_version),
             Effect::Aarch64CompareAndSwap {
                 compare,
                 value,
@@ -2483,8 +2637,29 @@ impl<S: Sink> Lower<'_, S> {
                 if self.compare_exchange(destination, source, *bits)? {
                     Ok(())
                 } else {
-                    self.intrinsic_effect(effect)
+                    self.intrinsic_effect(effect, schema_version)
                 }
+            }
+            Effect::X86Exchange {
+                address,
+                register,
+                bits,
+            } => {
+                if schema_version < crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION {
+                    return Err(Stop::Malformed);
+                }
+                if !matches!(bits, 8 | 16) || u16::from(register.bits) != *bits {
+                    return Err(Stop::Malformed);
+                }
+                let _ = (address, register);
+                self.intrinsic_effect(effect, schema_version)
+            }
+            Effect::X86EnterFrame {
+                allocation,
+                frames,
+                source_segment,
+            } if schema_version >= crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION => {
+                self.x86_enter(*allocation, *frames, source_segment.as_deref())
             }
             Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. } => {
                 let memory = match effect {
@@ -2508,9 +2683,16 @@ impl<S: Sink> Lower<'_, S> {
                 right,
                 bits,
                 fallback,
-            } if self.ccmp_flags => {
-                self.conditional_compare(effect, *code, *op, left, right, *bits, *fallback)
-            }
+            } if self.ccmp_flags => self.conditional_compare(
+                effect,
+                *code,
+                *op,
+                left,
+                right,
+                *bits,
+                *fallback,
+                schema_version,
+            ),
             Effect::Arm32Float {
                 op,
                 bits,
@@ -2525,7 +2707,7 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
-            _ => self.intrinsic_effect(effect),
+            _ => self.intrinsic_effect(effect, schema_version),
         }
     }
 
@@ -2672,6 +2854,9 @@ fn location_variable(location: &Location, reads: &mut BTreeSet<Variable>) -> Var
             address_reads(address, reads);
             Variable::Memory
         }
+        Location::SegmentBase { segment } => Variable::SegmentBase {
+            segment: segment.clone(),
+        },
     }
 }
 
@@ -2875,14 +3060,93 @@ pub(crate) fn x86_float_valid(
     widths && integer && register
 }
 
-fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
+/// The shape [`Effect::X86WideMultiplySlices`] and
+/// [`Effect::X86DivideSlices`] document: a 16-bit accumulator slice at bit 0,
+/// and for a 16-bit operand a 16-bit high half and nothing for an 8-bit one.
+/// Shared with `ssa::effect_access` so both gates accept exactly the same
+/// effects.
+pub(crate) fn real_mode_wide_slices(
+    bits: u16,
+    accumulator: &RegisterSlice,
+    high: Option<&RegisterSlice>,
+) -> bool {
+    let word = |slice: &RegisterSlice| slice.low_bit == 0 && u16::from(slice.bits) == 16;
+    matches!(bits, 8 | 16)
+        && word(accumulator)
+        && high.is_some() == (bits == 16)
+        && high.is_none_or(word)
+}
+
+/// The registers [`Effect::X86StringReal`] names: the 16-bit `SI`, `DI`,
+/// `CX` and `AX` slices of the same roots every other real-mode instruction
+/// uses. Shared with `ssa::effect_access` so both gates agree.
+pub(crate) fn real_mode_string_slices() -> [RegisterSlice; 4] {
+    ["esi", "edi", "ecx", "eax"].map(|root| RegisterSlice {
+        root: root.into(),
+        low_bit: 0,
+        bits: 16,
+    })
+}
+
+/// Ghidra's dseSI/eseDI segment dependencies. Before schema 101 the
+/// omitted dependencies are frozen for replay; new schemas state both bases.
+/// Callers validate explicit source overrides before using this selector.
+pub(crate) fn real_mode_string_segments(
+    op: X86StringOp,
+    source: Option<&str>,
+    schema: u32,
+) -> [Option<&str>; 2] {
+    if schema < crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION {
+        return [None, None];
+    }
+    [
+        op.reads_source_index().then_some(source.unwrap_or("ds")),
+        op.reads_destination_index().then_some("es"),
+    ]
+}
+
+/// The index and segment base [`Effect::X86PortString`] iterates: `ES:DI` for
+/// the port read (`ia.sinc:1458` `eseDI1`) and `DS:SI` for the port write
+/// (`ia.sinc:1454` `dseSI1`). Shared with `ssa::effect_access`, the evaluator
+/// and the renderer so all four name the same register.
+pub(crate) fn real_mode_port_slices(op: X86PortOp) -> (RegisterSlice, &'static str) {
+    let [source, destination, ..] = real_mode_string_slices();
+    match op {
+        X86PortOp::In => (destination, "es"),
+        X86PortOp::Out => (source, "ds"),
+    }
+}
+
+fn effect_access(
+    effect: &Effect,
+    schema_version: u32,
+) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
     let mut reads = BTreeSet::new();
     let mut writes = Vec::new();
     let width_matches = |location: &Location, bits: u16| match location {
         Location::Register { slice } => u16::from(slice.bits) == bits,
         Location::Memory { bits: width, .. } => *width == bits,
+        // A segment base is written through its own arm of `Effect::Write`.
+        Location::SegmentBase { .. } => false,
     };
     match effect {
+        Effect::X86Exchange {
+            address,
+            register: slice,
+            bits,
+        } => {
+            if schema_version < crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+                || !matches!(bits, 8 | 16)
+                || u16::from(slice.bits) != *bits
+            {
+                return Err(Stop::Malformed);
+            }
+            address_reads(address, &mut reads);
+            reads.insert(Variable::Memory);
+            reads.insert(register(&slice.root));
+            writes.push(Variable::Memory);
+            writes.push(register(&slice.root));
+        }
         Effect::SpuLocalStoreQuadword {
             address,
             lanes,
@@ -2921,6 +3185,25 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if *bits != 8 {
                 reads.insert(register("rdx"));
                 writes.push(register("rdx"));
+            }
+            writes.push(Variable::Flags);
+        }
+        Effect::X86DivideSlices {
+            divisor,
+            bits,
+            accumulator,
+            high,
+            ..
+        } => {
+            if !real_mode_wide_slices(*bits, accumulator, high.as_ref()) {
+                return Err(Stop::Malformed);
+            }
+            value_reads([divisor], &mut reads)?;
+            reads.insert(register(&accumulator.root));
+            writes.push(register(&accumulator.root));
+            if let Some(high) = high {
+                reads.insert(register(&high.root));
+                writes.push(register(&high.root));
             }
             writes.push(Variable::Flags);
         }
@@ -2989,6 +3272,24 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
                     reads.insert(register("rdx"));
                 }
                 writes.push(register("rdx"));
+            }
+            writes.push(Variable::Flags);
+        }
+        Effect::X86WideMultiplySlices {
+            multiplier,
+            bits,
+            accumulator,
+            high,
+            ..
+        } => {
+            if !real_mode_wide_slices(*bits, accumulator, high.as_ref()) {
+                return Err(Stop::Malformed);
+            }
+            value_reads([multiplier], &mut reads)?;
+            reads.insert(register(&accumulator.root));
+            writes.push(register(&accumulator.root));
+            if let Some(high) = high {
+                writes.push(register(&high.root));
             }
             writes.push(Variable::Flags);
         }
@@ -3190,10 +3491,7 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             writes.push(register("fpsr"));
         }
         Effect::X86FlagUpdate { flag, .. } => {
-            let variable = match flag {
-                X86Flag::Carry => Variable::Flags,
-                X86Flag::Direction => Variable::DirectionFlag,
-            };
+            let variable = crate::ssa::x86_flag_variable(*flag);
             reads.insert(variable.clone());
             writes.push(variable);
         }
@@ -3202,13 +3500,95 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(register("rax"));
             writes.push(register("rax"));
         }
+        // `ia.sinc:3798` for real mode: `AH` is the high byte of the tracked
+        // 16-bit accumulator, so the call keeps the rest of the root.
+        Effect::X86LoadAhReal { destination } => {
+            if destination.bits != 8 {
+                return Err(Stop::Malformed);
+            }
+            reads.insert(Variable::Flags);
+            reads.insert(register(&destination.root));
+            writes.push(register(&destination.root));
+        }
+        // `ia.sinc:3406`/`:3412`/`:3447`: one memory output, plus final BP
+        // and SP.
+        Effect::X86EnterFrame {
+            frames,
+            source_segment,
+            ..
+        } => {
+            let (copies, pushes_frame_word) = crate::ir::x86_enter_shape(*frames);
+            let valid_segment = source_segment
+                .as_deref()
+                .is_none_or(|segment| matches!(segment, "cs" | "ss" | "es"));
+            if schema_version < crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION
+                || !valid_segment
+                || (copies > 0 && !pushes_frame_word)
+            {
+                return Err(Stop::Malformed);
+            }
+            reads.insert(Variable::SegmentBase {
+                segment: "ss".into(),
+            });
+            if copies > 0 {
+                reads.insert(Variable::SegmentBase {
+                    segment: source_segment.as_deref().unwrap_or("ds").into(),
+                });
+            }
+            reads.insert(register("esp"));
+            reads.insert(register("ebp"));
+            reads.insert(Variable::Memory);
+            writes.extend([Variable::Memory, register("ebp"), register("esp")]);
+        }
+        // `ia.sinc:4446` `:PUSHF { packflags(flags); push22(flags); }`.
+        Effect::X86PushFlags { address } => {
+            address_reads(address, &mut reads);
+            reads.insert(Variable::Flags);
+            reads.insert(Variable::DirectionFlag);
+            reads.extend(
+                crate::ir::X86ControlFlag::ALL
+                    .into_iter()
+                    .map(|flag| Variable::X86ControlFlag { flag }),
+            );
+            reads.insert(Variable::Memory);
+            writes.push(Variable::Memory);
+        }
+        // `ia.sinc:4357` `:POPF { pop22(flags); unpackflags(flags); }`.
+        Effect::X86PopFlags { address } => {
+            address_reads(address, &mut reads);
+            reads.insert(Variable::Memory);
+            writes.push(Variable::Memory);
+            writes.push(Variable::Flags);
+            writes.push(Variable::DirectionFlag);
+            writes.extend(
+                crate::ir::X86ControlFlag::ALL
+                    .into_iter()
+                    .map(|flag| Variable::X86ControlFlag { flag }),
+            );
+        }
+        // The decimal-adjust rules update the real-mode `AX` low word of the
+        // `eax` root and some or all of the status flags.
+        Effect::X86DecimalAdjust { op, immediate } => {
+            if op.has_immediate() != immediate.is_some() {
+                return Err(Stop::Malformed);
+            }
+            let root = register("eax");
+            reads.insert(root.clone());
+            reads.insert(Variable::Flags);
+            writes.extend([root, Variable::Flags]);
+        }
         Effect::X86RotateCarry {
             destination,
             count,
             bits,
+            semantics,
             ..
         } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) || !width_matches(destination, *bits) {
+            if !matches!(bits, 8 | 16 | 32 | 64)
+                || (*semantics == crate::ir::X86RotateCarrySemantics::Ghidra
+                    && !matches!(bits, 8 | 16))
+                || !width_matches(destination, *bits)
+            {
                 return Err(Stop::Malformed);
             }
             value_reads([count], &mut reads)?;
@@ -3287,6 +3667,109 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             if op.compares() {
                 writes.push(Variable::Flags);
+            }
+        }
+        Effect::X86StringReal {
+            op,
+            element_bits,
+            repeat,
+            source_segment,
+        } => {
+            if !matches!(element_bits, 8 | 16) || !repeat.valid_for(*op) {
+                return Err(Stop::Malformed);
+            }
+            // Validate seg16 before selecting schema-versioned dependencies.
+            if let Some(segment) = source_segment {
+                if schema_version < crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION
+                    || !op.reads_source_index()
+                    || !matches!(segment.as_str(), "cs" | "ss" | "ds" | "es")
+                {
+                    return Err(Stop::Malformed);
+                }
+            }
+            for segment in real_mode_string_segments(*op, source_segment.as_deref(), schema_version)
+                .into_iter()
+                .flatten()
+            {
+                reads.insert(Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                });
+            }
+            let [source, destination, count, accumulator] = real_mode_string_slices();
+            reads.insert(Variable::DirectionFlag);
+            if op.compares() {
+                reads.insert(Variable::Flags);
+            }
+            reads.insert(Variable::Memory);
+            if op.reads_source_index() {
+                reads.insert(register(&source.root));
+                writes.push(register(&source.root));
+            }
+            if op.reads_destination_index() {
+                reads.insert(register(&destination.root));
+                writes.push(register(&destination.root));
+            }
+            if *repeat != X86Repeat::None {
+                reads.insert(register(&count.root));
+                writes.push(register(&count.root));
+            }
+            if *op == X86StringOp::Load {
+                reads.insert(register(&accumulator.root));
+                writes.push(register(&accumulator.root));
+            } else if op.reads_accumulator() {
+                reads.insert(register(&accumulator.root));
+            }
+            if op.writes_memory() {
+                writes.push(Variable::Memory);
+            }
+            if op.compares() {
+                writes.push(Variable::Flags);
+            }
+        }
+        // `ia.sinc:3672` `:IN AL, imm8 … { AL = in(tmp); }`.
+        Effect::X86PortIn {
+            port,
+            destination,
+            bits,
+        } => {
+            if u16::from(destination.bits) != *bits || !matches!(bits, 8 | 16 | 32) {
+                return Err(Stop::Malformed);
+            }
+            value_reads([port], &mut reads)?;
+            reads.insert(register(&destination.root));
+            writes.push(register(&destination.root));
+        }
+        // `ia.sinc:4291` `:OUT imm8,AL … { out(tmp,AL); }`.
+        Effect::X86PortOut { port, source, bits } => {
+            if u16::from(source.bits) != *bits || !matches!(bits, 8 | 16 | 32) {
+                return Err(Stop::Malformed);
+            }
+            value_reads([port], &mut reads)?;
+            reads.insert(register(&source.root));
+        }
+        // `ia.sinc:3696`/`4298`, the `INS`/`OUTS` string forms.
+        Effect::X86PortString {
+            op,
+            element_bits,
+            repeat,
+        } => {
+            if !matches!(element_bits, 8 | 16) || !op.valid_repeat(*repeat) {
+                return Err(Stop::Malformed);
+            }
+            let (index, _) = real_mode_port_slices(*op);
+            reads.insert(Variable::DirectionFlag);
+            reads.insert(register(&index.root));
+            writes.push(register(&index.root));
+            if *repeat != X86Repeat::None {
+                let [_, _, count, _] = real_mode_string_slices();
+                reads.insert(register(&count.root));
+                writes.push(register(&count.root));
+            }
+            if op.writes_memory() {
+                reads.insert(Variable::Memory);
+                writes.push(Variable::Memory);
+            } else {
+                reads.insert(Variable::Memory);
             }
         }
         Effect::X86System { op } => match op {

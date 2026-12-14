@@ -13,10 +13,11 @@ use iced_x86::{
 
 use super::{
     BinaryOp, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule, LiftStatus, Location,
-    RegisterSlice, SelectCondition, Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp,
-    X86SystemOp, binary, binary_constant, effective_address_with_absolute, is_near_branch,
-    lift_control_flow, lift_sequential, location_bits, operand_immediate, operand_location_with,
-    read, register_slice, unsupported, x86_integer_bits, zero_extends,
+    RegisterSlice, SelectCondition, Value, X86BitUpdate, X86Flag, X86Repeat,
+    X86RotateCarrySemantics, X86StringOp, X86SystemOp, binary, binary_constant,
+    effective_address_with_absolute, is_near_branch, lift_control_flow, lift_sequential,
+    location_bits, operand_immediate, operand_location_with, read, register_slice, unsupported,
+    x86_integer_bits, zero_extends,
 };
 
 /// The arithmetic flags, tracked together. x87 condition bits are excluded.
@@ -200,7 +201,7 @@ fn location(instruction: &Instruction, operand: u32) -> Option<Location> {
 fn register_location(instruction: &Instruction, operand: u32) -> Option<Location> {
     match location(instruction, operand)? {
         register @ Location::Register { .. } => Some(register),
-        Location::Memory { .. } => None,
+        Location::Memory { .. } | Location::SegmentBase { .. } => None,
     }
 }
 
@@ -511,6 +512,7 @@ fn lift_rotate_carry(instruction: &Instruction, left: bool) -> Option<Vec<Effect
         count,
         left,
         bits,
+        semantics: X86RotateCarrySemantics::Masked,
     }])
 }
 

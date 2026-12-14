@@ -737,6 +737,115 @@ pub const PE_I386_IMPORT_THUNKS_PROFILE: ProfileId = 84;
 /// pointer at entry (`local_8`) as on x86 and AArch64. Every other
 /// architecture lifts under schema 61 as under schema 60.
 pub const ARM32_INDIRECT_PROFILE: ProfileId = 85;
+/// Conservative DOS real-mode MOV and direct-transfer effects (schema 61).
+pub const X86_16_PROFILE: ProfileId = 86;
+/// DOS real-mode word stack transfers (schema 62).
+pub const X86_16_STACK_PROFILE: ProfileId = 87;
+/// DOS real-mode scalar arithmetic (schema 63).
+pub const X86_16_ALU_PROFILE: ProfileId = 88;
+/// DOS register exchange and CBW/CWD (schema 64).
+pub const X86_16_EXCHANGE_PROFILE: ProfileId = 89;
+/// DOS real-mode LEAVE word frame teardown (schema 65).
+pub const X86_16_LEAVE_PROFILE: ProfileId = 90;
+/// DOS explicit near-return targets and stack reads (schema 66).
+pub const X86_16_RETURN_PROFILE: ProfileId = 91;
+/// DOS real-mode MOVZX/MOVSX scalar extension (schema 67).
+pub const X86_16_EXTEND_PROFILE: ProfileId = 92;
+/// DOS real-mode LEA of a Mem16 operand, offset-only (schema 68).
+pub const X86_16_LEA_PROFILE: ProfileId = 93;
+/// DOS real-mode `MOV Sreg,Rmr16` segment-base write (schema 69).
+pub const X86_16_SEGMENT_PROFILE: ProfileId = 94;
+/// DOS real-mode `MOV Rmr16,Sreg` segment read (schema 70).
+pub const X86_16_SEGMENT_READ_PROFILE: ProfileId = 95;
+/// DOS real-mode `PUSH Sreg`/`POP Sreg` (schema 71).
+pub const X86_16_SEGMENT_STACK_PROFILE: ProfileId = 96;
+/// DOS real-mode `MOV Sreg,m16` (schema 72).
+pub const X86_16_SEGMENT_MEMORY_PROFILE: ProfileId = 97;
+/// DOS real-mode near `CALL` return-offset push (schema 73).
+pub const X86_16_CALL_PROFILE: ProfileId = 98;
+/// DOS real-mode `PUSHA`/`POPA` (schema 74).
+pub const X86_16_PUSH_ALL_PROFILE: ProfileId = 99;
+/// DOS real-mode `ENTER imm16,0` (schema 75).
+pub const X86_16_ENTER_PROFILE: ProfileId = 100;
+/// DOS real-mode CS-relative memory operands (schema 76).
+pub const X86_16_CS_MEMORY_PROFILE: ProfileId = 101;
+/// DOS real-mode shifts (schema 77).
+pub const X86_16_SHIFT_PROFILE: ProfileId = 102;
+/// DOS real-mode `INT imm8` (schema 78).
+pub const X86_16_INTERRUPT_PROFILE: ProfileId = 103;
+/// DOS real-mode counter branches (schema 79).
+pub const X86_16_COUNT_BRANCH_PROFILE: ProfileId = 104;
+/// DOS real-mode `IMUL` with an explicit destination (schema 80).
+pub const X86_16_IMUL_PROFILE: ProfileId = 105;
+/// DOS real-mode one-operand `MUL`/`IMUL` (schema 81).
+pub const X86_16_MUL_PROFILE: ProfileId = 106;
+/// DOS real-mode one-operand `DIV`/`IDIV` (schema 82).
+pub const X86_16_DIVIDE_PROFILE: ProfileId = 107;
+/// DOS real-mode string instructions (schema 83).
+pub const X86_16_STRING_PROFILE: ProfileId = 108;
+/// DOS real-mode `PUSHF`/`POPF` and the interrupt flag (schema 84).
+pub const X86_16_FLAGS_PROFILE: ProfileId = 109;
+
+/// DOS real-mode far returns (schema 85).
+pub const X86_16_FAR_RETURN_PROFILE: ProfileId = 110;
+
+/// DOS real-mode segment stores into memory (schema 86).
+pub const X86_16_SEGMENT_WRITE_PROFILE: ProfileId = 111;
+
+/// DOS real-mode indirect near calls (schema 87).
+pub const X86_16_INDIRECT_CALL_PROFILE: ProfileId = 112;
+
+/// DOS real-mode CS-relative arithmetic destinations (schema 88).
+pub const X86_16_CS_DESTINATION_PROFILE: ProfileId = 113;
+
+/// DOS real-mode far indirect calls (schema 89).
+pub const X86_16_FAR_CALL_PROFILE: ProfileId = 114;
+
+/// DOS real-mode far pointer loads (schema 90).
+pub const X86_16_FAR_LOAD_PROFILE: ProfileId = 115;
+
+/// DOS real-mode port I/O (schema 91).
+pub const X86_16_PORT_IO_PROFILE: ProfileId = 116;
+
+/// DOS real-mode `LAHF`/`SAHF` (schema 92).
+pub const X86_16_AH_FLAGS_PROFILE: ProfileId = 117;
+
+/// DOS real-mode nested `ENTER` frames (schema 93).
+pub const X86_16_ENTER_FRAMES_PROFILE: ProfileId = 118;
+
+/// DOS real-mode rotates and `XLAT` (schema 94).
+pub const X86_16_ROTATE_PROFILE: ProfileId = 119;
+
+/// DOS exact multi-bit `ROL`/`ROR` with Ghidra's preserved OF (schema 95).
+pub const X86_16_ROTATE_MULTI_PROFILE: ProfileId = 120;
+
+/// DOS decimal-adjust `DAA`/`DAS`/`AAA`/`AAS`/`AAM`/`AAD` (schema 96).
+pub const X86_16_DECIMAL_PROFILE: ProfileId = 121;
+
+/// DOS `IRET` and indirect near/far jumps (schema 97).
+pub const X86_16_IRET_JUMP_PROFILE: ProfileId = 122;
+
+/// DOS `WAIT` and Ghidra's `HLT` self-loop (schema 98).
+pub const X86_16_SYSTEM_PROFILE: ProfileId = 123;
+
+/// DOS multi-bit `RCL`/`RCR` with Ghidra's modulo-9/17 ring and preserved OF
+/// (schema 99).
+pub const X86_16_ROTATE_CARRY_PROFILE: ProfileId = 124;
+
+/// DOS contiguous far-pointer reads and direct far-jump CS state (schema 100).
+pub const X86_16_FAR_POINTER_PROFILE: ProfileId = 125;
+
+/// DOS source-segment overrides on `MOVS`/`CMPS`/`LODS` (schema 101).
+pub const X86_16_STRING_SEGMENT_PROFILE: ProfileId = 126;
+/// DOS flat `ENTER` stays exact. One-level and generic frame-copy forms
+/// are explicitly Opaque pending grouped/sequential memory support (schema 102).
+pub const X86_16_ENTER_FRAMES_OVERLAP_PROFILE: ProfileId = 127;
+/// The complete 16-bit-address `ENTER` family as one sequential stack effect,
+/// plus CS-relative ALU/segment sources (schema 103).
+pub const X86_16_ENTER_GROUPED_PROFILE: ProfileId = 128;
+/// The memory `XCHG` family as one locked transaction, and everything row
+/// 125 lifts (schema 104).
+pub const X86_16_MEMORY_EXCHANGE_PROFILE: ProfileId = 129;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -903,7 +1012,7 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = ARM32_INDIRECT_PROFILE;
+const LAST_TWIN_ROW: ProfileId = X86_16_MEMORY_EXCHANGE_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -1089,6 +1198,194 @@ static PE_I386_IMPORT_THUNKS: SemanticProfile = native_row(
     AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
 );
 
+static X86_16: SemanticProfile = native_row(X86_16_PROFILE, crate::ir::X86_16_IR_SCHEMA_VERSION);
+static X86_16_STACK: SemanticProfile = native_row(
+    X86_16_STACK_PROFILE,
+    crate::ir::X86_16_STACK_IR_SCHEMA_VERSION,
+);
+static X86_16_ALU: SemanticProfile =
+    native_row(X86_16_ALU_PROFILE, crate::ir::X86_16_ALU_IR_SCHEMA_VERSION);
+static X86_16_EXCHANGE: SemanticProfile = native_row(
+    X86_16_EXCHANGE_PROFILE,
+    crate::ir::X86_16_EXCHANGE_IR_SCHEMA_VERSION,
+);
+static X86_16_LEAVE: SemanticProfile = native_row(
+    X86_16_LEAVE_PROFILE,
+    crate::ir::X86_16_LEAVE_IR_SCHEMA_VERSION,
+);
+static X86_16_RETURN: SemanticProfile = native_row(
+    X86_16_RETURN_PROFILE,
+    crate::ir::X86_16_RETURN_IR_SCHEMA_VERSION,
+);
+static X86_16_EXTEND: SemanticProfile = native_row(
+    X86_16_EXTEND_PROFILE,
+    crate::ir::X86_16_EXTEND_IR_SCHEMA_VERSION,
+);
+static X86_16_LEA: SemanticProfile =
+    native_row(X86_16_LEA_PROFILE, crate::ir::X86_16_LEA_IR_SCHEMA_VERSION);
+static X86_16_SEGMENT: SemanticProfile = native_row(
+    X86_16_SEGMENT_PROFILE,
+    crate::ir::X86_16_SEGMENT_IR_SCHEMA_VERSION,
+);
+static X86_16_SEGMENT_READ: SemanticProfile = native_row(
+    X86_16_SEGMENT_READ_PROFILE,
+    crate::ir::X86_16_SEGMENT_READ_IR_SCHEMA_VERSION,
+);
+static X86_16_SEGMENT_STACK: SemanticProfile = native_row(
+    X86_16_SEGMENT_STACK_PROFILE,
+    crate::ir::X86_16_SEGMENT_STACK_IR_SCHEMA_VERSION,
+);
+static X86_16_SEGMENT_MEMORY: SemanticProfile = native_row(
+    X86_16_SEGMENT_MEMORY_PROFILE,
+    crate::ir::X86_16_SEGMENT_MEMORY_IR_SCHEMA_VERSION,
+);
+static X86_16_CALL: SemanticProfile = native_row(
+    X86_16_CALL_PROFILE,
+    crate::ir::X86_16_CALL_IR_SCHEMA_VERSION,
+);
+static X86_16_PUSH_ALL: SemanticProfile = native_row(
+    X86_16_PUSH_ALL_PROFILE,
+    crate::ir::X86_16_PUSH_ALL_IR_SCHEMA_VERSION,
+);
+static X86_16_ENTER: SemanticProfile = native_row(
+    X86_16_ENTER_PROFILE,
+    crate::ir::X86_16_ENTER_IR_SCHEMA_VERSION,
+);
+static X86_16_CS_MEMORY: SemanticProfile = native_row(
+    X86_16_CS_MEMORY_PROFILE,
+    crate::ir::X86_16_CS_MEMORY_IR_SCHEMA_VERSION,
+);
+static X86_16_SHIFT: SemanticProfile = native_row(
+    X86_16_SHIFT_PROFILE,
+    crate::ir::X86_16_SHIFT_IR_SCHEMA_VERSION,
+);
+static X86_16_INTERRUPT: SemanticProfile = native_row(
+    X86_16_INTERRUPT_PROFILE,
+    crate::ir::X86_16_INTERRUPT_IR_SCHEMA_VERSION,
+);
+static X86_16_COUNT_BRANCH: SemanticProfile = native_row(
+    X86_16_COUNT_BRANCH_PROFILE,
+    crate::ir::X86_16_COUNT_BRANCH_IR_SCHEMA_VERSION,
+);
+static X86_16_IMUL: SemanticProfile = native_row(
+    X86_16_IMUL_PROFILE,
+    crate::ir::X86_16_IMUL_IR_SCHEMA_VERSION,
+);
+static X86_16_MUL: SemanticProfile =
+    native_row(X86_16_MUL_PROFILE, crate::ir::X86_16_MUL_IR_SCHEMA_VERSION);
+static X86_16_DIVIDE: SemanticProfile = native_row(
+    X86_16_DIVIDE_PROFILE,
+    crate::ir::X86_16_DIVIDE_IR_SCHEMA_VERSION,
+);
+static X86_16_STRING: SemanticProfile = native_row(
+    X86_16_STRING_PROFILE,
+    crate::ir::X86_16_STRING_IR_SCHEMA_VERSION,
+);
+static X86_16_FLAGS: SemanticProfile = native_row(
+    X86_16_FLAGS_PROFILE,
+    crate::ir::X86_16_FLAGS_IR_SCHEMA_VERSION,
+);
+
+static X86_16_FAR_RETURN: SemanticProfile = native_row(
+    X86_16_FAR_RETURN_PROFILE,
+    crate::ir::X86_16_FAR_RETURN_IR_SCHEMA_VERSION,
+);
+
+static X86_16_SEGMENT_WRITE: SemanticProfile = native_row(
+    X86_16_SEGMENT_WRITE_PROFILE,
+    crate::ir::X86_16_SEGMENT_WRITE_IR_SCHEMA_VERSION,
+);
+
+static X86_16_INDIRECT_CALL: SemanticProfile = native_row(
+    X86_16_INDIRECT_CALL_PROFILE,
+    crate::ir::X86_16_INDIRECT_CALL_IR_SCHEMA_VERSION,
+);
+
+static X86_16_CS_DESTINATION: SemanticProfile = native_row(
+    X86_16_CS_DESTINATION_PROFILE,
+    crate::ir::X86_16_CS_DESTINATION_IR_SCHEMA_VERSION,
+);
+
+static X86_16_FAR_CALL: SemanticProfile = native_row(
+    X86_16_FAR_CALL_PROFILE,
+    crate::ir::X86_16_FAR_CALL_IR_SCHEMA_VERSION,
+);
+
+static X86_16_FAR_LOAD: SemanticProfile = native_row(
+    X86_16_FAR_LOAD_PROFILE,
+    crate::ir::X86_16_FAR_LOAD_IR_SCHEMA_VERSION,
+);
+
+static X86_16_PORT_IO: SemanticProfile = native_row(
+    X86_16_PORT_IO_PROFILE,
+    crate::ir::X86_16_PORT_IO_IR_SCHEMA_VERSION,
+);
+
+static X86_16_AH_FLAGS: SemanticProfile = native_row(
+    X86_16_AH_FLAGS_PROFILE,
+    crate::ir::X86_16_AH_FLAGS_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ENTER_FRAMES: SemanticProfile = native_row(
+    X86_16_ENTER_FRAMES_PROFILE,
+    crate::ir::X86_16_ENTER_FRAMES_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ROTATE: SemanticProfile = native_row(
+    X86_16_ROTATE_PROFILE,
+    crate::ir::X86_16_ROTATE_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ROTATE_MULTI: SemanticProfile = native_row(
+    X86_16_ROTATE_MULTI_PROFILE,
+    crate::ir::X86_16_ROTATE_MULTI_IR_SCHEMA_VERSION,
+);
+
+static X86_16_DECIMAL: SemanticProfile = native_row(
+    X86_16_DECIMAL_PROFILE,
+    crate::ir::X86_16_DECIMAL_IR_SCHEMA_VERSION,
+);
+
+static X86_16_IRET_JUMP: SemanticProfile = native_row(
+    X86_16_IRET_JUMP_PROFILE,
+    crate::ir::X86_16_IRET_JUMP_IR_SCHEMA_VERSION,
+);
+
+static X86_16_SYSTEM: SemanticProfile = native_row(
+    X86_16_SYSTEM_PROFILE,
+    crate::ir::X86_16_SYSTEM_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ROTATE_CARRY: SemanticProfile = native_row(
+    X86_16_ROTATE_CARRY_PROFILE,
+    crate::ir::X86_16_ROTATE_CARRY_IR_SCHEMA_VERSION,
+);
+
+static X86_16_FAR_POINTER: SemanticProfile = native_row(
+    X86_16_FAR_POINTER_PROFILE,
+    crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION,
+);
+
+static X86_16_STRING_SEGMENT: SemanticProfile = native_row(
+    X86_16_STRING_SEGMENT_PROFILE,
+    crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ENTER_FRAMES_OVERLAP: SemanticProfile = native_row(
+    X86_16_ENTER_FRAMES_OVERLAP_PROFILE,
+    crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION,
+);
+
+static X86_16_ENTER_GROUPED: SemanticProfile = native_row(
+    X86_16_ENTER_GROUPED_PROFILE,
+    crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION,
+);
+
+static X86_16_MEMORY_EXCHANGE: SemanticProfile = native_row(
+    X86_16_MEMORY_EXCHANGE_PROFILE,
+    crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
+);
+
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
 
@@ -1106,6 +1403,138 @@ const fn twin_base(index: usize) -> SemanticProfile {
     }
     if index == (SYSTEM_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return SYSTEM_FLOAT_VALUES;
+    }
+    if index == (X86_16_MEMORY_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_MEMORY_EXCHANGE;
+    }
+    if index == (X86_16_ENTER_GROUPED_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ENTER_GROUPED;
+    }
+    if index == (X86_16_ENTER_FRAMES_OVERLAP_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ENTER_FRAMES_OVERLAP;
+    }
+    if index == (X86_16_STRING_SEGMENT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_STRING_SEGMENT;
+    }
+    if index == (X86_16_FAR_POINTER_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_FAR_POINTER;
+    }
+    if index == (X86_16_ROTATE_CARRY_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ROTATE_CARRY;
+    }
+    if index == (X86_16_SYSTEM_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SYSTEM;
+    }
+    if index == (X86_16_IRET_JUMP_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_IRET_JUMP;
+    }
+    if index == (X86_16_DECIMAL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_DECIMAL;
+    }
+    if index == (X86_16_ROTATE_MULTI_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ROTATE_MULTI;
+    }
+    if index == (X86_16_ROTATE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ROTATE;
+    }
+    if index == (X86_16_ENTER_FRAMES_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ENTER_FRAMES;
+    }
+    if index == (X86_16_AH_FLAGS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_AH_FLAGS;
+    }
+    if index == (X86_16_PORT_IO_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_PORT_IO;
+    }
+    if index == (X86_16_FAR_LOAD_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_FAR_LOAD;
+    }
+    if index == (X86_16_FAR_CALL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_FAR_CALL;
+    }
+    if index == (X86_16_CS_DESTINATION_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_CS_DESTINATION;
+    }
+    if index == (X86_16_INDIRECT_CALL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_INDIRECT_CALL;
+    }
+    if index == (X86_16_SEGMENT_WRITE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_WRITE;
+    }
+    if index == (X86_16_FAR_RETURN_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_FAR_RETURN;
+    }
+    if index == (X86_16_FLAGS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_FLAGS;
+    }
+    if index == (X86_16_STRING_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_STRING;
+    }
+    if index == (X86_16_DIVIDE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_DIVIDE;
+    }
+    if index == (X86_16_MUL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_MUL;
+    }
+    if index == (X86_16_IMUL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_IMUL;
+    }
+    if index == (X86_16_COUNT_BRANCH_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_COUNT_BRANCH;
+    }
+    if index == (X86_16_INTERRUPT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_INTERRUPT;
+    }
+    if index == (X86_16_SHIFT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SHIFT;
+    }
+    if index == (X86_16_CS_MEMORY_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_CS_MEMORY;
+    }
+    if index == (X86_16_ENTER_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ENTER;
+    }
+    if index == (X86_16_PUSH_ALL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_PUSH_ALL;
+    }
+    if index == (X86_16_CALL_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_CALL;
+    }
+    if index == (X86_16_SEGMENT_MEMORY_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_MEMORY;
+    }
+    if index == (X86_16_SEGMENT_STACK_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_STACK;
+    }
+    if index == (X86_16_SEGMENT_READ_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT_READ;
+    }
+    if index == (X86_16_SEGMENT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SEGMENT;
+    }
+    if index == (X86_16_LEA_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LEA;
+    }
+    if index == (X86_16_EXTEND_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_EXTEND;
+    }
+    if index == (X86_16_RETURN_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_RETURN;
+    }
+    if index == (X86_16_LEAVE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LEAVE;
+    }
+    if index == (X86_16_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_EXCHANGE;
+    }
+    if index == (X86_16_ALU_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_ALU;
+    }
+    if index == (X86_16_STACK_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_STACK;
+    }
+    if index == (X86_16_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16;
     }
     if index == (AARCH64_PE_GAPS_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return AARCH64_PE_GAPS;
@@ -1173,7 +1602,7 @@ const fn twin_row(base: SemanticProfile, flags: ProfileId) -> SemanticProfile {
     row
 }
 
-/// Every combination of the twin offsets for each native row 36 to 75, in
+/// Every combination of the twin offsets for each native row with twins, in
 /// that order. Rows 69 to 75 have no system twin (69 is x86-only, 70 and
 /// 71 are system dispatchers already, 72 dispatches over 70, 73 over 72, 74
 /// over 73 and 75 over 74).
@@ -2004,6 +2433,14 @@ pub(crate) fn with_i386_abi(
 /// readability (IR schema 60).
 pub(crate) fn aarch64_pe_gaps() -> &'static SemanticProfile {
     &TWINS[0][(AARCH64_PE_GAPS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+}
+
+/// The newest 16-bit real-mode row (126, IR schema 104) for a sweep plan of a
+/// DOS executable. `profile::for_graph` still selects a DOS graph's row by
+/// its own schema, so this is the plan's identity, not a per-function
+/// override. Row 125 is selected explicitly by a v135 plan's frozen key.
+pub(crate) fn x86_16_real_mode() -> &'static SemanticProfile {
+    &TWINS[0][(X86_16_MEMORY_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Row 80 for a PE or ELF AArch64 graph whose selection is the plain native
@@ -3166,6 +3603,12 @@ pub(crate) fn for_graph(
         SYSTEM_FLOAT_VALUES_PROFILE => {
             let base = for_graph(pe_resource_calls(), graph);
             with_system_float_values(base, graph)
+        }
+        PE_RESOURCE_CALLS_PROFILE
+            if crate::dos::is_format(&graph.format)
+                && graph.architecture == crate::dos::ARCHITECTURE =>
+        {
+            &TWINS[0][(X86_16_MEMORY_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize]
         }
         PE_RESOURCE_CALLS_PROFILE => {
             let base = for_graph(x86_guard_dispatch(), graph);

@@ -151,7 +151,7 @@ pub fn x86_recipe(rule: FlagRule, cc: X86Cc) -> Option<Form> {
             O | No | B | Ae => return None,
             _ => Undefined,
         },
-        FlagRule::X86Rotate => match cc {
+        FlagRule::X86Rotate | FlagRule::X86RotatePreserveOf => match cc {
             E | Ne | S | Ns | P | Np => Previous,
             _ => return None,
         },
@@ -405,7 +405,10 @@ pub fn flag_recipe(rule: FlagRule, which: Flag) -> Option<Form> {
         (FlagRule::X86SignedMultiply, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => {
             Undefined
         }
-        (FlagRule::X86Rotate, Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust) => Previous,
+        (
+            FlagRule::X86Rotate | FlagRule::X86RotatePreserveOf,
+            Flag::Zero | Flag::Sign | Flag::Parity | Flag::Adjust,
+        ) => Previous,
         (FlagRule::X86StoreAh, Flag::Overflow) => Previous,
         (
             FlagRule::X86Andn

@@ -223,7 +223,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
                     let destination = Location::Register { slice };
                     let bits = u16::from(match &destination {
                         Location::Register { slice } => slice.bits,
-                        Location::Memory { .. } => return None,
+                        Location::Memory { .. } | Location::SegmentBase { .. } => return None,
                     });
                     let value = if bits > lane_bits {
                         Value::Extend {
@@ -261,7 +261,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
             let destination = Location::Register { slice };
             let bits = match &destination {
                 Location::Register { slice } => u16::from(slice.bits),
-                Location::Memory { .. } => return None,
+                Location::Memory { .. } | Location::SegmentBase { .. } => return None,
             };
             if !matches!(bits, 32 | 64) {
                 return None;

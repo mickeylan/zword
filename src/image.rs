@@ -26,6 +26,7 @@ use crate::{
     arm32::{ArmLocation, ArmMode},
     artifact::{self, FatSlice},
     cell_decode::CellIsa,
+    dos,
     dyld_cache::{self, DyldCacheBacking, DyldCacheStatus},
     dyld_sparse::SparseSource,
     go_pclntab,
@@ -350,6 +351,11 @@ pub struct Image {
     high_vm_segments: BTreeSet<usize>,
     fileset_header: Option<FilesetHeader>,
     dyld: Option<DyldImage>,
+    /// The segment relocations of a DOS load module, applied to the bytes an
+    /// analysis reads. Ghidra patches memory with each fixed-up segment and
+    /// leaves its `FileBytes` pristine; this reader keeps the file as its
+    /// source and applies the same writes when it reads.
+    dos_relocations: Vec<dos::RelocationFixup>,
 }
 
 /// The already verified bytes of a single native snapshot: held whole, or
@@ -845,10 +851,43 @@ impl Image {
         };
         let mut open_warnings = Vec::new();
         let mut xbe_kernel_imports = Vec::new();
+        let mut dos_relocations = Vec::new();
+        // An `MZ` signature is a DOS executable unless a PE, NE, LE or LX
+        // header follows the stub. `is_dos_mz` reads the signature from the
+        // source and leaves it at the start, so restore the position the
+        // rest of this chain expects: after the four magic bytes.
+        let dos_mz = if magic.starts_with(b"MZ") {
+            let length = source.len()?;
+            let dos = dos::is_dos_mz(&mut source, length)?;
+            source.seek(SeekFrom::Start(4))?;
+            dos
+        } else {
+            false
+        };
         let coff_object = if &magic == b"\x7fELF" || psx_exe || &magic == xbe::MAGIC {
             None
         } else {
             coff_object_kind(&mut source)?
+        };
+        // A COM executable carries no signature: `ComLoader` requires the
+        // `.com` extension and then scores the bytes. This reader does the
+        // same, and only for a file the branches above did not claim.
+        // A store snapshot is always `input.bin`; the import records the name
+        // the format depends on beside it (`store::analysis_file_name`).
+        let file_name = crate::store::analysis_file_name(path);
+        let dos_com = if !dos_mz && dos::com::has_extension(file_name.as_deref()) {
+            let length = source.len()?;
+            if length == 0 || length > dos::com::COM_MAX_LEN {
+                false
+            } else {
+                let mut bytes = vec![0_u8; length as usize];
+                source.seek(SeekFrom::Start(0))?;
+                source.read_exact(&mut bytes)?;
+                source.seek(SeekFrom::Start(4))?;
+                dos::com::detect(file_name.as_deref(), &bytes)
+            }
+        } else {
+            false
         };
         let (info, elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
             let (info, elf_metadata) = parse_elf(&mut source)?;
@@ -909,6 +948,164 @@ impl Image {
             if header.kernel_thunks.status == xbe::KernelThunkStatus::Complete {
                 xbe_kernel_imports = header.kernel_thunks.entries;
             }
+            (info, ElfMetadata::default(), BTreeSet::new())
+        } else if dos_mz {
+            let length = source.len()?;
+            let mut prefix = [0_u8; dos::FULL_HEADER_BYTES];
+            source.seek(SeekFrom::Start(0))?;
+            let read = source.read(&mut prefix)?;
+            let header = dos::MzHeader::parse(&prefix[..read], length)?;
+            let geometry = header.geometry(length);
+            let entry = header.entry();
+            let fixups = match header.relocation_fixups(&mut source, length) {
+                Ok(fixups) => fixups,
+                Err(error) => {
+                    open_warnings.push(format!(
+                        "the relocation table could not be read ({error}): segment references \
+                         in the load module stay relative to the module"
+                    ));
+                    Vec::new()
+                }
+            };
+            let layout = header.blocks(&geometry, &fixups, length, &mut source)?;
+            let registers = header.initial_registers(&layout, &entry, &mut source, length)?;
+            open_warnings.push(format!(
+                "the addresses of this DOS executable are synthetic: this reader maps its load \
+                 module at segment {:#06x} (linear {:#x}), a load segment the file does not \
+                 declare",
+                dos::LOAD_SEGMENT,
+                u64::from(dos::LOAD_SEGMENT) << 4
+            ));
+            open_warnings.push(
+                "the MZ format declares no code and data split: the blocks are the segments the \
+                 relocations name, which the loader calls CODE_i"
+                    .to_owned(),
+            );
+            if geometry.clamped {
+                open_warnings.push(format!(
+                    "File is {:#x} bytes but header reports {:#x}: the load module was clamped \
+                     to the file",
+                    length, geometry.declared_end_offset
+                ));
+            }
+            open_warnings.extend(
+                layout
+                    .messages
+                    .iter()
+                    .take(MAX_LAYOUT_WARNINGS)
+                    .map(|message| bounded_warning(message.clone(), MAX_LAYOUT_WARNING_BYTES)),
+            );
+            if header.e_crlc != 0 {
+                let unreadable = fixups.iter().filter(|fixup| !fixup.valid).count();
+                dos_relocations = fixups.iter().copied().filter(|fixup| fixup.valid).collect();
+                dos_relocations.sort_by_key(|fixup| fixup.address);
+                open_warnings.push(format!(
+                    "{} segment relocations are applied to the bytes an analysis reads, the way \
+                     a loader patches memory: each relocated word holds the load segment added \
+                     to it. The file bytes stay as they are",
+                    header.e_crlc
+                ));
+                if unreadable != 0 {
+                    open_warnings.push(format!(
+                        "{unreadable} of those relocations name a word the file does not hold \
+                         and are not applied"
+                    ));
+                }
+            }
+            open_warnings.push(match registers.ds {
+                Some(ds) => format!(
+                    "the initial registers are SS:SP {:#06x}:{:#06x} and DS {:#06x}: the entry \
+                     starts with `mov dx, imm16`, which the loader reads as the initial DS",
+                    registers.ss, registers.sp, ds
+                ),
+                None => format!(
+                    "the initial registers are SS:SP {:#06x}:{:#06x}; DS is not known until \
+                     code sets it",
+                    registers.ss, registers.sp
+                ),
+            });
+            if !layout.blocks.iter().any(|block| {
+                block.initialized
+                    && entry.linear >= block.address
+                    && entry.linear < block.address + block.file_size
+            }) {
+                open_warnings.push(format!(
+                    "the entry point {:#x} is not inside any mapped block",
+                    entry.linear
+                ));
+            }
+            if header.has_overlays() {
+                open_warnings.push(format!(
+                    "the header declares overlay number {}: overlays are not loaded",
+                    header.e_ovno
+                ));
+            }
+            let info = ImageInfo {
+                format: dos::FORMAT.to_owned(),
+                architecture: dos::ARCHITECTURE.to_owned(),
+                entry: Some(entry.linear),
+                segments: layout
+                    .blocks
+                    .iter()
+                    .map(|block| Segment {
+                        name: Some(block.name.clone()),
+                        address: block.address,
+                        memory_size: block.memory_size,
+                        file_offset: block.file_offset,
+                        file_size: block.file_size,
+                        readable: true,
+                        writable: true,
+                        executable: block.executable,
+                    })
+                    .collect(),
+                cli_directory: None,
+                encryption: None,
+                architecture_variant: None,
+                armv7_macho_entry: None,
+            };
+            (info, ElfMetadata::default(), BTreeSet::new())
+        } else if dos_com {
+            // `ComLoader.load`: a `PSP` block at `0x0` and a `CODE` block at
+            // `0x100` holding the whole file, with the entry labelled at
+            // `0x100`. A COM file declares no segments, no relocations and no
+            // stack, so nothing else is established here.
+            let length = source.len()?;
+            let layout = dos::com::layout(length);
+            open_warnings.push(
+                "this is a 16-bit MS-DOS COM executable: the format has no header, so it is \
+                 recognised by its `.com` extension and by the DOS service calls it makes. The \
+                 load module is placed at 0x100 behind a 0x100-byte PSP, the real-mode layout DOS \
+                 itself uses"
+                    .to_owned(),
+            );
+            open_warnings.push(
+                "the COM format declares no code and data split and no relocations: every byte \
+                 from 0x100 is one code block, and reads of it are the file bytes unchanged"
+                    .to_owned(),
+            );
+            let info = ImageInfo {
+                format: dos::com::FORMAT.to_owned(),
+                architecture: dos::ARCHITECTURE.to_owned(),
+                entry: Some(dos::com::COM_START_ADDRESS),
+                segments: layout
+                    .blocks
+                    .iter()
+                    .map(|block| Segment {
+                        name: Some(block.name.clone()),
+                        address: block.address,
+                        memory_size: block.memory_size,
+                        file_offset: block.file_offset,
+                        file_size: block.file_size,
+                        readable: true,
+                        writable: true,
+                        executable: block.executable,
+                    })
+                    .collect(),
+                cli_directory: None,
+                encryption: None,
+                architecture_variant: None,
+                armv7_macho_entry: None,
+            };
             (info, ElfMetadata::default(), BTreeSet::new())
         } else if let Some(kind) = coff_object {
             // A COFF object has no image layout of its own (see coff_obj).
@@ -984,6 +1181,7 @@ impl Image {
             high_vm_segments,
             fileset_header: None,
             dyld: None,
+            dos_relocations,
         })
     }
 
@@ -1096,6 +1294,7 @@ impl Image {
                 high_vm_segments,
                 fileset_header: None,
                 dyld: None,
+                dos_relocations: Vec::new(),
             },
             slice,
         ))
@@ -1192,6 +1391,7 @@ impl Image {
                 vm_range,
             }),
             dyld: None,
+            dos_relocations: Vec::new(),
         })
     }
 
@@ -1258,6 +1458,7 @@ impl Image {
             high_vm_segments: BTreeSet::new(),
             fileset_header: None,
             dyld: None,
+            dos_relocations: Vec::new(),
         })
     }
 
@@ -1484,6 +1685,7 @@ impl Image {
                 warnings,
                 cache: None,
             }),
+            dos_relocations: Vec::new(),
         };
         Ok((image, selected.companions))
     }
@@ -5120,6 +5322,45 @@ impl Image {
         })
     }
 
+    /// Apply the segment relocations of a DOS load module to bytes read at
+    /// `address`.
+    ///
+    /// Ghidra's `MzLoader.processRelocations` writes each fixed-up segment
+    /// into memory and leaves `FileBytes` pristine. This reader keeps the
+    /// file as its source, so it applies the same writes to the bytes an
+    /// analysis reads; a read that stops inside a relocated word takes the
+    /// bytes it covers.
+    fn apply_dos_relocations(&self, address: u64, bytes: &mut [u8]) {
+        if self.dos_relocations.is_empty() || bytes.is_empty() {
+            return;
+        }
+        let end = address.saturating_add(bytes.len() as u64);
+        let first = self
+            .dos_relocations
+            .partition_point(|fixup| fixup.address.saturating_add(2) <= address);
+        for fixup in &self.dos_relocations[first..] {
+            if fixup.address >= end {
+                break;
+            }
+            // A relocated word can start before the read does, so write only
+            // the part of it this read covers.
+            let from = fixup.address.max(address);
+            let at = (from - address) as usize;
+            let skip = (from - fixup.address) as usize;
+            for (index, byte) in fixup
+                .fixed_segment
+                .to_le_bytes()
+                .into_iter()
+                .enumerate()
+                .skip(skip)
+            {
+                if let Some(slot) = bytes.get_mut(at + index - skip) {
+                    *slot = byte;
+                }
+            }
+        }
+    }
+
     pub fn read_code(&self, address: u64, max_len: usize) -> Result<Vec<u8>> {
         Ok(self.read_code_evidence(address, max_len)?.bytes)
     }
@@ -5129,6 +5370,7 @@ impl Image {
         let mut bytes = vec![0; available];
         self.read_source(source_index, offset, &mut bytes)
             .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
+        self.apply_dos_relocations(address, &mut bytes);
         Ok(MappedBytes {
             address,
             source_index,
@@ -5148,6 +5390,7 @@ impl Image {
         let bytes = &mut buffer[..available];
         self.read_source(source_index, offset, bytes)
             .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
+        self.apply_dos_relocations(address, bytes);
         Ok(bytes)
     }
 
@@ -5163,6 +5406,7 @@ impl Image {
         bytes.resize(available, 0);
         self.read_source(source_index, offset, &mut bytes)
             .with_context(|| format!("reading {} at 0x{address:x}", self.path.display()))?;
+        self.apply_dos_relocations(address, &mut bytes);
         Ok(bytes)
     }
 
@@ -5276,6 +5520,7 @@ impl Image {
         let mut bytes = vec![0; (backed - delta).min(max_len as u64) as usize];
         self.read_source(source_index, offset, &mut bytes)
             .with_context(|| format!("reading {} for a data scan", self.path.display()))?;
+        self.apply_dos_relocations(segment.address + delta, &mut bytes);
         // Cache-aware dyld views scan decoded slide-info pointer targets.
         if let Some(cache) = self.dyld.as_ref().and_then(|dyld| dyld.cache.as_ref()) {
             cache.fix_data(segment.address + delta, &mut bytes)?;

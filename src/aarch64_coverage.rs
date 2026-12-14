@@ -93,7 +93,7 @@ fn lift_dit(access: DitAccess) -> Vec<Effect> {
 fn slice(number: u32, bits: u8, use_sp: bool) -> Option<RegisterSlice> {
     match register(number, bits, use_sp)? {
         Location::Register { slice } => Some(slice),
-        Location::Memory { .. } => None,
+        Location::Memory { .. } | Location::SegmentBase { .. } => None,
     }
 }
 

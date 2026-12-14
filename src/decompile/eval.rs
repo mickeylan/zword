@@ -21,8 +21,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
     Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
-    PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BitCountOp, X86BitUpdate, X86Flag,
-    X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
+    PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BitCountOp, X86BitUpdate,
+    X86DecimalOp, X86Flag, X86PortOp, X86Repeat, X86RotateCarrySemantics, X86StringOp, X86SystemOp,
+    r5900_gpr_slice,
 };
 use crate::ssa::Variable;
 
@@ -394,6 +395,37 @@ pub fn flags(
                 ..preserved
             }
         }
+        FlagRule::X86RotatePreserveOf => {
+            let count = right & count_mask;
+            let preserved = FlagsValue {
+                n: None,
+                z: None,
+                c: None,
+                v: None,
+                ..previous
+            };
+            if count == 0 {
+                return Ok(preserved);
+            }
+            let result = binary(op, left, right, bits);
+            let (carry, overflow) = match op {
+                BinaryOp::RotateLeft => (result & 1 == 1, msb(result, bits) != (result & 1 == 1)),
+                BinaryOp::RotateRight => (
+                    msb(result, bits),
+                    msb(result, bits) != ((result >> (bits - 2)) & 1 == 1),
+                ),
+                other => return unmodeled(format!("rotate flag rule with {other:?}")),
+            };
+            FlagsValue {
+                cf: Some(carry),
+                of: if count == 1 {
+                    Some(overflow)
+                } else {
+                    preserved.of
+                },
+                ..preserved
+            }
+        }
         FlagRule::X86Andn => {
             let result = !left & right & all;
             bmi(result, false, None, Some(msb(result, bits)))
@@ -630,6 +662,12 @@ pub fn initial_direction(seed: u64) -> u128 {
     u128::from(mix(seed, "df", 6) & 1)
 }
 
+/// The seeded initial value of a status flag `PUSHF` packs. The IR models no
+/// reset state, so the value is the seed's, like every other initial flag.
+pub fn initial_control_flag(seed: u64, flag: crate::ir::X86ControlFlag) -> u128 {
+    u128::from(mix(seed, "status", u64::from(flag.mask())) & 1)
+}
+
 fn initial_byte(seed: u64, address: u64) -> u8 {
     let mut z = seed ^ address.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -732,6 +770,8 @@ pub struct Machine {
     flags: FlagsValue,
     nzcv: FlagsValue,
     direction: Scalar,
+    /// `IF`, `TF` and `NT`: the status flags `packflags` packs besides DF.
+    control_flags: BTreeMap<crate::ir::X86ControlFlag, Scalar>,
     memory: HashMap<u64, Option<u8>>,
     memory_clobbered: bool,
     memory_version: u32,
@@ -752,6 +792,7 @@ enum Key {
     Flags,
     Nzcv,
     Direction,
+    ControlFlag(crate::ir::X86ControlFlag),
     Memory,
 }
 
@@ -759,9 +800,12 @@ enum Key {
 #[derive(Debug, Default)]
 struct Staged {
     registers: Vec<(String, Scalar)>,
+    /// Real-mode segment bases written by this instruction.
+    segments: Vec<(String, Scalar)>,
     flags: Option<FlagsValue>,
     nzcv: Option<FlagsValue>,
     direction: Option<Scalar>,
+    control_flags: Vec<(crate::ir::X86ControlFlag, Scalar)>,
     bytes: Vec<(u64, Option<u8>)>,
     written: Vec<(Key, usize)>,
     conflict: bool,
@@ -821,6 +865,10 @@ impl Machine {
             flags: initial_flags(seed),
             nzcv: initial_nzcv(seed),
             direction: Some(initial_direction(seed)),
+            control_flags: crate::ir::X86ControlFlag::ALL
+                .into_iter()
+                .map(|flag| (flag, Some(initial_control_flag(seed, flag))))
+                .collect(),
             memory: HashMap::new(),
             memory_clobbered: false,
             memory_version: 0,
@@ -854,6 +902,10 @@ impl Machine {
             flags: FlagsValue::default(),
             nzcv: FlagsValue::default(),
             direction: None,
+            control_flags: crate::ir::X86ControlFlag::ALL
+                .into_iter()
+                .map(|flag| (flag, None))
+                .collect(),
             ..Self::new(seed)
         }
     }
@@ -890,6 +942,40 @@ impl Machine {
         }
     }
 
+    fn control_flag(&self, flag: crate::ir::X86ControlFlag) -> Scalar {
+        self.control_flags.get(&flag).copied().flatten()
+    }
+
+    /// `ia.sinc:2100` `packflags`: the 16-bit word `PUSHF` stores, from the
+    /// arithmetic flags, DF and the three status flags. Every bit the IR does
+    /// not track is zero, as the effect documents.
+    fn pack_flags(&self) -> Scalar {
+        let bit = |set: Option<bool>| set.map(u128::from);
+        let mut word = 0u128;
+        let mut missing = false;
+        for (value, mask) in [
+            (bit(self.flags.cf), 0x0001_u32),
+            (bit(self.flags.pf), 0x0004),
+            (bit(self.flags.af), 0x0010),
+            (bit(self.flags.zf), 0x0040),
+            (bit(self.flags.sf), 0x0080),
+            (self.direction.map(|value| value & 1), 0x0400),
+            (bit(self.flags.of), 0x0800),
+        ] {
+            match value {
+                Some(value) => word |= value << mask.trailing_zeros(),
+                None => missing = true,
+            }
+        }
+        for flag in crate::ir::X86ControlFlag::ALL {
+            match self.control_flag(flag) {
+                Some(value) => word |= (value & 1) << flag.mask().trailing_zeros(),
+                None => missing = true,
+            }
+        }
+        if missing { None } else { Some(word & 0xffff) }
+    }
+
     pub fn variable(&self, variable: &Variable) -> V {
         match variable {
             Variable::Register { root } => V::Int(self.register(root)),
@@ -898,6 +984,7 @@ impl Machine {
             Variable::Nzcv => V::Flags(self.nzcv),
             Variable::Memory => V::Mem(self.memory_version),
             Variable::DirectionFlag => V::Int(self.direction),
+            Variable::X86ControlFlag { flag } => V::Int(self.control_flag(*flag)),
         }
     }
 
@@ -912,6 +999,9 @@ impl Machine {
             Variable::Flags => self.flags = value.flags()?,
             Variable::Nzcv => self.nzcv = value.flags()?,
             Variable::DirectionFlag => self.direction = value.int()?,
+            Variable::X86ControlFlag { flag } => {
+                self.control_flags.insert(*flag, value.int()?);
+            }
             Variable::Memory => {}
         }
         Ok(())
@@ -1043,6 +1133,8 @@ impl Machine {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { bits, .. } => *bits,
+                // A segment base is the 64-bit value `location_bits` reports.
+                Location::SegmentBase { .. } => 64,
             },
             Value::Constant { bits, .. }
             | Value::Address { bits, .. }
@@ -1081,6 +1173,11 @@ impl Machine {
         Ok(match value {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => self.slice(slice)?,
+                Location::SegmentBase { segment } => self
+                    .variable(&Variable::SegmentBase {
+                        segment: segment.clone(),
+                    })
+                    .int()?,
                 Location::Memory { address, bits } => {
                     if *bits % 8 != 0 {
                         return unmodeled("load width");
@@ -1357,6 +1454,12 @@ impl Machine {
             Location::Memory { address, bits } => {
                 self.stage_store(staged, effect, self.address(address)?, *bits, value)
             }
+            // `MOV Sreg,Rmr16`: the base is a state variable like a register,
+            // so the definition is staged and the trace exposes it.
+            Location::SegmentBase { segment } => {
+                staged.segments.push((segment.clone(), value));
+                Ok(())
+            }
         }
     }
 
@@ -1566,78 +1669,140 @@ impl Machine {
                         X86BitUpdate::Complement => self.direction.map(|value| value ^ 1),
                     });
                 }
+                X86Flag::Interrupt | X86Flag::Trap | X86Flag::NestedTask => {
+                    let flag = match flag {
+                        X86Flag::Interrupt => crate::ir::X86ControlFlag::Interrupt,
+                        X86Flag::Trap => crate::ir::X86ControlFlag::Trap,
+                        X86Flag::NestedTask => crate::ir::X86ControlFlag::NestedTask,
+                        X86Flag::Carry | X86Flag::Direction => unreachable!("matched above"),
+                    };
+                    let prior = self.control_flag(flag);
+                    staged.mark(Key::ControlFlag(flag), index);
+                    staged.control_flags.push((
+                        flag,
+                        match update {
+                            X86BitUpdate::Set => Some(1),
+                            X86BitUpdate::Reset => Some(0),
+                            X86BitUpdate::Complement => prior.map(|value| value ^ 1),
+                        },
+                    ));
+                }
             },
+            // `ia.sinc:4446` `:PUSHF { packflags(flags); push22(flags); }`.
+            // `ia.sinc:3672` `:IN AL, imm8 … { AL = in(tmp); }`: the value the
+            // port returns is not IR state, so the destination becomes
+            // unknown and only the port expression is evaluated.
+            Effect::X86PortIn {
+                port,
+                destination,
+                bits,
+            } => {
+                if u16::from(destination.bits) != *bits || !matches!(bits, 8 | 16 | 32) {
+                    return unmodeled("port read width");
+                }
+                self.value(port)?;
+                self.stage_register(staged, index, destination, None, false)?
+            }
+            // `ia.sinc:4291` `:OUT imm8,AL … { out(tmp,AL); }`: both operands
+            // are read and no tracked state changes.
+            Effect::X86PortOut { port, source, bits } => {
+                if u16::from(source.bits) != *bits || !matches!(bits, 8 | 16 | 32) {
+                    return unmodeled("port write width");
+                }
+                self.value(port)?;
+                self.slice(source)?;
+            }
+            // `ia.sinc:3696`/`4298`, the `INS`/`OUTS` string forms.
+            Effect::X86PortString {
+                op,
+                element_bits,
+                repeat,
+            } => self.stage_x86_port_string(staged, index, *op, *element_bits, *repeat)?,
+            Effect::X86EnterFrame {
+                allocation,
+                frames,
+                source_segment,
+            } => {
+                if schema_version < crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION {
+                    return unmodeled("ENTER effect schema");
+                }
+                self.stage_x86_enter(
+                    staged,
+                    index,
+                    *allocation,
+                    *frames,
+                    source_segment.as_deref(),
+                )?;
+            }
+            Effect::X86PushFlags { address } => {
+                let value = self.pack_flags();
+                self.stage_store(staged, index, self.address(address)?, 16, value)?
+            }
+            // `ia.sinc:4357` `:POPF { pop22(flags); unpackflags(flags); }`.
+            Effect::X86PopFlags { address } => {
+                let word = match self.address(address)? {
+                    Some(address) => self.load(address as u64, 16),
+                    None => None,
+                };
+                let bit = |mask: u32| word.map(|word| (word >> mask.trailing_zeros()) & 1 != 0);
+                staged.mark(Key::Flags, index);
+                staged.flags = Some(FlagsValue {
+                    cf: bit(0x0001),
+                    pf: bit(0x0004),
+                    af: bit(0x0010),
+                    zf: bit(0x0040),
+                    sf: bit(0x0080),
+                    of: bit(0x0800),
+                    ..self.flags
+                });
+                staged.mark(Key::Direction, index);
+                staged.direction = Some(word.map(|word| (word >> 10) & 1));
+                for flag in crate::ir::X86ControlFlag::ALL {
+                    staged.mark(Key::ControlFlag(flag), index);
+                    staged.control_flags.push((
+                        flag,
+                        word.map(|word| (word >> flag.mask().trailing_zeros()) & 1),
+                    ));
+                }
+            }
             Effect::X86WideMultiply {
                 multiplier,
                 bits,
                 signed: sign,
-            } => {
-                if !matches!(bits, 8 | 16 | 32 | 64) {
-                    return unmodeled("wide multiply width");
-                }
-                let bits = *bits;
-                let rax = self.register("rax");
-                let multiplier = self.value(multiplier)?;
-                let old_rdx = self.register("rdx");
-                staged.mark(Key::Register("rax".to_owned()), index);
-                if bits != 8 {
-                    staged.mark(Key::Register("rdx".to_owned()), index);
-                }
-                staged.mark(Key::Flags, index);
-                let product = match (rax, multiplier) {
-                    (Some(rax), Some(multiplier)) => Some(if *sign {
-                        signed(rax, bits).wrapping_mul(signed(multiplier, bits)) as u128
-                    } else {
-                        (rax & mask(bits)) * (multiplier & mask(bits))
-                    }),
-                    _ => None,
-                };
-                let low = product.map(|product| product & mask(bits));
-                let high = product.map(|product| (product >> bits) & mask(bits));
-                let overflow = product.map(|product| {
-                    if *sign {
-                        signed(product, bits) != product as i128
-                    } else {
-                        product >> bits != 0
-                    }
-                });
-                staged.flags = Some(FlagsValue {
-                    cf: overflow,
-                    of: overflow,
-                    ..FlagsValue::default()
-                });
-                let merge = |old: Scalar, new: Scalar, width: u16| match (old, new) {
-                    (Some(old), Some(new)) => Some((old & !mask(width)) | new),
-                    _ => None,
-                };
-                match bits {
-                    8 => {
-                        let ax = match (low, high) {
-                            (Some(low), Some(high)) => Some(low | (high << 8)),
-                            _ => None,
-                        };
-                        staged
-                            .registers
-                            .push(("rax".to_owned(), merge(rax, ax, 16)));
-                    }
-                    16 => {
-                        staged
-                            .registers
-                            .push(("rax".to_owned(), merge(rax, low, 16)));
-                        staged
-                            .registers
-                            .push(("rdx".to_owned(), merge(old_rdx, high, 16)));
-                    }
-                    32 => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
-                    }
-                    _ => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
-                    }
-                }
-            }
+            } => self.stage_x86_wide_multiply(
+                staged,
+                index,
+                multiplier,
+                *bits,
+                *sign,
+                &RegisterSlice {
+                    root: "rax".into(),
+                    low_bit: 0,
+                    bits: 8,
+                },
+                Some(&RegisterSlice {
+                    root: "rdx".into(),
+                    low_bit: 0,
+                    bits: 8,
+                }),
+                true,
+            )?,
+            Effect::X86WideMultiplySlices {
+                multiplier,
+                bits,
+                signed: sign,
+                accumulator,
+                high,
+            } => self.stage_x86_wide_multiply(
+                staged,
+                index,
+                multiplier,
+                *bits,
+                *sign,
+                accumulator,
+                high.as_ref(),
+                false,
+            )?,
             Effect::Branch {
                 target,
                 condition: code,
@@ -1910,7 +2075,40 @@ impl Machine {
                 divisor,
                 bits,
                 signed,
-            } => self.stage_x86_divide(staged, index, divisor, *bits, *signed)?,
+            } => self.stage_x86_divide(
+                staged,
+                index,
+                divisor,
+                *bits,
+                *signed,
+                &RegisterSlice {
+                    root: "rax".into(),
+                    low_bit: 0,
+                    bits: 8,
+                },
+                Some(&RegisterSlice {
+                    root: "rdx".into(),
+                    low_bit: 0,
+                    bits: 8,
+                }),
+                true,
+            )?,
+            Effect::X86DivideSlices {
+                divisor,
+                bits,
+                signed,
+                accumulator,
+                high,
+            } => self.stage_x86_divide(
+                staged,
+                index,
+                divisor,
+                *bits,
+                *signed,
+                accumulator,
+                high.as_ref(),
+                false,
+            )?,
             Effect::X86BitTest {
                 target,
                 index: bit,
@@ -1927,12 +2125,34 @@ impl Machine {
                 source,
                 bits,
             } => self.stage_x86_compare_exchange(staged, index, destination, source, *bits)?,
+            Effect::X86Exchange {
+                address,
+                register,
+                bits,
+            } => {
+                if schema_version < crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION {
+                    return unmodeled("memory exchange schema");
+                }
+                self.stage_x86_exchange(staged, index, address, register, *bits)?
+            }
+            Effect::X86DecimalAdjust { op, immediate } => {
+                self.stage_x86_decimal(staged, index, *op, *immediate)?
+            }
             Effect::X86RotateCarry {
                 destination,
                 count,
                 left,
                 bits,
-            } => self.stage_x86_rotate_carry(staged, index, destination, count, *left, *bits)?,
+                semantics,
+            } => self.stage_x86_rotate_carry(
+                staged,
+                index,
+                destination,
+                count,
+                *left,
+                *bits,
+                *semantics,
+            )?,
             Effect::X86DoubleShift {
                 destination,
                 source,
@@ -1967,11 +2187,54 @@ impl Machine {
                 };
                 self.stage_register(staged, index, &slice, ah, false)?;
             }
+            // `ia.sinc:3798` in real mode: the same packing into the tracked
+            // `AH` byte, which is a slice of the 16-bit accumulator root.
+            Effect::X86LoadAhReal { destination } => {
+                let flags = self.flags;
+                let ah = (|| {
+                    Some(
+                        (u128::from(flags.sf?) << 7)
+                            | (u128::from(flags.zf?) << 6)
+                            | (u128::from(flags.af?) << 4)
+                            | (u128::from(flags.pf?) << 2)
+                            | 2
+                            | u128::from(flags.cf?),
+                    )
+                })();
+                self.stage_register(staged, index, destination, ah, false)?;
+            }
             Effect::X86String {
                 op,
                 element_bits,
                 repeat,
-            } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat)?,
+            } => self.stage_x86_string(
+                staged,
+                index,
+                *op,
+                *element_bits,
+                *repeat,
+                &StringRegisters::flat(),
+            )?,
+            Effect::X86StringReal {
+                op,
+                element_bits,
+                repeat,
+                source_segment,
+            } => {
+                if source_segment.is_some()
+                    && schema_version < crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION
+                {
+                    return unmodeled("real-mode string source segment");
+                }
+                self.stage_x86_string(
+                    staged,
+                    index,
+                    *op,
+                    *element_bits,
+                    *repeat,
+                    &StringRegisters::real_mode_with_source_segment(source_segment.as_deref())?,
+                )?
+            }
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -2242,11 +2505,17 @@ impl Machine {
             for (root, value) in std::mem::take(&mut staged.registers) {
                 self.registers.insert(root, value);
             }
+            for (segment, value) in std::mem::take(&mut staged.segments) {
+                self.segments.insert(segment, value);
+            }
             if let Some(flags) = staged.flags {
                 self.flags = flags;
             }
             if let Some(nzcv) = staged.nzcv {
                 self.nzcv = nzcv;
+            }
+            for (flag, value) in std::mem::take(&mut staged.control_flags) {
+                self.control_flags.insert(flag, value);
             }
             if let Some(direction) = staged.direction {
                 self.direction = direction;
@@ -2281,6 +2550,9 @@ impl Machine {
                 self.flags = FlagsValue::default();
                 self.nzcv = FlagsValue::default();
                 self.direction = None;
+                for flag in crate::ir::X86ControlFlag::ALL {
+                    self.control_flags.insert(flag, None);
+                }
                 self.clobber_memory();
             }
             Unknowns::Call(convention) => {
@@ -2300,6 +2572,10 @@ impl Machine {
                     CallConvention::SysvAmd64 | CallConvention::MicrosoftX64
                 )
                 .then_some(0);
+                // No convention in this tree promises a status flag either.
+                for flag in crate::ir::X86ControlFlag::ALL {
+                    self.control_flags.insert(flag, None);
+                }
                 self.clobber_memory();
                 if exact_link
                     && let [
@@ -2340,6 +2616,9 @@ impl Machine {
                         Key::Flags => self.flags = FlagsValue::default(),
                         Key::Nzcv => self.nzcv = FlagsValue::default(),
                         Key::Direction => self.direction = None,
+                        Key::ControlFlag(flag) => {
+                            self.control_flags.insert(flag, None);
+                        }
                         Key::Memory => self.clobber_memory(),
                     }
                 }
@@ -2672,6 +2951,7 @@ impl Machine {
     fn location_value(&self, location: &Location) -> Result<(Scalar, Scalar), Unmodeled> {
         Ok(match location {
             Location::Register { slice } => (None, self.slice(slice)?),
+            Location::SegmentBase { .. } => return unmodeled("segment base value"),
             Location::Memory { address, bits } => {
                 let at = self.address(address)?;
                 (at, at.and_then(|at| self.load(at as u64, *bits)))
@@ -2692,6 +2972,7 @@ impl Machine {
                 self.stage_register(staged, effect, slice, value, slice.bits == 32)
             }
             Location::Memory { bits, .. } => self.stage_store(staged, effect, at, *bits, value),
+            Location::SegmentBase { .. } => return unmodeled("segment base staging"),
         }
     }
 
@@ -2700,8 +2981,111 @@ impl Machine {
         staged.flags = Some(flags);
     }
 
+    /// `MUL`/`IMUL` as `Effect::X86WideMultiply` documents them: the
+    /// pre-instruction accumulator times the source, both halves written, and
+    /// CF/OF reporting that the full product does not fit the operand width.
+    ///
+    /// `accumulator` names the register the multiplicand is read from and the
+    /// low half written to; `high` the register that receives bits 2*bits-1:bits
+    /// of a 16-, 32- or 64-bit operand. The 64-bit effect passes its
+    /// `rax`/`rdx` roots and `whole_roots`, which reproduces the root-wide
+    /// writes it documented before this helper existed; the real-mode effect
+    /// passes 16-bit `eax`/`edx` slices, which `stage_register` merges into
+    /// the enclosing root the way every other real-mode write does.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_x86_wide_multiply(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        multiplier: &Value,
+        bits: u16,
+        sign: bool,
+        accumulator: &RegisterSlice,
+        high: Option<&RegisterSlice>,
+        whole_roots: bool,
+    ) -> Result<(), Unmodeled> {
+        if !matches!(bits, 8 | 16 | 32 | 64) {
+            return unmodeled("wide multiply width");
+        }
+        let multiplicand = RegisterSlice {
+            root: accumulator.root.clone(),
+            low_bit: accumulator.low_bit,
+            bits: bits as u8,
+        };
+        let value = self.slice(&multiplicand)?;
+        let multiplier = self.value(multiplier)?;
+        let product = match (value, multiplier) {
+            (Some(value), Some(multiplier)) => Some(if sign {
+                signed(value, bits).wrapping_mul(signed(multiplier, bits)) as u128
+            } else {
+                (value & mask(bits)) * (multiplier & mask(bits))
+            }),
+            _ => None,
+        };
+        let low = product.map(|product| product & mask(bits));
+        let high_half = product.map(|product| (product >> bits) & mask(bits));
+        let overflow = product.map(|product| {
+            if sign {
+                signed(product, bits) != product as i128
+            } else {
+                product >> bits != 0
+            }
+        });
+        staged.mark(Key::Flags, effect);
+        staged.flags = Some(FlagsValue {
+            cf: overflow,
+            of: overflow,
+            ..FlagsValue::default()
+        });
+        match (bits, high) {
+            // `ia.sinc` writes `AX` as one 16-bit register for an 8-bit
+            // operand, so the low and high halves form `AL:AH`.
+            (8, _) => {
+                let ax = match (low, high_half) {
+                    (Some(low), Some(high)) => Some(low | (high << 8)),
+                    _ => None,
+                };
+                let destination = RegisterSlice {
+                    root: accumulator.root.clone(),
+                    low_bit: accumulator.low_bit,
+                    bits: 16,
+                };
+                self.stage_register(staged, effect, &destination, ax, false)?;
+            }
+            (_, Some(high)) => {
+                let zero_upper = whole_roots && bits >= 32;
+                let low_destination = RegisterSlice {
+                    root: accumulator.root.clone(),
+                    low_bit: accumulator.low_bit,
+                    bits: if whole_roots {
+                        bits as u8
+                    } else {
+                        accumulator.bits
+                    },
+                };
+                self.stage_register(staged, effect, &low_destination, low, zero_upper)?;
+                let high_destination = RegisterSlice {
+                    root: high.root.clone(),
+                    low_bit: high.low_bit,
+                    bits: if whole_roots { bits as u8 } else { high.bits },
+                };
+                self.stage_register(staged, effect, &high_destination, high_half, zero_upper)?;
+            }
+            _ => return unmodeled("wide multiply high half"),
+        }
+        Ok(())
+    }
+
     /// DIV and IDIV as `Effect::X86Divide` documents them. A zero divisor
     /// or a quotient that does not fit raises #DE before any write.
+    ///
+    /// `accumulator` is the register the quotient is written to and the low
+    /// half of the dividend read from; `high` the register that receives the
+    /// remainder and the high half of the dividend. As for
+    /// `stage_x86_wide_multiply`, `whole_roots` selects the root-wide writes
+    /// the 64-bit effect documented before this helper existed, and the
+    /// real-mode effect passes 16-bit `eax`/`edx` slices instead.
+    #[allow(clippy::too_many_arguments)]
     fn stage_x86_divide(
         &self,
         staged: &mut Staged,
@@ -2709,17 +3093,44 @@ impl Machine {
         divisor: &Value,
         bits: u16,
         sign: bool,
+        accumulator: &RegisterSlice,
+        high: Option<&RegisterSlice>,
+        whole_roots: bool,
     ) -> Result<(), Unmodeled> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("divide width");
         }
-        let rax = self.register("rax");
-        let rdx = self.register("rdx");
+        // The 8-bit forms take their dividend from `AX` and leave their two
+        // results there, so that one slice is 16 bits wide whatever the
+        // effect's `bits` says.
+        let low_slice = RegisterSlice {
+            root: accumulator.root.clone(),
+            low_bit: accumulator.low_bit,
+            bits: if bits == 8 {
+                16
+            } else if whole_roots {
+                bits as u8
+            } else {
+                accumulator.bits
+            },
+        };
+        let low = self.slice(&low_slice)?;
+        let high_slice = high.map(|high| RegisterSlice {
+            root: high.root.clone(),
+            low_bit: high.low_bit,
+            bits: if whole_roots { bits as u8 } else { high.bits },
+        });
+        let high_value = match &high_slice {
+            Some(slice) => self.slice(slice)?,
+            None => None,
+        };
         let divisor = self.value(divisor)?.map(|value| value & mask(bits));
+        // `ia.sinc`'s 8-bit forms divide `AX` as a whole, so the dividend is
+        // the 16-bit accumulator rather than its low byte.
         let dividend = match bits {
-            8 => rax.map(|rax| rax & 0xffff),
-            _ => match (rax, rdx) {
-                (Some(rax), Some(rdx)) => Some(((rdx & mask(bits)) << bits) | (rax & mask(bits))),
+            8 => low.map(|low| low & 0xffff),
+            _ => match (low, high_value) {
+                (Some(low), Some(high)) => Some(((high & mask(bits)) << bits) | (low & mask(bits))),
                 _ => None,
             },
         };
@@ -2755,36 +3166,21 @@ impl Machine {
         let quotient = result.map(|(quotient, _)| quotient & mask(bits));
         let remainder = result.map(|(_, remainder)| remainder & mask(bits));
         self.stage_flags(staged, effect, FlagsValue::default());
-        let slice = |root: &str, low_bit: u8, bits: u8| RegisterSlice {
-            root: root.into(),
-            low_bit,
-            bits,
-        };
-        match bits {
-            8 => {
+        let zero_upper = whole_roots && bits >= 32;
+        match (bits, &high_slice) {
+            // `AL = quotient:1; AH = rem:1` is one 16-bit write of `AX`.
+            (8, _) => {
                 let ax = match (quotient, remainder) {
                     (Some(quotient), Some(remainder)) => Some(quotient | (remainder << 8)),
                     _ => None,
                 };
-                self.stage_register(staged, effect, &slice("rax", 0, 16), ax, false)?;
+                self.stage_register(staged, effect, &low_slice, ax, false)?;
             }
-            _ => {
-                let narrow = bits as u8;
-                self.stage_register(
-                    staged,
-                    effect,
-                    &slice("rax", 0, narrow),
-                    quotient,
-                    bits == 32,
-                )?;
-                self.stage_register(
-                    staged,
-                    effect,
-                    &slice("rdx", 0, narrow),
-                    remainder,
-                    bits == 32,
-                )?;
+            (_, Some(high_slice)) => {
+                self.stage_register(staged, effect, &low_slice, quotient, zero_upper)?;
+                self.stage_register(staged, effect, high_slice, remainder, zero_upper)?;
             }
+            _ => return unmodeled("divide remainder register"),
         }
         Ok(())
     }
@@ -2896,6 +3292,28 @@ impl Machine {
         self.stage_register(staged, effect, destination, result, bits == 32)
     }
 
+    /// `lockable.sinc:1228-1249`: the memory forms of `XCHG` are one
+    /// always-locked transaction. Both values come from the pre-instruction
+    /// state; the store is staged before the register so the event order
+    /// matches the effect's output order.
+    fn stage_x86_exchange(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        address: &crate::ir::EffectiveAddress,
+        register: &RegisterSlice,
+        bits: u16,
+    ) -> Result<(), Unmodeled> {
+        if !matches!(bits, 8 | 16) || u16::from(register.bits) != bits {
+            return unmodeled("memory exchange width");
+        }
+        let at = self.address(address)?;
+        let old_memory = at.and_then(|at| self.load(at as u64, bits));
+        let old_register = self.slice(register)?;
+        self.stage_store(staged, effect, at, bits, old_register)?;
+        self.stage_register(staged, effect, register, old_memory, false)
+    }
+
     fn stage_x86_compare_exchange(
         &self,
         staged: &mut Staged,
@@ -2947,6 +3365,157 @@ impl Machine {
         Ok(())
     }
 
+    /// The decimal-adjust family, exactly as the `ia.sinc` rules assign it.
+    /// The accumulator is the real-mode low word of `eax`; every other bit of
+    /// the root is preserved. An input the state does not define makes the
+    /// corresponding result and flag undefined rather than guessed.
+    fn stage_x86_decimal(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        op: X86DecimalOp,
+        immediate: Option<u8>,
+    ) -> Result<(), Unmodeled> {
+        if op.has_immediate() != immediate.is_some() {
+            return unmodeled("decimal-adjust immediate");
+        }
+        let root = self.register("eax");
+        let al = root.map(|value| value & 0xff);
+        let ah = root.map(|value| (value >> 8) & 0xff);
+        let af = self.flags.af;
+        let cf = self.flags.cf;
+        let pair = |left: Option<u128>, right: Option<bool>, f: fn(u128, bool) -> u128| match (
+            left, right,
+        ) {
+            (Some(left), Some(right)) => Some(f(left, right)),
+            _ => None,
+        };
+        let low_adjust = match (al, af) {
+            (Some(al), Some(af)) => Some((al & 0xf) > 9 || af),
+            _ => None,
+        };
+        let high_adjust = match (al, cf) {
+            (Some(al), Some(cf)) => Some(al > 0x99 || cf),
+            _ => None,
+        };
+        let result_flags = |al: Option<u128>, cf: Option<bool>, af: Option<bool>| FlagsValue {
+            cf,
+            af,
+            sf: al.map(|value| value & 0x80 != 0),
+            zf: al.map(|value| value == 0),
+            pf: al.map(even_parity),
+            of: self.flags.of,
+            ..FlagsValue::default()
+        };
+        // `AAA`/`AAS` write CF and AF from the adjustment and preserve the
+        // other status flags.
+        let adjusted_flags = FlagsValue {
+            cf: low_adjust,
+            af: low_adjust,
+            sf: self.flags.sf,
+            zf: self.flags.zf,
+            pf: self.flags.pf,
+            of: self.flags.of,
+            ..FlagsValue::default()
+        };
+        let (low, high, flags) = match op {
+            X86DecimalOp::Daa => {
+                let adjusted = pair(al, low_adjust, |al, carry| {
+                    al.wrapping_add(6 * u128::from(carry)) & 0xff
+                });
+                let result = pair(adjusted, high_adjust, |al, carry| {
+                    al.wrapping_add(0x60 * u128::from(carry)) & 0xff
+                });
+                (result, ah, result_flags(result, high_adjust, low_adjust))
+            }
+            X86DecimalOp::Das => {
+                let adjusted = pair(al, low_adjust, |al, carry| {
+                    al.wrapping_sub(6 * u128::from(carry)) & 0xff
+                });
+                let result = pair(adjusted, high_adjust, |al, carry| {
+                    al.wrapping_sub(0x60 * u128::from(carry)) & 0xff
+                });
+                (result, ah, result_flags(result, high_adjust, low_adjust))
+            }
+            X86DecimalOp::Aaa => {
+                let low = pair(al, low_adjust, |al, carry| {
+                    al.wrapping_add(6 * u128::from(carry)) & 0xf
+                });
+                let high = pair(ah, low_adjust, |ah, carry| {
+                    ah.wrapping_add(u128::from(carry)) & 0xff
+                });
+                (low, high, adjusted_flags)
+            }
+            X86DecimalOp::Aas => {
+                let low = pair(al, low_adjust, |al, carry| {
+                    al.wrapping_sub(6 * u128::from(carry)) & 0xf
+                });
+                let high = pair(ah, low_adjust, |ah, carry| {
+                    ah.wrapping_sub(u128::from(carry)) & 0xff
+                });
+                (low, high, adjusted_flags)
+            }
+            X86DecimalOp::Aam => {
+                let Some(divisor) = immediate else {
+                    return unmodeled("AAM without its immediate");
+                };
+                if divisor == 0 {
+                    return unmodeled("AAM divides by zero");
+                }
+                let divisor = u128::from(divisor);
+                let low = al.map(|al| al % divisor);
+                let high = al.map(|al| al / divisor);
+                (
+                    low,
+                    high,
+                    FlagsValue {
+                        cf,
+                        af,
+                        sf: low.map(|value| value & 0x80 != 0),
+                        zf: low.map(|value| value == 0),
+                        pf: low.map(even_parity),
+                        of: self.flags.of,
+                        ..FlagsValue::default()
+                    },
+                )
+            }
+            X86DecimalOp::Aad => {
+                let Some(base) = immediate else {
+                    return unmodeled("AAD without its immediate");
+                };
+                let low = match (al, ah) {
+                    (Some(al), Some(ah)) => Some((al.wrapping_add(u128::from(base) * ah)) & 0xff),
+                    _ => None,
+                };
+                (
+                    low,
+                    Some(0),
+                    FlagsValue {
+                        cf,
+                        af,
+                        sf: low.map(|value| value & 0x80 != 0),
+                        zf: low.map(|value| value == 0),
+                        pf: low.map(even_parity),
+                        of: self.flags.of,
+                        ..FlagsValue::default()
+                    },
+                )
+            }
+        };
+        let updated = match (root, low, high) {
+            (Some(root), Some(low), Some(high)) => Some((root & !0xffff) | low | (high << 8)),
+            _ => None,
+        };
+        let accumulator = RegisterSlice {
+            root: "eax".into(),
+            low_bit: 0,
+            bits: 32,
+        };
+        self.stage_register(staged, effect, &accumulator, updated, false)?;
+        self.stage_flags(staged, effect, flags);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stage_x86_rotate_carry(
         &self,
@@ -2956,31 +3525,45 @@ impl Machine {
         count: &Value,
         left: bool,
         bits: u16,
+        semantics: X86RotateCarrySemantics,
     ) -> Result<(), Unmodeled> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("rotate width");
+        }
+        if semantics == X86RotateCarrySemantics::Ghidra && !matches!(bits, 8 | 16) {
+            return unmodeled("Ghidra carry-rotate width");
         }
         let (at, value) = self.location_value(destination)?;
         let masked = self
             .value(count)?
             .map(|count| count & if bits == 64 { 63 } else { 31 });
         let value = value.map(|value| value & mask(bits));
-        if masked == Some(0) {
+        let ring_bits = u32::from(bits) + 1;
+        let reduced = masked.map(|masked| masked % u128::from(ring_bits));
+        let count = match semantics {
+            X86RotateCarrySemantics::Masked => masked,
+            X86RotateCarrySemantics::Ghidra => reduced,
+        };
+        if count == Some(0) {
             return self.stage_location(staged, effect, destination, at, value);
         }
         let (Some(value), Some(masked), Some(carry)) = (value, masked, self.flags.cf) else {
+            let overflow = match semantics {
+                X86RotateCarrySemantics::Masked => None,
+                X86RotateCarrySemantics::Ghidra if matches!(reduced, None | Some(1)) => None,
+                X86RotateCarrySemantics::Ghidra => self.flags.of,
+            };
             self.stage_flags(
                 staged,
                 effect,
                 FlagsValue {
                     cf: None,
-                    of: None,
+                    of: overflow,
                     ..self.flags
                 },
             );
             return self.stage_location(staged, effect, destination, at, None);
         };
-        let ring_bits = u32::from(bits) + 1;
         let steps = (masked % u128::from(ring_bits)) as u32;
         let ring = (u128::from(carry) << bits) | value;
         let ring_mask = (1u128 << ring_bits) - 1;
@@ -2993,13 +3576,26 @@ impl Machine {
         };
         let result = rotated & mask(bits);
         let new_carry = (rotated >> bits) & 1 == 1;
-        let overflow = (masked == 1).then(|| {
-            if left {
-                msb(result, bits) != new_carry
-            } else {
-                msb(value, bits) != carry
+        let overflow = match semantics {
+            X86RotateCarrySemantics::Masked => (masked == 1).then(|| {
+                if left {
+                    msb(result, bits) != new_carry
+                } else {
+                    msb(value, bits) != carry
+                }
+            }),
+            X86RotateCarrySemantics::Ghidra => {
+                if reduced == Some(1) {
+                    Some(if left {
+                        msb(result, bits) != new_carry
+                    } else {
+                        msb(value, bits) != carry
+                    })
+                } else {
+                    self.flags.of
+                }
             }
-        });
+        };
         self.stage_flags(
             staged,
             effect,
@@ -3071,6 +3667,83 @@ impl Machine {
 
     /// A string instruction run to completion on a private copy of the
     /// bytes it writes, so that later iterations read earlier ones.
+    /// `INS`/`OUTS` with or without `rep`, at 8 or 16 bits. `INS` stores what
+    /// the port returned, which is not IR state, so the stored bytes are
+    /// unknown; `OUTS` reads the word and writes it to the port, which no
+    /// tracked variable holds. Both advance their index in 16-bit arithmetic,
+    /// exactly as `stage_x86_string` does for `SI`/`DI`.
+    fn stage_x86_port_string(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        op: X86PortOp,
+        element_bits: u16,
+        repeat: X86Repeat,
+    ) -> Result<(), Unmodeled> {
+        if !matches!(element_bits, 8 | 16) || !op.valid_repeat(repeat) {
+            return unmodeled("port string form");
+        }
+        let (index, segment) = crate::decompile::ssa_build::real_mode_port_slices(op);
+        let [_, _, count, _] = crate::decompile::ssa_build::real_mode_string_slices();
+        let mask_index = mask(16);
+        let step = u128::from(element_bits / 8);
+        let base = self.segment(segment);
+        let mut pointer = self.slice(&index)?;
+        let mut counter = self.slice(&count)?;
+        let iterations = if repeat == X86Repeat::None {
+            Some(1)
+        } else {
+            counter
+        };
+        let Some(iterations) = iterations else {
+            staged.stop.get_or_insert(StopReason::PoisonAddress);
+            return Ok(());
+        };
+        if iterations > MAX_STRING_ITERATIONS {
+            return unmodeled("string repeat count");
+        }
+        let direction = match self.direction {
+            Some(direction) => direction,
+            None if iterations > 0 => {
+                staged.stop.get_or_insert(StopReason::PoisonAddress);
+                return Ok(());
+            }
+            None => 0,
+        };
+        let mut ran: u128 = 0;
+        while ran < iterations {
+            ran += 1;
+            // `segment(ES,DI)`/`segment(DS,SI)`: the base plus the
+            // zero-extended index.
+            let address = match (pointer, base) {
+                (Some(pointer), Some(base)) => Some(base.wrapping_add(pointer & mask_index)),
+                _ => None,
+            };
+            if op.writes_memory() {
+                // The port returned an unknown word.
+                self.stage_store(staged, effect, address, element_bits, None)?;
+            } else if address.is_none() {
+                staged.stop.get_or_insert(StopReason::PoisonAddress);
+                return Ok(());
+            }
+            pointer = pointer.map(|pointer| {
+                if direction == 0 {
+                    pointer.wrapping_add(step) & mask_index
+                } else {
+                    pointer.wrapping_sub(step) & mask_index
+                }
+            });
+            if repeat != X86Repeat::None {
+                counter = counter.map(|count| count - 1);
+            }
+        }
+        self.stage_register(staged, effect, &index, pointer, false)?;
+        if repeat != X86Repeat::None {
+            self.stage_register(staged, effect, &count, counter, false)?;
+        }
+        Ok(())
+    }
+
     fn stage_x86_string(
         &self,
         staged: &mut Staged,
@@ -3078,15 +3751,25 @@ impl Machine {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+        registers: &StringRegisters,
     ) -> Result<(), Unmodeled> {
         if !matches!(element_bits, 8 | 16 | 32 | 64) {
             return unmodeled("string element width");
         }
+        let mask_index = mask(registers.index_bits);
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register("rsi");
-        let mut rdi = self.register("rdi");
-        let mut rcx = self.register("rcx");
-        let mut rax = self.register("rax");
+        let source_base = match &registers.source_segment {
+            Some(segment) => self.segment(segment),
+            None => Some(0),
+        };
+        let destination_base = match &registers.destination_segment {
+            Some(segment) => self.segment(segment),
+            None => Some(0),
+        };
+        let mut rsi = self.slice(&registers.source_index)?;
+        let mut rdi = self.slice(&registers.destination_index)?;
+        let mut rcx = self.slice(&registers.count)?;
+        let mut rax = self.slice(&registers.accumulator)?;
         let mut flags = self.flags;
         let mut written: HashMap<u64, Option<u8>> = HashMap::new();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
@@ -3125,14 +3808,22 @@ impl Machine {
             // No iteration moves an index.
             None => 0,
         };
+        // `ia.sinc:1454` advances `SI`/`DI` in 16-bit arithmetic in real
+        // mode, so the index wraps at the address width.
         let advance = |index: Scalar| {
             index.map(|index| {
                 if direction == 0 {
-                    index.wrapping_add(step) & mask(64)
+                    index.wrapping_add(step) & mask_index
                 } else {
-                    index.wrapping_sub(step) & mask(64)
+                    index.wrapping_sub(step) & mask_index
                 }
             })
+        };
+        // `segment(seg, index)` is the segment base plus the zero-extended
+        // index.
+        let address = |index: Scalar, base: Scalar| match (index, base) {
+            (Some(index), Some(base)) => Some(base.wrapping_add(index & mask_index)),
+            _ => None,
         };
         let mut ran = 0;
         while ran < iterations {
@@ -3143,15 +3834,15 @@ impl Machine {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
                     }
-                    let value = load(&written, rsi);
-                    let at = rdi.expect("checked") as u64;
+                    let value = load(&written, address(rsi, source_base));
+                    let at = address(rdi, destination_base).expect("checked") as u64;
                     for (address, byte) in store_bytes(at, element_bits, value) {
                         written.insert(address, byte);
                     }
                     order.push((at, element_bits, value));
                 }
                 X86StringOp::Store => {
-                    let Some(at) = rdi else {
+                    let Some(at) = address(rdi, destination_base) else {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
                     };
@@ -3166,7 +3857,7 @@ impl Machine {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
                     }
-                    let value = load(&written, rsi);
+                    let value = load(&written, address(rsi, source_base));
                     rax = match (element_bits, value, rax) {
                         (32 | 64, value, _) => value,
                         (_, Some(value), Some(old)) => Some((old & !mask(element_bits)) | value),
@@ -3179,7 +3870,7 @@ impl Machine {
                             staged.stop.get_or_insert(StopReason::PoisonAddress);
                             return Ok(());
                         }
-                        load(&written, rsi)
+                        load(&written, address(rsi, source_base))
                     } else {
                         rax.map(|rax| rax & mask(element_bits))
                     };
@@ -3187,7 +3878,7 @@ impl Machine {
                         staged.stop.get_or_insert(StopReason::PoisonAddress);
                         return Ok(());
                     }
-                    let second = load(&written, rdi);
+                    let second = load(&written, address(rdi, destination_base));
                     flags = self::flags(
                         FlagRule::X86Subtract,
                         BinaryOp::Subtract,
@@ -3221,30 +3912,190 @@ impl Machine {
                 }
             }
         }
-        let register = |root: &str| RegisterSlice {
-            root: root.into(),
-            low_bit: 0,
-            bits: 64,
-        };
         for (at, bits, value) in order {
             self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
         }
         if op.reads_source_index() {
-            self.stage_register(staged, effect, &register("rsi"), rsi, false)?;
+            self.stage_register(staged, effect, &registers.source_index, rsi, false)?;
         }
         if op.reads_destination_index() {
-            self.stage_register(staged, effect, &register("rdi"), rdi, false)?;
+            self.stage_register(staged, effect, &registers.destination_index, rdi, false)?;
         }
         if repeat != X86Repeat::None {
-            self.stage_register(staged, effect, &register("rcx"), rcx, false)?;
+            self.stage_register(staged, effect, &registers.count, rcx, false)?;
         }
         if op == X86StringOp::Load {
-            self.stage_register(staged, effect, &register("rax"), rax, false)?;
+            self.stage_register(staged, effect, &registers.accumulator, rax, false)?;
         }
         if op.compares() && ran > 0 {
             self.stage_flags(staged, effect, flags);
         }
         Ok(())
+    }
+
+    /// A word load that sees bytes this instruction already staged. The
+    /// generic `ENTER` copy loop can read a source that an earlier iteration
+    /// or the obligatory BP push has just written; `ia.sinc:3447` fixes the
+    /// order, so later loads must observe those earlier stores.
+    fn staged_load(&self, staged: &Staged, address: u64, bits: u16) -> Scalar {
+        let mut value = 0u128;
+        for index in 0..u64::from(bits / 8) {
+            let at = address.wrapping_add(index);
+            let byte = match staged
+                .bytes
+                .iter()
+                .rev()
+                .find(|(written, _)| *written == at)
+            {
+                Some((_, byte)) => (*byte)?,
+                None => self.load(at, 8)? as u8,
+            };
+            value |= u128::from(byte) << (index * 8);
+        }
+        Some(value)
+    }
+
+    /// `ia.sinc:3406`/`:3412`/`:3447` as one sequential effect: push the
+    /// entry BP, copy the caller's frame chain down the stack, push the saved
+    /// SP, then allocate the new frame. All offsets and the final SP wrap at
+    /// 16 bits; stack addresses add the real-mode `SS` base and wrap at the
+    /// model's 32-bit linear width.
+    fn stage_x86_enter(
+        &self,
+        staged: &mut Staged,
+        effect: usize,
+        allocation: u16,
+        frames: u8,
+        source_segment: Option<&str>,
+    ) -> Result<(), Unmodeled> {
+        let (copies, pushes_frame_word) = crate::ir::x86_enter_shape(frames);
+        if copies > 0 && !pushes_frame_word {
+            return unmodeled("ENTER frame shape");
+        }
+        let source_segment = source_segment.unwrap_or("ds");
+        if !matches!(source_segment, "ds" | "cs" | "ss" | "es") {
+            return unmodeled("ENTER source segment");
+        }
+        let word = RegisterSlice {
+            root: "esp".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let bp_word = RegisterSlice {
+            root: "ebp".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let sp = self.register("esp").map(|value| value & mask(16));
+        let bp = self.register("ebp").map(|value| value & mask(16));
+        let ss = self.segment("ss");
+        let stack = |displacement: u128| -> Scalar {
+            let (Some(sp), Some(base)) = (sp, ss) else {
+                return None;
+            };
+            let offset = sp.wrapping_sub(displacement) & mask(16);
+            Some(base.wrapping_add(offset) & mask(32))
+        };
+        let frame_temp = sp.map(|sp| sp.wrapping_sub(2) & mask(16));
+        self.stage_store(staged, effect, stack(2), 16, bp)?;
+        if copies > 0 {
+            let source_base = self.segment(source_segment);
+            for copy in 1..=u128::from(copies) {
+                let source = match (source_base, bp) {
+                    (Some(base), Some(bp)) => {
+                        let offset = bp.wrapping_sub(copy.wrapping_mul(2)) & mask(16);
+                        Some(base.wrapping_add(offset) & mask(32))
+                    }
+                    _ => None,
+                };
+                let value = match source {
+                    Some(address) => self.staged_load(staged, address as u64, 16),
+                    None => None,
+                };
+                self.stage_store(staged, effect, stack(2 + copy * 2), 16, value)?;
+            }
+        }
+        if pushes_frame_word {
+            self.stage_store(
+                staged,
+                effect,
+                stack(4 + u128::from(crate::ir::x86_enter_frame_words(frames)) * 2),
+                16,
+                frame_temp,
+            )?;
+        }
+        self.stage_register(staged, effect, &bp_word, frame_temp, false)?;
+        let final_sp = sp.map(|sp| {
+            let pushed = 2
+                + u128::from(pushes_frame_word) * 2
+                + u128::from(crate::ir::x86_enter_frame_words(frames)) * 2;
+            sp.wrapping_sub(pushed).wrapping_sub(u128::from(allocation)) & mask(16)
+        });
+        self.stage_register(staged, effect, &word, final_sp, false)?;
+        Ok(())
+    }
+}
+
+/// The registers a string instruction names, and the segments its two
+/// addresses go through: flat 64-bit `rsi`/`rdi`/`rcx`/`rax` with no segment,
+/// or the real-mode 16-bit slices of `esi`/`edi`/`ecx`/`eax` read through
+/// `DS:SI` and `ES:DI`, as `ia.sinc`'s `dseSI*`/`eseDI*` compute them.
+struct StringRegisters {
+    index_bits: u16,
+    source_index: RegisterSlice,
+    destination_index: RegisterSlice,
+    count: RegisterSlice,
+    accumulator: RegisterSlice,
+    source_segment: Option<String>,
+    destination_segment: Option<String>,
+}
+
+impl StringRegisters {
+    fn flat() -> Self {
+        let whole = |root: &str| RegisterSlice {
+            root: root.into(),
+            low_bit: 0,
+            bits: 64,
+        };
+        Self {
+            index_bits: 64,
+            source_index: whole("rsi"),
+            destination_index: whole("rdi"),
+            count: whole("rcx"),
+            accumulator: whole("rax"),
+            source_segment: None,
+            destination_segment: None,
+        }
+    }
+
+    fn real_mode() -> Self {
+        let [source_index, destination_index, count, accumulator] =
+            crate::decompile::ssa_build::real_mode_string_slices();
+        Self {
+            index_bits: 16,
+            source_index,
+            destination_index,
+            count,
+            accumulator,
+            source_segment: Some("ds".to_owned()),
+            destination_segment: Some("es".to_owned()),
+        }
+    }
+
+    /// The real-mode registers with `ia.sinc:1119-1125`'s `seg16` source
+    /// segment. `None` and `ds` are the default `DS:SI`; `cs`, `ss` and `es`
+    /// replace only the source, and the destination stays `ES:DI`
+    /// (`ia.sinc:1458-1461`).
+    fn real_mode_with_source_segment(segment: Option<&str>) -> Result<Self, Unmodeled> {
+        let mut registers = Self::real_mode();
+        let Some(segment) = segment else {
+            return Ok(registers);
+        };
+        if !matches!(segment, "cs" | "ss" | "ds" | "es") {
+            return unmodeled("real-mode string source segment");
+        }
+        registers.source_segment = Some(segment.to_owned());
+        Ok(registers)
     }
 }
 
@@ -3503,6 +4354,9 @@ impl HirRun<'_> {
                     Variable::Nzcv => V::Flags(initial_nzcv(self.seed)),
                     Variable::Memory => V::Mem(0),
                     Variable::DirectionFlag => V::Int(Some(initial_direction(self.seed))),
+                    Variable::X86ControlFlag { flag } => {
+                        V::Int(Some(initial_control_flag(self.seed, *flag)))
+                    }
                 })
             }
             Op::Unknown { .. } => Ok(match value.class {

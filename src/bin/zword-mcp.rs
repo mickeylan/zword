@@ -5701,6 +5701,16 @@ impl Zword {
                 | artifact::ArtifactKind::Ne
                 | artifact::ArtifactKind::Le
                 | artifact::ArtifactKind::Lx => "unsupported",
+                artifact::ArtifactKind::DosMz => {
+                    if info.dos.is_some() {
+                        "complete"
+                    } else {
+                        "failed"
+                    }
+                }
+                // A COM image has no header to report: the block layout is
+                // complete as soon as the image opens.
+                artifact::ArtifactKind::DosCom => "complete",
                 artifact::ArtifactKind::Pe => match info.clr.as_ref().map(|clr| clr.status) {
                     Some(status) => status,
                     None if pe_header

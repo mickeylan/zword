@@ -409,6 +409,8 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
             }
             // The load replaces the incremented stack pointer.
         }
+        // A 32-bit operand never names a segment base.
+        Location::SegmentBase { .. } => return None,
         Location::Memory { address, .. } => {
             // POP addresses its destination using the incremented ESP.
             if address.base.as_ref().is_some_and(|base| base.root == "esp") {

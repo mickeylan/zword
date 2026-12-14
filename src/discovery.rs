@@ -2318,6 +2318,20 @@ impl Traversal<'_> {
                         self.warnings.insert("trap has unresolved successors");
                         break;
                     }
+                    // `INT imm8` in a real-mode DOS image: a call through the
+                    // interrupt vector table, which the file does not declare,
+                    // so the service returns to the next instruction and
+                    // traversal continues there. `INT 20h` terminates the
+                    // program and keeps ending the block.
+                    FlowControl::Interrupt
+                        if self.isa == InstructionSet::X86_16
+                            && crate::dos::is_format(&self.image.info.format)
+                            && matches!(
+                                &instruction,
+                                DecodedInstruction::X86_16(instruction)
+                                    if instruction.mnemonic() == Mnemonic::Int
+                                        && instruction.immediate8() != 0x20
+                            ) => {}
                     FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => break,
                     FlowControl::Next => {}
                 }
@@ -3216,6 +3230,9 @@ impl Traversal<'_> {
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
             InstructionSet::X86 | InstructionSet::X86_32 => 3,
+            // MS-DOS code has no linker padding and no prologue convention
+            // this scan recognises.
+            InstructionSet::X86_16 => return 0,
             InstructionSet::Aarch64 => 15,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI

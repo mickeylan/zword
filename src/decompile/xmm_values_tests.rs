@@ -939,6 +939,9 @@ mod native {
                     Location::Register { slice } => {
                         (read[slice.root.as_str()] >> slice.low_bit) & mask(source_bits)
                     }
+                    Location::SegmentBase { .. } => {
+                        panic!("a vector source is never a segment base")
+                    }
                     Location::Memory { address, bits } => {
                         let parts = address.clone().into_parts();
                         assert!(parts.index.is_none() && parts.segment.is_none());

@@ -12,7 +12,8 @@ use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
     PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86RotateCarrySemantics, X86StringOp,
+    X86SystemOp, register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -470,6 +471,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let address = self.address(address)?;
                 self.load(address, *bits)
             }
+            // The emulator runs the native profiles; a real-mode segment base
+            // is not one of their state variables.
+            Location::SegmentBase { .. } => Err(Stop::Unmodeled("segment base read".to_owned())),
         }
     }
 
@@ -478,6 +482,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { bits, .. } => *bits,
+                Location::SegmentBase { .. } => {
+                    return Err(Stop::Unmodeled("segment base read".to_owned()));
+                }
             },
             Value::ReadMemoryLanes { bits, .. }
             | Value::Constant { bits, .. }
@@ -687,6 +694,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         zero_upper: bool,
     ) -> Result<(), Stop> {
         match destination {
+            Location::SegmentBase { .. } => {
+                return Err(Stop::Unmodeled("segment base write".to_owned()));
+            }
             Location::Register { slice } => {
                 self.pending.push(Pending::Register {
                     root: slice.root.clone(),
@@ -902,11 +912,39 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             Effect::BoundedOpaque { reason, .. } => {
                 return Err(Stop::Unmodeled(reason.clone()));
             }
+            // `ia.sinc:765` `define pcodeop in;` / `:766` `define pcodeop out;`:
+            // port I/O reaches devices the emulator does not hold, so the
+            // value a port would return has no definition here.
+            Effect::X86PortIn { .. } | Effect::X86PortOut { .. } | Effect::X86PortString { .. } => {
+                return Err(Stop::Unmodeled(
+                    "port I/O reaches devices the emulator does not model".into(),
+                ));
+            }
+            // `PUSHF`/`POPF` need the status flags and the flag word, which
+            // only the real-mode evaluator stages.
+            Effect::X86PushFlags { .. } | Effect::X86PopFlags { .. } => {
+                return Err(Stop::Unmodeled(
+                    "the flag word is only modeled for real mode".into(),
+                ));
+            }
             Effect::X86FlagUpdate { flag, update } => {
                 let mut flags = self.flags();
+                // The status flags `packflags` packs besides DF are only
+                // tracked for real mode, where `PUSHF`/`POPF` need them.
+                if matches!(
+                    flag,
+                    X86Flag::Interrupt | X86Flag::Trap | X86Flag::NestedTask
+                ) {
+                    return Err(Stop::Unmodeled(
+                        "the packed status flags are only modeled for real mode".into(),
+                    ));
+                }
                 let target = match flag {
                     X86Flag::Carry => &mut flags.cf,
                     X86Flag::Direction => &mut flags.df,
+                    X86Flag::Interrupt | X86Flag::Trap | X86Flag::NestedTask => {
+                        unreachable!("rejected above")
+                    }
                 };
                 *target = match update {
                     X86BitUpdate::Set => Some(true),
@@ -930,6 +968,27 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     root: RegisterName::new("rax"),
                     low: 8,
                     bits: 8,
+                    value: ah,
+                    zero_upper: false,
+                });
+            }
+            // `ia.sinc:3798` for real mode: the same byte, written to the
+            // slice the effect names instead of a fixed `rax` high byte.
+            Effect::X86LoadAhReal { destination } => {
+                let flags = self.machine.flags;
+                let bit = |flag: Option<bool>, name: &str, position: u32| {
+                    defined(flag, name).map(|flag| u128::from(flag) << position)
+                };
+                let ah = bit(flags.sf, "SF", 7)?
+                    | bit(flags.zf, "ZF", 6)?
+                    | bit(flags.af, "AF", 4)?
+                    | bit(flags.pf, "PF", 2)?
+                    | 2
+                    | bit(flags.cf, "CF", 0)?;
+                self.pending.push(Pending::Register {
+                    root: RegisterName::new(&destination.root),
+                    low: destination.low_bit,
+                    bits: destination.bits,
                     value: ah,
                     zero_upper: false,
                 });
@@ -1036,7 +1095,11 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 count,
                 left,
                 bits,
+                semantics,
             } => {
+                if *semantics == X86RotateCarrySemantics::Ghidra && !matches!(*bits, 8 | 16) {
+                    return Err(Stop::Unmodeled("Ghidra carry-rotate width".to_owned()));
+                }
                 let old = self.read(destination)?;
                 let masked = self.value(count)? & if *bits == 64 { 63 } else { 31 };
                 let steps = match bits {
@@ -1046,29 +1109,42 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 } as u32;
                 let width = u32::from(*bits) + 1;
                 let ring = mask(width as u16);
-                let old_carry = if masked == 0 {
-                    false
-                } else {
-                    defined(self.machine.flags.cf, "CF")?
+                let zero = match semantics {
+                    X86RotateCarrySemantics::Masked => masked == 0,
+                    X86RotateCarrySemantics::Ghidra => steps == 0,
                 };
-                let wide = old | (u128::from(old_carry) << bits);
-                let rotated = if steps == 0 {
-                    wide
-                } else if *left {
-                    ((wide << steps) | (wide >> (width - steps))) & ring
+                if zero {
+                    self.update(destination, old)?;
                 } else {
-                    ((wide >> steps) | (wide << (width - steps))) & ring
-                };
-                let new = rotated & mask(*bits);
-                let carry = (rotated >> bits) & 1 == 1;
-                self.update(destination, new)?;
-                if masked != 0 {
+                    let old_carry = defined(self.machine.flags.cf, "CF")?;
+                    let wide = old | (u128::from(old_carry) << bits);
+                    let rotated = if *left {
+                        ((wide << steps) | (wide >> (width - steps))) & ring
+                    } else {
+                        ((wide >> steps) | (wide << (width - steps))) & ring
+                    };
+                    let new = rotated & mask(*bits);
+                    let carry = (rotated >> bits) & 1 == 1;
+                    self.update(destination, new)?;
                     let mut flags = self.machine.flags;
                     flags.cf = Some(carry);
-                    flags.of = match (masked, left) {
-                        (1, true) => Some(msb(new, *bits) != carry),
-                        (1, false) => Some(msb(old, *bits) != old_carry),
-                        _ => None,
+                    flags.of = match semantics {
+                        X86RotateCarrySemantics::Masked => match (masked, left) {
+                            (1, true) => Some(msb(new, *bits) != carry),
+                            (1, false) => Some(msb(old, *bits) != old_carry),
+                            _ => None,
+                        },
+                        X86RotateCarrySemantics::Ghidra => {
+                            if steps == 1 {
+                                Some(if *left {
+                                    msb(new, *bits) != carry
+                                } else {
+                                    msb(old, *bits) != old_carry
+                                })
+                            } else {
+                                flags.of
+                            }
+                        }
                     };
                     self.pending.push(Pending::Flags(flags));
                 }
@@ -1138,6 +1214,31 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                         self.write_location(destination, old, false)?;
                     }
                 }
+            }
+            // `lockable.sinc:1228-1249`: one always-locked transaction. Both
+            // operands are read before either result commits.
+            Effect::X86Exchange {
+                address,
+                register,
+                bits,
+            } => {
+                if !matches!(bits, 8 | 16) || u16::from(register.bits) != *bits {
+                    return Err(Stop::Unmodeled("memory exchange width".to_owned()));
+                }
+                let memory = Location::Memory {
+                    address: address.clone(),
+                    bits: *bits,
+                };
+                let old_memory = self.read(&memory)?;
+                let old_register = self.machine.read_slice(register);
+                self.write_location(&memory, old_register, false)?;
+                self.write_location(
+                    &Location::Register {
+                        slice: register.clone(),
+                    },
+                    old_memory,
+                    false,
+                )?;
             }
             Effect::X86CountBranch {
                 target,
@@ -1749,6 +1850,34 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 X86Flags {
                     cf: Some(carry),
                     of: (masked == 1).then_some(overflow),
+                    ..previous
+                }
+            }
+            FlagRule::X86RotatePreserveOf => {
+                let masked = right & if bits == 64 { 63 } else { 31 };
+                if masked == 0 {
+                    return Ok(previous);
+                }
+                let result = binary(op, left, right, bits);
+                let (carry, overflow) = match op {
+                    BinaryOp::RotateLeft => {
+                        (result & 1 == 1, msb(result, bits) != (result & 1 == 1))
+                    }
+                    BinaryOp::RotateRight => (
+                        msb(result, bits),
+                        msb(result, bits) != ((result >> (bits - 2)) & 1 == 1),
+                    ),
+                    other => {
+                        return Err(Stop::Unmodeled(format!("rotate flags with {other:?}")));
+                    }
+                };
+                X86Flags {
+                    cf: Some(carry),
+                    of: if masked == 1 {
+                        Some(overflow)
+                    } else {
+                        previous.of
+                    },
                     ..previous
                 }
             }

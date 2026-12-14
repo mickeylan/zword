@@ -580,6 +580,11 @@ pub fn open_image(
         | ArtifactKind::Xbe
         // A COFF object is analyzed through its laid-out image (coff_obj).
         | ArtifactKind::CoffObject
+        // A DOS executable is a real-mode 16-bit image: its blocks, entry and
+        // limited instruction semantics are loaded, so it opens like any
+        // other native image.
+        | ArtifactKind::DosMz
+        | ArtifactKind::DosCom
         | ArtifactKind::MachOSliceView
         | ArtifactKind::MachOFilesetView
         | ArtifactKind::DyldCacheView

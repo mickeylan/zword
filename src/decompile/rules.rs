@@ -1192,7 +1192,10 @@ fn flags_def(cx: &mut Cx<'_>, id: ValueId) -> Option<FlagsDef> {
 /// A shift or rotate by a constant count of zero leaves the flags alone.
 fn flags_zero_count(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     let def = flags_def(cx, v)?;
-    if !matches!(def.rule, FlagRule::X86Shift | FlagRule::X86Rotate) {
+    if !matches!(
+        def.rule,
+        FlagRule::X86Shift | FlagRule::X86Rotate | FlagRule::X86RotatePreserveOf
+    ) {
         return None;
     }
     let count = cx.constant(def.b)?;
@@ -1676,7 +1679,7 @@ fn cond_x86_bit_test(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
                     }
                 }
             }
-            Location::Memory { .. } => return None,
+            Location::Memory { .. } | Location::SegmentBase { .. } => return None,
         },
         _ => return None,
     };

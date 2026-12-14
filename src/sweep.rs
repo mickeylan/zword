@@ -510,6 +510,16 @@ fn is_sealed_profile(name: &str) -> bool {
             | XTENSA_SWEEP_PROFILE
             | PPU_SWEEP_PROFILE
             | SPU_SWEEP_PROFILE
+            | DOS_SWEEP_PROFILE
+            | DOS_ROTATE_CARRY_SWEEP_PROFILE
+            | DOS_FAR_POINTER_SWEEP_PROFILE
+            | DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+            | DOS_ENTER_GROUPED_SWEEP_PROFILE
+            | DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE
+            | DOS_IRET_JUMP_SWEEP_PROFILE
+            | DOS_DECIMAL_SWEEP_PROFILE
+            | DOS_ROTATE_MULTI_SWEEP_PROFILE
+            | DOS_ROTATE_SWEEP_PROFILE
             | LEGACY_V71_SWEEP_PROFILE
             | LEGACY_V69_SWEEP_PROFILE
             | LEGACY_V68_SWEEP_PROFILE
@@ -908,6 +918,65 @@ const MACHO_METADATA_STARTS_DISCOVERY: &str = concat!(identity_version!(), "+ima
 /// under an earlier semantic key: the keys of plans made before that layer
 /// (`*_newest_key`) take the v125 marker alone. When a later layer moves
 /// this key to the plans made before it, it keeps both markers.
+/// Sweep v126: a 16-bit real-mode MS-DOS executable (`dos-mz` or `dos-com`).
+/// Before it, `snapshot_sweep_profile` gave every MZ image that is not PE the
+/// x86-64 `SWEEP_PROFILE` identity, so a DOS plan would have claimed a
+/// profile whose discovery, limits and IR schema are not its own. The plan
+/// retains row 116 / schema 94 for replay. New semantics get a new identity.
+const DOS_ROTATE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v138");
+
+/// Sweep v127: Ghidra-preserving multi-bit ROL/ROR, row 117 / schema 95.
+/// New DOS plans use v128; this name replays a v127 plan.
+const DOS_ROTATE_MULTI_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v139");
+
+/// Sweep v128: the decimal-adjust family, row 118 / schema 96. It retains
+/// row 117 / schema 95 for a v127 replay.
+const DOS_DECIMAL_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v140");
+
+/// Sweep v129: `IRET` and the indirect near/far jumps, row 119 / schema 97.
+/// The plan retains row 118 / schema 96 for a v128 replay.
+const DOS_IRET_JUMP_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v141");
+
+/// Sweep v130: `WAIT` and Ghidra's `HLT` self-loop, row 120 / schema 98. The
+/// plan retains row 119 / schema 97 for a v129 replay.
+const DOS_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v142");
+
+/// Sweep v131: multi-bit `RCL`/`RCR` with Ghidra's modulo-9/17 ring and
+/// preserved OF, row 121 / schema 99. The plan retains row 120 / schema 98 for
+/// a v130 replay.
+const DOS_ROTATE_CARRY_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v143");
+
+/// Sweep v132: the contiguous 32-bit far-pointer reads of `CALLF Mem` and
+/// `LDS`/`LES`/`LSS`, and the direct `JMPF ptr1616` CS state, row 122 /
+/// schema 100. The plan retains row 121 / schema 99 for a v131 replay.
+const DOS_FAR_POINTER_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v144");
+
+/// Sweep v133: the source-segment override of `MOVS`/`CMPS`/`LODS`, row 123 /
+/// schema 101. The plan retains row 122 / schema 100 for a v132 replay.
+const DOS_STRING_SEGMENT_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v145");
+
+/// Sweep v134: the `ENTER` frame-copy audit, row 124 / schema 102. Flat
+/// forms stay exact; one-level and generic copies are explicitly Opaque
+/// pending grouped/sequential memory support. v133 retains schema 101 replay.
+const DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v146");
+
+/// Sweep v135: the complete 16-bit-address `ENTER` family as one sequential
+/// stack effect, CS-relative sources, row 125 / schema 103. v134 retains row 124 /
+/// schema 102 replay.
+const DOS_ENTER_GROUPED_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v147");
+
+/// Sweep v136: the memory `XCHG` family as one locked exchange, row 126 /
+/// schema 104. v135 retains row 125 / schema 103 replay.
+const DOS_MEMORY_EXCHANGE_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v148");
+
+/// The key of a new plan: the latest semantic key, plus the v125 discovery
+/// marker for the formats whose discovery it changes.
 fn newest_key(key: ProfileKey) -> ProfileKey {
     with_macho_metadata_starts_discovery(with_stub_padding_discovery(latest_semantic_key(key)))
 }
@@ -1895,6 +1964,21 @@ fn profile(name: &str) -> ProfileKey {
         | LEGACY_V47_SWEEP_PROFILE => crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION,
         LEGACY_V46_SWEEP_PROFILE => IR_SCHEMA_VERSION,
         LEGACY_V45_SWEEP_PROFILE => X86_CORE_IR_SCHEMA_VERSION,
+        // A DOS plan lifts with the newest 16-bit real-mode schema, the one
+        // its row 121 lifts with.
+        DOS_ROTATE_SWEEP_PROFILE => crate::ir::X86_16_ROTATE_IR_SCHEMA_VERSION,
+        DOS_ROTATE_MULTI_SWEEP_PROFILE => crate::ir::X86_16_ROTATE_MULTI_IR_SCHEMA_VERSION,
+        DOS_DECIMAL_SWEEP_PROFILE => crate::ir::X86_16_DECIMAL_IR_SCHEMA_VERSION,
+        DOS_IRET_JUMP_SWEEP_PROFILE => crate::ir::X86_16_IRET_JUMP_IR_SCHEMA_VERSION,
+        DOS_SWEEP_PROFILE => crate::ir::X86_16_SYSTEM_IR_SCHEMA_VERSION,
+        DOS_ROTATE_CARRY_SWEEP_PROFILE => crate::ir::X86_16_ROTATE_CARRY_IR_SCHEMA_VERSION,
+        DOS_FAR_POINTER_SWEEP_PROFILE => crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION,
+        DOS_STRING_SEGMENT_SWEEP_PROFILE => crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION,
+        DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE => {
+            crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION
+        }
+        DOS_ENTER_GROUPED_SWEEP_PROFILE => crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION,
+        DOS_MEMORY_EXCHANGE_SWEEP_PROFILE => crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
         LEGACY_V44_SWEEP_PROFILE => AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
         LEGACY_V43_SWEEP_PROFILE => AARCH64_ARITHMETIC_IR_SCHEMA_VERSION,
         LEGACY_V42_SWEEP_PROFILE => AARCH64_ROUNDING_IR_SCHEMA_VERSION,
@@ -1971,6 +2055,45 @@ fn profile(name: &str) -> ProfileKey {
         // selection.
         PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks())
+        }
+        DOS_ROTATE_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_ROTATE_PROFILE)
+                .expect("frozen DOS rotate profile")
+        }
+        DOS_ROTATE_MULTI_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_ROTATE_MULTI_PROFILE)
+                .expect("frozen DOS multi-bit rotate profile")
+        }
+        DOS_DECIMAL_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_DECIMAL_PROFILE)
+                .expect("frozen DOS decimal profile")
+        }
+        DOS_SWEEP_PROFILE => semantic_profiles::profile(semantic_profiles::X86_16_SYSTEM_PROFILE)
+            .expect("frozen DOS system profile"),
+        DOS_ROTATE_CARRY_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_ROTATE_CARRY_PROFILE)
+                .expect("frozen DOS rotate-carry profile")
+        }
+        DOS_FAR_POINTER_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_FAR_POINTER_PROFILE)
+                .expect("frozen DOS far-pointer profile")
+        }
+        DOS_STRING_SEGMENT_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_STRING_SEGMENT_PROFILE)
+                .expect("frozen DOS string-segment profile")
+        }
+        DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_ENTER_FRAMES_OVERLAP_PROFILE)
+                .expect("frozen DOS ENTER-frames-overlap profile")
+        }
+        DOS_ENTER_GROUPED_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_ENTER_GROUPED_PROFILE)
+                .expect("frozen DOS ENTER-grouped profile")
+        }
+        DOS_MEMORY_EXCHANGE_SWEEP_PROFILE => semantic_profiles::x86_16_real_mode(),
+        DOS_IRET_JUMP_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_IRET_JUMP_PROFILE)
+                .expect("frozen DOS IRET and indirect-jump profile")
         }
         PE_X64_GUARD_DISPATCH_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_guard_dispatch())
@@ -2698,6 +2821,25 @@ fn snapshot_pe32_plus_machine(file: &mut File) -> Option<u16> {
 
 const MACHO_AES_HEADER_BYTES: usize = 32;
 
+/// Whether an MZ file is a 16-bit real-mode DOS executable rather than a
+/// newer container that keeps the DOS stub: `e_lfanew` names no PE, NE, LE or
+/// LX header. Those formats have their own probes above; this one catches the
+/// file whose `e_lfanew` is absent, zero, or points at bytes that hold none of
+/// those signatures, which is what the MZ loader accepts as a DOS program.
+fn snapshot_is_dos_mz(file: &mut File) -> bool {
+    let mut offset = [0; 4];
+    if file.seek(SeekFrom::Start(0x3c)).is_err() || file.read_exact(&mut offset).is_err() {
+        // An MZ image may end before `e_lfanew`; the loader still reads it.
+        return true;
+    }
+    let offset = u64::from(u32::from_le_bytes(offset));
+    let mut magic = [0; 4];
+    if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut magic).is_err() {
+        return true;
+    }
+    !matches!(&magic[..2], b"PE" | b"NE" | b"LE" | b"LX")
+}
+
 // The thin desktop test chose between v111 and v110; v117 serves both, and
 // the tests keep checking the rule those plans were made with.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2813,6 +2955,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
                 Some(0x8664) => PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE,
                 Some(0xaa64) => PE_AARCH64_SWEEP_PROFILE,
                 _ if snapshot_is_pe32_i386(&mut file) => PE_I386_IMPORT_THUNKS_SWEEP_PROFILE,
+                _ if snapshot_is_dos_mz(&mut file) => DOS_MEMORY_EXCHANGE_SWEEP_PROFILE,
                 _ => SWEEP_PROFILE,
             },
             false,
@@ -3288,6 +3431,20 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
         ArtifactKind::CoffObject => {
             return crate::coff_obj::probe(head, length)
                 .and_then(crate::coff_obj::unsupported_reason);
+        }
+        ArtifactKind::DosMz => {
+            "this is a 16-bit MS-DOS MZ executable. Its header, segments, relocations and \
+             entry are loaded; functions are discovered from the entry and its direct calls, \
+             and decoded and lifted as real-mode 16-bit x86 under the DOS sweep profile. \
+             Dispatch through the interrupt vector and through computed jumps stays \
+             unresolved, so coverage is entry-reachable code only"
+        }
+        ArtifactKind::DosCom => {
+            "this is a 16-bit MS-DOS COM executable: one code block at 0x100 behind a 0x100-byte \
+             PSP, with no header, segments or relocations. Functions are discovered from the \
+             entry and its direct calls, and decoded and lifted as real-mode 16-bit x86 under \
+             the DOS sweep profile. Dispatch through the interrupt vector and through computed \
+             jumps stays unresolved, so coverage is entry-reachable code only"
         }
         ArtifactKind::Ne => crate::pe_header::legacy::LegacyFormat::Ne.reason(),
         ArtifactKind::Le => crate::pe_header::legacy::LegacyFormat::Le.reason(),
@@ -4347,6 +4504,23 @@ impl SweepRunner {
             Some(LEGACY_V16_SWEEP_PROFILE) => AnalysisProfile::MachoTables,
             Some(LEGACY_V15_SWEEP_PROFILE) => AnalysisProfile::ElfTables,
             Some(LEGACY_V14_SWEEP_PROFILE) => AnalysisProfile::X86Tables,
+            // A 16-bit DOS plan decodes with the same profile a single
+            // `analyze_function` call uses.
+            Some(
+                DOS_SWEEP_PROFILE
+                | DOS_ROTATE_CARRY_SWEEP_PROFILE
+                | DOS_FAR_POINTER_SWEEP_PROFILE
+                | DOS_STRING_SEGMENT_SWEEP_PROFILE
+                | DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+                | DOS_ENTER_GROUPED_SWEEP_PROFILE
+                | DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE,
+            ) => AnalysisProfile::DosSystem,
+            Some(
+                DOS_IRET_JUMP_SWEEP_PROFILE
+                    | DOS_DECIMAL_SWEEP_PROFILE
+                    | DOS_ROTATE_MULTI_SWEEP_PROFILE
+                    | DOS_ROTATE_SWEEP_PROFILE,
+            ) => AnalysisProfile::Current,
             _ => AnalysisProfile::Direct,
         };
         let semantic_profile = semantic_profile_of(manifest.profile.as_ref());
@@ -6400,6 +6574,25 @@ fn decode_sweep_manifest(
         manifest.binary_id == binary_id
             && manifest.sweep_id == sweep_id
             && match (&manifest.profile, manifest.profile_version.as_deref()) {
+                (
+                    Some(profile),
+                    Some(
+                        version @ (DOS_SWEEP_PROFILE
+                        | DOS_ROTATE_CARRY_SWEEP_PROFILE
+                        | DOS_FAR_POINTER_SWEEP_PROFILE
+                        | DOS_STRING_SEGMENT_SWEEP_PROFILE
+                        | DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+                        | DOS_ENTER_GROUPED_SWEEP_PROFILE
+                        | DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE
+                        | DOS_IRET_JUMP_SWEEP_PROFILE
+                        | DOS_DECIMAL_SWEEP_PROFILE
+                        | DOS_ROTATE_MULTI_SWEEP_PROFILE
+                        | DOS_ROTATE_SWEEP_PROFILE),
+                    ),
+                ) => {
+                    profile.name == version
+                        && profile_id_for(manifest.discovery.limits, profile)? == sweep_id
+                }
                 (
                     Some(profile),
                     Some(
@@ -12046,5 +12239,206 @@ mod tests {
             assert_eq!(Some(direct.artifact_id), legacy.decompilation_artifact_id);
         }
         assert_eq!(counted_zero, zero);
+    }
+
+    /// An MZ image with `e_lfanew` pointing at `at`, padded to 0x80 bytes.
+    fn mz_image(at: u32, signature: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x80];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&at.to_le_bytes());
+        let at = at as usize;
+        if at + signature.len() <= bytes.len() {
+            bytes[at..at + signature.len()].copy_from_slice(signature);
+        }
+        bytes
+    }
+
+    fn write_sweep_input(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("sweep-{name}-{}.bin", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_dos_mz_snapshot_plans_the_dos_sweep_profile() {
+        // A DOS executable: MZ with `e_lfanew` zero, so no newer header.
+        let path = write_sweep_input("dos-mz", &mz_image(0, b""));
+        assert_eq!(
+            super::snapshot_sweep_profile(&path).0,
+            super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+        );
+        // `e_lfanew` past the end is still a DOS program.
+        let path = write_sweep_input("dos-mz-far", &mz_image(0x4000, b""));
+        assert_eq!(
+            super::snapshot_sweep_profile(&path).0,
+            super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+        );
+        // A DOS stub in front of a newer container is not a DOS program.
+        for signature in [b"PE\0\0".as_slice(), b"NE", b"LE", b"LX"] {
+            let path = write_sweep_input("container", &mz_image(0x40, signature));
+            assert_ne!(
+                super::snapshot_sweep_profile(&path).0,
+                super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE,
+                "{signature:?} must keep its own profile"
+            );
+        }
+    }
+
+    #[test]
+    fn the_dos_sweep_key_uses_the_newest_real_mode_row_and_schema() {
+        let key = super::profile(super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE);
+        assert_eq!(key.name, super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE);
+        assert_eq!(
+            key.semantic_profile,
+            crate::decompile::profile::X86_16_MEMORY_EXCHANGE_PROFILE
+        );
+        assert_eq!(
+            key.ir_schema_version,
+            crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+        );
+        // The row itself is the one a DOS graph selects on its own, so a
+        // plan's identity and its functions agree.
+        assert_eq!(
+            crate::decompile::profile::x86_16_real_mode().id,
+            crate::decompile::profile::X86_16_MEMORY_EXCHANGE_PROFILE
+        );
+        assert!(super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE.ends_with("+image-sweep-v148"));
+        assert!(super::is_sealed_profile(
+            super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+        ));
+        let frozen_enter = super::profile(super::DOS_ENTER_GROUPED_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_enter.ir_schema_version,
+            crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_enter.semantic_profile,
+            crate::decompile::profile::X86_16_ENTER_GROUPED_PROFILE
+        );
+        // A v134 plan keeps row 124 / schema 102 for replay.
+        let frozen_grouped = super::profile(super::DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_grouped.ir_schema_version,
+            crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_grouped.semantic_profile,
+            crate::decompile::profile::X86_16_ENTER_FRAMES_OVERLAP_PROFILE
+        );
+        assert!(super::is_sealed_profile(
+            super::DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE
+        ));
+        // A v133 plan keeps row 123 / schema 101 for replay.
+        let frozen_string = super::profile(super::DOS_STRING_SEGMENT_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_string.ir_schema_version,
+            crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_string.semantic_profile,
+            crate::decompile::profile::X86_16_STRING_SEGMENT_PROFILE
+        );
+        assert!(super::DOS_STRING_SEGMENT_SWEEP_PROFILE.ends_with("+image-sweep-v145"));
+        // A v132 plan keeps row 122 / schema 100 for replay.
+        let frozen_far_pointer = super::profile(super::DOS_FAR_POINTER_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_far_pointer.ir_schema_version,
+            crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_far_pointer.semantic_profile,
+            crate::decompile::profile::X86_16_FAR_POINTER_PROFILE
+        );
+        assert!(super::is_sealed_profile(
+            super::DOS_FAR_POINTER_SWEEP_PROFILE
+        ));
+        // A v131 plan keeps row 121 / schema 99 for replay.
+        let frozen_carry = super::profile(super::DOS_ROTATE_CARRY_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_carry.ir_schema_version,
+            crate::ir::X86_16_ROTATE_CARRY_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_carry.semantic_profile,
+            crate::decompile::profile::X86_16_ROTATE_CARRY_PROFILE
+        );
+        assert!(super::is_sealed_profile(
+            super::DOS_ROTATE_CARRY_SWEEP_PROFILE
+        ));
+        // A v130 plan keeps row 120 / schema 98 for replay.
+        let frozen_system = super::profile(super::DOS_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_system.ir_schema_version,
+            crate::ir::X86_16_SYSTEM_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_system.semantic_profile,
+            crate::decompile::profile::X86_16_SYSTEM_PROFILE
+        );
+        assert!(super::is_sealed_profile(super::DOS_SWEEP_PROFILE));
+        // A v129 plan keeps row 119 / schema 97 for replay.
+        let frozen_iret = super::profile(super::DOS_IRET_JUMP_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_iret.ir_schema_version,
+            crate::ir::X86_16_IRET_JUMP_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_iret.semantic_profile,
+            crate::decompile::profile::X86_16_IRET_JUMP_PROFILE
+        );
+        assert!(super::is_sealed_profile(super::DOS_IRET_JUMP_SWEEP_PROFILE));
+        let frozen_decimal = super::profile(super::DOS_DECIMAL_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_decimal.ir_schema_version,
+            crate::ir::X86_16_DECIMAL_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_decimal.semantic_profile,
+            crate::decompile::profile::X86_16_DECIMAL_PROFILE
+        );
+        assert!(super::is_sealed_profile(super::DOS_DECIMAL_SWEEP_PROFILE));
+        let frozen_multi = super::profile(super::DOS_ROTATE_MULTI_SWEEP_PROFILE);
+        assert_eq!(
+            frozen_multi.ir_schema_version,
+            crate::ir::X86_16_ROTATE_MULTI_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen_multi.semantic_profile,
+            crate::decompile::profile::X86_16_ROTATE_MULTI_PROFILE
+        );
+        assert!(super::is_sealed_profile(
+            super::DOS_ROTATE_MULTI_SWEEP_PROFILE
+        ));
+        let frozen = super::profile(super::DOS_ROTATE_SWEEP_PROFILE);
+        assert_eq!(
+            frozen.ir_schema_version,
+            crate::ir::X86_16_ROTATE_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            frozen.semantic_profile,
+            crate::decompile::profile::X86_16_ROTATE_PROFILE
+        );
+        assert!(super::is_sealed_profile(super::DOS_ROTATE_SWEEP_PROFILE));
+        assert_ne!(
+            super::profile_id_for(super::DiscoveryLimits::default(), &frozen).unwrap(),
+            super::profile_id_for(super::DiscoveryLimits::default(), &key).unwrap()
+        );
+        // A plan that cannot be read back is not a plan: the name has to be
+        // one the manifest readers accept.
+        assert!(super::is_sealed_profile(
+            super::DOS_FAR_POINTER_SWEEP_PROFILE
+        ));
+        // The planning path applies `newest_key`; the identity must stay the
+        // DOS one and give its own sweep id, never the x86-64 profile's.
+        let limits = super::DiscoveryLimits::default();
+        let planned = super::newest_key(super::profile(super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE));
+        assert_eq!(planned.name, super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE);
+        assert_eq!(
+            planned.ir_schema_version,
+            crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+        );
+        let dos = super::profile_id_for(limits, &planned).unwrap();
+        let x86_64 = super::profile_id_for(limits, &super::profile(super::SWEEP_PROFILE)).unwrap();
+        assert_ne!(dos, x86_64);
     }
 }

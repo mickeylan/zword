@@ -26,6 +26,7 @@ pub(crate) fn find_slot(isa: InstructionSet, block: &Block, index: usize) -> Opt
     match isa {
         InstructionSet::X86 => x86_slot(block, index),
         InstructionSet::X86_32
+        | InstructionSet::X86_16
         | InstructionSet::Arm32(_)
         | InstructionSet::MipsI
         | InstructionSet::R5900

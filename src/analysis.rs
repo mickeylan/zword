@@ -213,6 +213,7 @@ pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
 pub(crate) enum InstructionSet {
     X86,
     X86_32,
+    X86_16,
     Aarch64,
     Arm32(ArmMode),
     MipsI,
@@ -243,6 +244,8 @@ impl InstructionSet {
         match architecture {
             "x86_64" => Some(Self::X86),
             "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
+            // MS-DOS executables (dos) decode as 16-bit x86.
+            crate::dos::ARCHITECTURE if crate::dos::is_format(format) => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
             "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
@@ -284,7 +287,7 @@ impl InstructionSet {
 
     pub(crate) fn max_instruction_bytes(self) -> usize {
         match self {
-            Self::X86 | Self::X86_32 => MAX_X86_INSTRUCTION_BYTES as usize,
+            Self::X86 | Self::X86_32 | Self::X86_16 => MAX_X86_INSTRUCTION_BYTES as usize,
             Self::Aarch64 => aarch64::INSTRUCTION_BYTES,
             Self::Arm32(_)
             | Self::MipsI
@@ -319,6 +322,8 @@ impl InstructionSet {
 
     pub(crate) fn address_space_end(self) -> u64 {
         match self {
+            // Ghidra SegmentedAddressSpace.REALMODE_MAXOFFSET, inclusive.
+            Self::X86_16 => 0x10_fff0,
             Self::X86_32 | Self::Arm32(_) | Self::MipsI | Self::R5900 => 1 << 32,
             Self::Cell(isa) => isa.address_space_end(),
             Self::Riscv(xlen) => xlen.address_space_end(),
@@ -446,6 +451,7 @@ fn arm32_return_site(
 
 pub(crate) enum DecodedInstruction {
     X86(iced_x86::Instruction),
+    X86_16(iced_x86::Instruction),
     Aarch64(Result<ArmInstruction, ArmDecodeError>, usize),
     Arm32(arm32::Decoded),
     MipsI(Option<crate::mips::Decoded>, usize),
@@ -472,7 +478,7 @@ impl DecodedInstruction {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::X86(instruction) => instruction.len(),
+            Self::X86(instruction) | Self::X86_16(instruction) => instruction.len(),
             Self::Aarch64(_, size) => *size,
             Self::Arm32(instruction) => instruction.len(),
             Self::MipsI(_, len) | Self::R5900(_, len, _) => *len,
@@ -492,7 +498,9 @@ impl DecodedInstruction {
             Self::X86(instruction) if instruction.code_size() == CodeSize::Code32 => {
                 u64::from(instruction.next_ip32())
             }
-            Self::X86(instruction) => instruction.next_ip(),
+            // 16-bit addresses are not masked: the image places a DOS segment
+            // above 64 KiB, and the decoder keeps the whole address.
+            Self::X86(instruction) | Self::X86_16(instruction) => instruction.next_ip(),
             Self::Aarch64(..) => address.wrapping_add(self.len() as u64),
             Self::Cell(_, len, isa) => {
                 address.wrapping_add(*len as u64) & (isa.address_space_end() - 1)
@@ -512,7 +520,9 @@ impl DecodedInstruction {
     #[inline]
     pub(crate) fn flow(&self) -> Option<FlowControl> {
         match self {
-            Self::X86(instruction) if !instruction.is_invalid() => Some(instruction.flow_control()),
+            Self::X86(instruction) | Self::X86_16(instruction) if !instruction.is_invalid() => {
+                Some(instruction.flow_control())
+            }
             Self::Aarch64(Ok(instruction), _) => aarch64::flow(instruction),
             Self::Arm32(instruction) => instruction.flow(),
             Self::MipsI(Some(instruction), _) | Self::R5900(Some(instruction), _, _) => {
@@ -540,6 +550,7 @@ impl DecodedInstruction {
             {
                 Some(instruction.near_branch_target())
             }
+            Self::X86_16(instruction) => crate::x86_16::direct_target(instruction),
             Self::Aarch64(Ok(instruction), _) => aarch64::direct_target(address, instruction),
             Self::Arm32(instruction) => instruction.direct_target(address),
             Self::MipsI(Some(instruction), _) | Self::R5900(Some(instruction), _, _) => {
@@ -638,7 +649,7 @@ impl DecodedInstruction {
 
     pub(crate) fn text(&self, formatter: &mut Option<MasmFormatter>) -> String {
         match self {
-            Self::X86(instruction) => {
+            Self::X86(instruction) | Self::X86_16(instruction) => {
                 let mut text = String::new();
                 formatter
                     .get_or_insert_with(MasmFormatter::new)
@@ -670,6 +681,12 @@ impl DecodedInstruction {
 
 pub(crate) enum InstructionDecoder<'a> {
     X86(Decoder<'a>),
+    /// 16-bit real mode: the decoder plus its input, because `MOV CS,r/m16`
+    /// needs a retry with a patched segment field (see `crate::x86_16`).
+    X86_16 {
+        decoder: Decoder<'a>,
+        bytes: &'a [u8],
+    },
     Aarch64 {
         remaining: &'a [u8],
         ip: u64,
@@ -747,6 +764,10 @@ impl<'a> InstructionDecoder<'a> {
             InstructionSet::X86_32 => {
                 Self::X86(Decoder::with_ip(32, bytes, ip, DecoderOptions::NONE))
             }
+            InstructionSet::X86_16 => Self::X86_16 {
+                decoder: Decoder::with_ip(16, bytes, ip, DecoderOptions::NONE),
+                bytes,
+            },
             InstructionSet::Aarch64 => Self::Aarch64 {
                 remaining: bytes,
                 ip,
@@ -811,7 +832,7 @@ impl<'a> InstructionDecoder<'a> {
 
     fn can_decode(&self) -> bool {
         match self {
-            Self::X86(decoder) => decoder.can_decode(),
+            Self::X86(decoder) | Self::X86_16 { decoder, .. } => decoder.can_decode(),
             Self::Aarch64 { remaining, .. }
             | Self::Arm32 { remaining, .. }
             | Self::Mips { remaining, .. }
@@ -827,7 +848,7 @@ impl<'a> InstructionDecoder<'a> {
 
     fn position(&self) -> usize {
         match self {
-            Self::X86(decoder) => decoder.position(),
+            Self::X86(decoder) | Self::X86_16 { decoder, .. } => decoder.position(),
             Self::Aarch64 { position, .. }
             | Self::Arm32 { position, .. }
             | Self::Mips { position, .. }
@@ -843,7 +864,7 @@ impl<'a> InstructionDecoder<'a> {
 
     fn ip(&self) -> u64 {
         match self {
-            Self::X86(decoder) => decoder.ip(),
+            Self::X86(decoder) | Self::X86_16 { decoder, .. } => decoder.ip(),
             Self::Aarch64 { ip, .. }
             | Self::Arm32 { ip, .. }
             | Self::Mips { ip, .. }
@@ -860,6 +881,20 @@ impl<'a> InstructionDecoder<'a> {
     pub(crate) fn decode(&mut self) -> DecodedInstruction {
         match self {
             Self::X86(decoder) => DecodedInstruction::X86(decoder.decode()),
+            Self::X86_16 { decoder, bytes } => {
+                let position = decoder.position();
+                let ip = decoder.ip();
+                let instruction = decoder.decode();
+                let instruction = if instruction.is_invalid() {
+                    bytes
+                        .get(position..)
+                        .map(|bytes| crate::x86_16::decode(bytes, ip))
+                        .unwrap_or(instruction)
+                } else {
+                    instruction
+                };
+                DecodedInstruction::X86_16(instruction)
+            }
             Self::Aarch64 {
                 remaining,
                 ip,
@@ -1299,11 +1334,21 @@ trait CodeSource {
     fn windows_system_services(&self) -> bool {
         false
     }
+
+    /// Whether `INT imm8` is a real-mode DOS service call, which returns to
+    /// the instruction after it: the code comes from a DOS executable.
+    fn dos_interrupts(&self) -> bool {
+        false
+    }
 }
 
 impl CodeSource for Image {
     fn windows_system_services(&self) -> bool {
         self.info.format == "pe"
+    }
+
+    fn dos_interrupts(&self) -> bool {
+        crate::dos::is_format(&self.info.format)
     }
 
     fn is_executable_address(&self, address: u64) -> bool {
@@ -1481,11 +1526,19 @@ pub fn supports_entry(image: &Image, entry: u64) -> bool {
 }
 
 pub fn analyze_function(image: &Image, entry: u64, limits: Limits) -> Result<FunctionGraph> {
-    analyze_function_with_profile(image, entry, limits, AnalysisProfile::Current, None)
+    let profile = if crate::dos::is_format(&image.info.format) {
+        AnalysisProfile::DosSystem
+    } else {
+        AnalysisProfile::Current
+    };
+    analyze_function_with_profile(image, entry, limits, profile, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnalysisProfile {
+    /// DOS sweep v130 and later: Ghidra HLT ends the block with a self-edge.
+    /// Older DOS sweep identities retain Current's iced fall-through.
+    DosSystem,
     Direct,
     X86Tables,
     ElfTables,
@@ -4417,11 +4470,11 @@ fn after_call(
         }
         let rest = bytes.get(offset as usize..)?;
         match isa {
-            InstructionSet::X86 | InstructionSet::X86_32 => {
-                let DecodedInstruction::X86(instruction) =
-                    InstructionDecoder::new(isa, rest, cursor).decode()
-                else {
-                    return None;
+            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
+                let instruction = match InstructionDecoder::new(isa, rest, cursor).decode() {
+                    DecodedInstruction::X86(instruction)
+                    | DecodedInstruction::X86_16(instruction) => instruction,
+                    _ => return None,
                 };
                 match instruction.mnemonic() {
                     Mnemonic::Int3 | Mnemonic::Ud2 => {
@@ -4718,6 +4771,9 @@ fn examine_no_return(
                     InstructionSet::X86 | InstructionSet::X86_32 => {
                         matches!(&*record.bytes.as_str(), "0f0b" | "cd29")
                     }
+                    // DOS interrupts return through their service handler; even
+                    // INT 29h prints AL rather than proving non-return.
+                    InstructionSet::X86_16 => false,
                     InstructionSet::Aarch64 => {
                         record.bytes == "200020d4" || record.bytes.as_str().ends_with("0000")
                     }
@@ -5571,8 +5627,10 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 let current = decoder.ip();
                 // Refresh the buffer before decoding a potentially split instruction.
                 if bytes.len() - position < max_instruction_bytes
-                    && ((!matches!(isa, InstructionSet::X86_32 | InstructionSet::Arm32(_)))
-                        || position != 0)
+                    && ((!matches!(
+                        isa,
+                        InstructionSet::X86_16 | InstructionSet::X86_32 | InstructionSet::Arm32(_)
+                    )) || position != 0)
                     && current
                         .checked_add(max_instruction_bytes as u64 - 1)
                         .is_some_and(|last| last < read_end && source.is_executable_address(last))
@@ -5673,6 +5731,17 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                 let mut leaves = false;
                 let label = match flow {
                     Some(flow) => match flow {
+                        FlowControl::Next
+                            if matches!(profile, AnalysisProfile::DosSystem)
+                                && isa == InstructionSet::X86_16
+                                && matches!(&instruction, DecodedInstruction::X86_16(i)
+                                if i.code() == iced_x86::Code::Hlt) =>
+                        {
+                            // ia.sinc:3589: HLT { goto inst_start; }.
+                            successors.push(current);
+                            stop = true;
+                            "branch"
+                        }
                         FlowControl::Next => {
                             successors.push(next);
                             if it_start {
@@ -5850,13 +5919,29 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_X86_TEXT: bool>
                             "next"
                         }
                         FlowControl::Interrupt | FlowControl::Exception => {
-                            partial = true;
-                            push_warning(
-                                &mut warnings,
-                                format!("interrupt or exception at 0x{current:x}"),
-                            );
-                            stop = true;
-                            "trap"
+                            // `INT imm8` in a real-mode DOS image: ia.sinc
+                            // models the instruction as a call through the
+                            // interrupt vector table, and DOS's own services
+                            // return to the instruction after it. The vector
+                            // is not in the file, so the successor is the
+                            // fall-through. `INT 20h` terminates the program,
+                            // so it keeps ending the block.
+                            if source.dos_interrupts()
+                                && isa == InstructionSet::X86_16
+                                && matches!(&instruction, DecodedInstruction::X86_16(i)
+                                    if crate::x86_16::is_dos_service_interrupt(i))
+                            {
+                                successors.push(next);
+                                "next"
+                            } else {
+                                partial = true;
+                                push_warning(
+                                    &mut warnings,
+                                    format!("interrupt or exception at 0x{current:x}"),
+                                );
+                                stop = true;
+                                "trap"
+                            }
                         }
                         FlowControl::XbeginXabortXend => {
                             partial = true;
@@ -6529,6 +6614,27 @@ mod tests {
         assert_eq!(graph.instruction_count, 0);
         assert!(graph.call_targets.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn dos_decoder_uses_real_mode_bounds_and_ghidra_branch_targets() {
+        let isa = InstructionSet::for_format(crate::dos::FORMAT, crate::dos::ARCHITECTURE).unwrap();
+        assert!(isa == InstructionSet::X86_16);
+        assert_eq!(isa.address_space_end(), 0x10_fff0);
+        assert_eq!(isa.max_instruction_bytes(), 15);
+        for (bytes, target) in [
+            (&[0xeb, 0xe0][..], 0xffe2),
+            (&[0xe9, 0xe0, 0xff][..], 0x1ffe3),
+            (&[0x9a, 0x34, 0x12, 0x05, 0x10][..], 0x11284),
+        ] {
+            let mut decoder = InstructionDecoder::new(isa, bytes, 0x10000);
+            let instruction = decoder.decode();
+            assert!(matches!(instruction, DecodedInstruction::X86_16(_)));
+            assert_eq!(instruction.len(), bytes.len());
+            assert_eq!(instruction.next_ip(0x10000), 0x10000 + bytes.len() as u64);
+            assert_eq!(instruction.direct_target(0x10000), Some(target));
+            assert!(!instruction.text(&mut None).is_empty());
+        }
     }
 
     fn analyze_i386(bytes: &[u8]) -> FunctionGraph {

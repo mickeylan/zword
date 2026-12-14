@@ -2326,6 +2326,8 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
         ) => (4, false),
         // AVR data holds 16-bit pointers (to data, or to code words).
         Some(InstructionSet::Avr) => (2, false),
+        // `x86-16.cspec` sets `pointer_size` to 2: a near pointer.
+        Some(InstructionSet::X86_16) => (2, false),
         Some(InstructionSet::Xtensa) => (4, false),
         Some(InstructionSet::Mips(variant)) => (if variant.wide() { 8 } else { 4 }, false),
         Some(InstructionSet::Arm32(_)) => (4, true),
@@ -2645,6 +2647,7 @@ pub fn build(
                     &|address| address.is_multiple_of(4) && image.is_executable_address(address),
                 ),
                 Some(InstructionSet::MipsI | InstructionSet::R5900 | InstructionSet::Cell(_))
+                | Some(InstructionSet::X86_16)
                 | None => false,
             };
             if !readable && end > function.address {
@@ -2762,6 +2765,7 @@ pub fn build(
                  address) and ldi pairs loading X, Y or Z within 4 instructions"
             }
             None => "none: the instruction set has no decoder",
+            Some(InstructionSet::X86_16) => "x86-16: no quick scan. Use saved graph references",
         }
         .to_owned(),
     };

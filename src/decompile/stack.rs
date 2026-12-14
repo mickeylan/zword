@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     ARM32_CONTROL_IR_SCHEMA_VERSION, Aarch64Condition, Arm32Condition, BinaryOp, ControlTarget,
-    Effect, EffectiveAddress, IrBlock, Location, MIPS_O32_IR_SCHEMA_VERSION, RegisterSlice, Value,
+    Effect, EffectiveAddress, EffectiveAddressParts, IrBlock, Location, MIPS_O32_IR_SCHEMA_VERSION,
+    RegisterSlice, Value,
 };
 use crate::ssa::{DefinitionId, DefinitionOrigin, EffectBindings, FunctionSsa, SsaBlock, Variable};
 
@@ -17,6 +18,9 @@ pub enum StackRegister {
     Rsp,
     Sp,
     Esp,
+    /// Real-mode `SS:SP`: the 16-bit slice of the `esp` root that ia.sinc's
+    /// `x86-16-real.pspec` addresses with a word operand.
+    Esp16,
     ArmR13,
     MipsR29,
 }
@@ -49,13 +53,13 @@ impl Address {
     fn add(self, displacement: i64) -> Self {
         let displacement = self.displacement.wrapping_add(displacement);
         Self {
-            displacement: if matches!(
-                self.register,
-                StackRegister::Esp | StackRegister::ArmR13 | StackRegister::MipsR29
-            ) {
-                i64::from(displacement as i32)
-            } else {
-                displacement
+            displacement: match self.register {
+                StackRegister::Esp | StackRegister::ArmR13 | StackRegister::MipsR29 => {
+                    i64::from(displacement as i32)
+                }
+                // A real-mode effective offset is 16-bit and wraps there.
+                StackRegister::Esp16 => i64::from(displacement as i16),
+                StackRegister::Rsp | StackRegister::Sp => displacement,
             },
             ..self
         }
@@ -137,6 +141,94 @@ impl<'a> Resolver<'a> {
             Effect::DiscardLoad { address, bits } => {
                 self.observe(address, binding, *bits, Read, 1, &mut accesses);
             }
+            // `push22`/`pop22` of the flag word move through `SS:SP` exactly
+            // as a `PUSH`/`POP` of a register does.
+            Effect::X86PushFlags { address } => {
+                self.observe(address, binding, 16, Write, 1, &mut accesses);
+            }
+            Effect::X86PopFlags { address } => {
+                self.observe(address, binding, 16, Read, 1, &mut accesses);
+            }
+            // A memory `XCHG` both reads and writes its Mem16 operand, so a
+            // BP-based exchange contributes both stack accesses.
+            Effect::X86Exchange { address, bits, .. } => {
+                self.observe(address, binding, *bits, Read, 1, &mut accesses);
+                self.observe(address, binding, *bits, Write, 1, &mut accesses);
+            }
+            // `ia.sinc:3406`/`:3412`/`:3447`: the BP push, the frame-word
+            // push and every copy destination are SS stack writes; a copy
+            // source is a read through its segment.
+            Effect::X86EnterFrame {
+                frames,
+                source_segment,
+                ..
+            } => {
+                let (copies, pushes_frame_word) = crate::ir::x86_enter_shape(*frames);
+                let sp = RegisterSlice {
+                    root: "esp".into(),
+                    low_bit: 0,
+                    bits: 16,
+                };
+                let bp = RegisterSlice {
+                    root: "ebp".into(),
+                    low_bit: 0,
+                    bits: 16,
+                };
+                let address = |segment: &str, base: RegisterSlice, displacement: i64| {
+                    EffectiveAddress::from(EffectiveAddressParts {
+                        segment: Some(segment.to_owned()),
+                        linear_bits: Some(32),
+                        base: Some(base),
+                        index: None,
+                        index_signed: false,
+                        scale: 1,
+                        displacement,
+                        address_bits: 16,
+                        absolute: None,
+                    })
+                };
+                self.observe(
+                    &address("ss", sp.clone(), -2),
+                    binding,
+                    16,
+                    Write,
+                    1,
+                    &mut accesses,
+                );
+                let source_segment = source_segment.as_deref().unwrap_or("ds");
+                for copy in 1..=i64::from(copies) {
+                    self.observe(
+                        &address(source_segment, bp.clone(), -2 * copy),
+                        binding,
+                        16,
+                        Read,
+                        1,
+                        &mut accesses,
+                    );
+                    self.observe(
+                        &address("ss", sp.clone(), -(2 + 2 * copy)),
+                        binding,
+                        16,
+                        Write,
+                        1,
+                        &mut accesses,
+                    );
+                }
+                if pushes_frame_word {
+                    self.observe(
+                        &address(
+                            "ss",
+                            sp,
+                            -(4 + 2 * i64::from(crate::ir::x86_enter_frame_words(*frames))),
+                        ),
+                        binding,
+                        16,
+                        Write,
+                        1,
+                        &mut accesses,
+                    );
+                }
+            }
             Effect::Flags { left, right, .. } | Effect::Arm32GuardedFlags { left, right, .. } => {
                 self.observe_value(left, binding, &mut accesses);
                 self.observe_value(right, binding, &mut accesses);
@@ -146,6 +238,12 @@ impl<'a> Resolver<'a> {
             }
             | Effect::X86WideMultiply {
                 multiplier: source, ..
+            }
+            | Effect::X86WideMultiplySlices {
+                multiplier: source, ..
+            }
+            | Effect::X86DivideSlices {
+                divisor: source, ..
             }
             | Effect::X86BitCount { source, .. }
             | Effect::X86Float { source, .. } => {
@@ -285,9 +383,16 @@ impl<'a> Resolver<'a> {
     }
 
     fn base(&self, source: &EffectiveAddress, binding: &EffectBindings) -> Option<DefinitionId> {
-        if !matches!(source.address_bits, 32 | 64)
+        // Real mode: ia.sinc:1119-1135 gives a BP-based Mem16 the SS segment,
+        // and `push`/`pop`/`ret` address SS:SP directly. A copy of SP in BP
+        // keeps the frame fixed, so both resolve through the definition chain.
+        // Any other segment is an ordinary memory access, not a stack one.
+        let real_mode = self.schema_version >= crate::ir::X86_16_SEGMENT_IR_SCHEMA_VERSION
+            && source.address_bits == 16
+            && source.segment.as_deref() == Some("ss");
+        if !(matches!(source.address_bits, 32 | 64) || real_mode)
             || source.absolute.is_some()
-            || source.segment.is_some()
+            || (source.segment.is_some() && !real_mode)
             || source.index.is_some()
         {
             return None;
@@ -304,7 +409,12 @@ impl<'a> Resolver<'a> {
         slice: &RegisterSlice,
         binding: &EffectBindings,
     ) -> Option<DefinitionId> {
-        if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+        // Real mode names a 16-bit slice of a 32-bit register root.
+        let real_mode = self.schema_version >= crate::ir::X86_16_SEGMENT_IR_SCHEMA_VERSION
+            && slice.low_bit == 0
+            && slice.bits == 16
+            && slice.root_bits() == 32;
+        if (slice.low_bit != 0 || slice.bits != slice.root_bits()) && !real_mode {
             return None;
         }
         binding.reads.iter().copied().find(|id| {
@@ -338,6 +448,11 @@ impl<'a> Resolver<'a> {
                 let register = match root.as_str() {
                     "rsp" => StackRegister::Rsp,
                     "sp" => StackRegister::Sp,
+                    // Schema 69 is the real-mode one; there `esp` is the
+                    // 16-bit SP of x86-16.cspec's stack pointer.
+                    "esp" if self.schema_version >= crate::ir::X86_16_SEGMENT_IR_SCHEMA_VERSION => {
+                        StackRegister::Esp16
+                    }
                     "esp" => StackRegister::Esp,
                     "arm_r13" if self.schema_version >= ARM32_CONTROL_IR_SCHEMA_VERSION => {
                         StackRegister::ArmR13
@@ -381,6 +496,41 @@ impl<'a> Resolver<'a> {
                     return None;
                 }
                 let binding = ssa_instruction.effects.get(*effect_index)?;
+                let source_effect = source.effects.get(*effect_index)?;
+                if let Effect::X86EnterFrame {
+                    allocation, frames, ..
+                } = source_effect
+                {
+                    if !binding.writes.contains(&id) {
+                        return None;
+                    }
+                    let (_, pushes_frame_word) = crate::ir::x86_enter_shape(*frames);
+                    let frame_words = crate::ir::x86_enter_frame_words(*frames);
+                    let (slice, displacement) = match root.as_str() {
+                        "esp" => (
+                            RegisterSlice {
+                                root: "esp".into(),
+                                low_bit: 0,
+                                bits: 16,
+                            },
+                            2 + i64::from(frame_words) * 2
+                                + i64::from(pushes_frame_word) * 2
+                                + i64::from(*allocation),
+                        ),
+                        "ebp" => (
+                            RegisterSlice {
+                                root: "ebp".into(),
+                                low_bit: 0,
+                                bits: 16,
+                            },
+                            2,
+                        ),
+                        _ => return None,
+                    };
+                    let entry = self.register_definition(&slice, binding)?;
+                    let address = self.resolve(entry, depth)?;
+                    return Some(address.add(-displacement));
+                }
                 if binding.effect_index != *effect_index || binding.writes.as_slice() != [id] {
                     return None;
                 }
@@ -392,9 +542,14 @@ impl<'a> Resolver<'a> {
                 else {
                     return None;
                 };
-                if !matches!(slice.bits, 32 | 64)
+                let real_mode = self.schema_version >= crate::ir::X86_16_SEGMENT_IR_SCHEMA_VERSION
+                    && slice.bits == 16
+                    && slice.low_bit == 0
+                    && slice.root_bits() == 32;
+                if (!matches!(slice.bits, 32 | 64)
                     || slice.bits != slice.root_bits()
-                    || slice.low_bit != 0
+                    || slice.low_bit != 0)
+                    && !real_mode
                     || slice.root != *root
                 {
                     return None;

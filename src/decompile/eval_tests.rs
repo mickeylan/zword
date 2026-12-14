@@ -2,8 +2,10 @@
 //! documented semantics and the instruction-set manuals.
 
 use super::*;
-use crate::analysis::{AnalysisStatus, BoundaryConfidence};
-use crate::ir::{EffectiveAddressParts, IrBlock, X86BitUpdate};
+use crate::analysis::{
+    AnalysisStatus, BoundaryConfidence, Flow, RecordBytes, Successors,
+};
+use crate::ir::{EffectiveAddressParts, IrBlock, X86BitUpdate, X86RotateCarrySemantics};
 
 const T: Option<bool> = Some(true);
 const F: Option<bool> = Some(false);
@@ -1813,6 +1815,516 @@ fn nzcv_of(trace: &IrTrace) -> FlagsValue {
 }
 
 #[test]
+fn dos_far_loads_read_before_replacing_source_segment_and_address_register() {
+    // ia.sinc:3809/3812/3819 first capture tmp:4, then replace the
+    // segment and destination. Both may also participate in the source EA.
+    for (bytes, segment) in [("c51f", "ds"), ("26c41f", "es"), ("360fb21f", "ss")] {
+        let record = crate::analysis::InstructionRecord {
+            address: 0x10000,
+            size: (bytes.len() / 2) as u32,
+            bytes: RecordBytes::from_hex(bytes)
+                .expect("test instruction bytes are hexadecimal"),
+            text: String::new(),
+            flow: Flow::default(),
+            successors: Successors::new(),
+            jump_table: None,
+            go_call: None,
+            thumb_it: None,
+            pe_import: None,
+            xbe_kernel_import: None,
+        };
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "test".into(),
+            format: crate::dos::FORMAT.into(),
+            architecture: crate::dos::ARCHITECTURE.into(),
+            arm_mode: None,
+            entry: 0x10000,
+            limits: crate::analysis::Limits {
+                max_instructions: 1,
+                max_blocks: 1,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Inferred,
+            instruction_count: 1,
+            blocks: vec![crate::analysis::Block {
+                start: 0x10000,
+                instructions: vec![record],
+                successors: Successors::new(),
+            }],
+            exception_cleanup: None,
+            call_targets: vec![],
+            warnings: vec![],
+        };
+        let lifted = crate::ir::lift_function_for_schema(
+            &graph,
+            crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION,
+        );
+        let instruction = lifted.blocks[0].instructions[0].clone();
+        assert_eq!(instruction.status, LiftStatus::Exact, "{bytes}");
+        let base = Location::SegmentBase {
+            segment: segment.into(),
+        };
+        let trace = run_program(vec![
+            exact(vec![write(
+                register("ebx", 0, 32),
+                constant(0xffff, 32),
+                false,
+            )]),
+            exact(vec![write(base.clone(), constant(0x20000, 64), false)]),
+            exact(vec![write(
+                absolute(0x2ffff, 32),
+                constant(0x1234_5678, 32),
+                false,
+            )]),
+            exact(instruction.effects),
+        ]);
+        assert_eq!(trace.machine.register("ebx"), Some(0x5678), "{bytes}");
+        assert_eq!(
+            trace
+                .machine
+                .value(&Value::Read {
+                    location: Box::new(base)
+                })
+                .unwrap(),
+            Some(0x12340),
+            "{bytes}"
+        );
+    }
+}
+
+#[test]
+fn enter_frame_copies_stage_through_the_stack_and_use_seg16() {
+    let lift = |bytes: &str, schema: u32| {
+        let record = crate::analysis::InstructionRecord {
+            address: 0x10000,
+            size: (bytes.len() / 2) as u32,
+            bytes: RecordBytes::from_hex(bytes)
+                .expect("test instruction bytes are hexadecimal"),
+            text: String::new(),
+            flow: Flow::default(),
+            successors: Successors::new(),
+            jump_table: None,
+            go_call: None,
+            thumb_it: None,
+            pe_import: None,
+            xbe_kernel_import: None,
+        };
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "test".into(),
+            format: crate::dos::FORMAT.into(),
+            architecture: crate::dos::ARCHITECTURE.into(),
+            arm_mode: None,
+            entry: 0x10000,
+            limits: crate::analysis::Limits {
+                max_instructions: 1,
+                max_blocks: 1,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Inferred,
+            instruction_count: 1,
+            blocks: vec![crate::analysis::Block {
+                start: 0x10000,
+                instructions: vec![record],
+                successors: Successors::new(),
+            }],
+            exception_cleanup: None,
+            call_targets: vec![],
+            warnings: vec![],
+        };
+        crate::ir::lift_function_for_schema(&graph, schema).blocks[0].instructions[0].clone()
+    };
+    let set_word = |root: &str, value: u32| {
+        exact(vec![write(
+            register(root, 0, 32),
+            constant(u64::from(value), 32),
+            false,
+        )])
+    };
+    let run_program = |mut program: Vec<(LiftStatus, Vec<Effect>)>| {
+        program.push(exact(vec![Effect::Return { stack_pop_bytes: 0 }]));
+        let mut ir = straight_line(program);
+        ir.schema_version = crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION;
+        run_ir(&ir, 3, 64).unwrap()
+    };
+    let ss_slot = |displacement: i64| Location::Memory {
+        address: EffectiveAddress::from(EffectiveAddressParts {
+            segment: Some("ss".into()),
+            base: Some(slice("esp", 0, 16)),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement,
+            address_bits: 16,
+            linear_bits: Some(32),
+            absolute: None,
+        }),
+        bits: 16,
+    };
+    let setup_alias = || {
+        vec![
+            set_word("esp", 0),
+            set_word("ebp", 0),
+            exact(vec![write(
+                Location::SegmentBase {
+                    segment: "ss".into(),
+                },
+                constant(0, 64),
+                false,
+            )]),
+            exact(vec![write(ss_slot(-2), constant(0xdead, 16), false)]),
+        ]
+    };
+
+    // `ia.sinc:3447` copies `*BPt` to `*SPt` one word at a time. With
+    // BP=SP the first source is the saved BP, so the copy observes the push.
+    // The schema 101 effect list reads every source from the pre-state and
+    // writes the stale word; one effect per instruction is the reference.
+    let old = lift(
+        "c8080002",
+        crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION,
+    );
+    let new = lift(
+        "c8080002",
+        crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(old.status, LiftStatus::Exact);
+    assert_eq!(new.status, LiftStatus::Opaque);
+    let setup_trace = run_program(setup_alias());
+    assert_eq!(setup_trace.machine.register("esp"), Some(0));
+    assert_eq!(setup_trace.machine.register("ebp"), Some(0));
+    assert_eq!(setup_trace.machine.load(0xfffe, 16), Some(0xdead));
+    // The copy effect reads SS:(BP-2)=SS:0xfffe and writes SS:(SP-4)=SS:0xfffc.
+    // Alone, it sees the pre-push word 0xdead. Executed after the push effect,
+    // the same copy sees the saved BP (0), which is Ghidra's sequential order.
+    let copy = old.effects[1].clone();
+    let mut stale_program = setup_alias();
+    stale_program.push(exact(vec![copy.clone()]));
+    let stale = run_program(stale_program);
+    let mut staged_program = setup_alias();
+    staged_program.push(exact(vec![old.effects[0].clone()]));
+    staged_program.push(exact(vec![copy]));
+    let staged = run_program(staged_program);
+    assert_eq!(stale.machine.load(0xfffc, 16), Some(0xdead));
+    assert_eq!(staged.machine.load(0xfffc, 16), Some(0));
+    assert_eq!(staged.machine.load(0xfffe, 16), Some(0));
+
+    // `ia.sinc:3406`/`:3412` do not read a frame; schema 102 keeps them
+    // exact and the 16-bit SP/BP arithmetic wraps at zero.
+    let flat = lift(
+        "c8010000",
+        crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(flat.status, LiftStatus::Exact);
+    let trace = run_program(vec![
+        set_word("esp", 0),
+        set_word("ebp", 0x1234),
+        exact(flat.effects),
+    ]);
+    assert_eq!(trace.machine.register("ebp"), Some(0xfffe));
+    assert_eq!(trace.machine.register("esp"), Some(0xfffd));
+    let one_level = lift(
+        "c8010001",
+        crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(one_level.status, LiftStatus::Opaque);
+    // The old two-store effect list conflicts on Memory in evaluation and
+    // SSA. This is a representation limit, not a Ghidra-undefined result.
+    let old_one = lift(
+        "c8010001",
+        crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION,
+    );
+    let old_trace = run_program(vec![
+        set_word("esp", 0),
+        set_word("ebp", 0x1234),
+        exact(old_one.effects),
+    ]);
+    assert_eq!(old_trace.machine.register("ebp"), None);
+    assert_eq!(old_trace.machine.register("esp"), None);
+
+    // `seg16` reads the caller chain through the prefix (CS here), not
+    // through `SS`. The schema 101 lift hardcodes SS and reads 0x1111; a
+    // copy whose source segment is CS reads 0x2222.
+    let old = lift(
+        "2ec8080002",
+        crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(old.status, LiftStatus::Exact);
+    let new = lift(
+        "2ec8080002",
+        crate::ir::X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION,
+    );
+    assert_eq!(new.status, LiftStatus::Opaque);
+    let mut overridden = old.effects.clone();
+    let Effect::Write {
+        value: Value::Read { location },
+        ..
+    } = &mut overridden[1]
+    else {
+        panic!("unexpected frame copy {:?}", overridden[1]);
+    };
+    let Location::Memory { address, .. } = location.as_mut() else {
+        panic!("unexpected frame source {location:?}");
+    };
+    address.segment = Some("cs".into());
+    let setup_segments = || {
+        vec![
+            set_word("esp", 0x2000),
+            set_word("ebp", 0x1000),
+            exact(vec![write(
+                Location::SegmentBase {
+                    segment: "ss".into(),
+                },
+                constant(0x10000, 64),
+                false,
+            )]),
+            exact(vec![write(
+                Location::SegmentBase {
+                    segment: "cs".into(),
+                },
+                constant(0x30000, 64),
+                false,
+            )]),
+            exact(vec![write(
+                absolute(0x10ffe, 16),
+                constant(0x1111, 16),
+                false,
+            )]),
+            exact(vec![write(
+                absolute(0x30ffe, 16),
+                constant(0x2222, 16),
+                false,
+            )]),
+        ]
+    };
+    let mut ss_program = setup_segments();
+    ss_program.push(exact(vec![old.effects[1].clone()]));
+    let ss_trace = run_program(ss_program);
+    let mut cs_program = setup_segments();
+    cs_program.push(exact(vec![overridden[1].clone()]));
+    let cs_trace = run_program(cs_program);
+    assert_eq!(ss_trace.machine.load(0x11ffc, 16), Some(0x1111));
+    assert_eq!(cs_trace.machine.load(0x11ffc, 16), Some(0x2222));
+}
+
+#[test]
+fn schema_103_enter_stages_pushes_copies_and_frame_word_in_order() {
+    let lift = |bytes: &str| {
+        let record = crate::analysis::InstructionRecord {
+            address: 0x10000,
+            size: (bytes.len() / 2) as u32,
+            bytes: RecordBytes::from_hex(bytes)
+                .expect("test instruction bytes are hexadecimal"),
+            text: String::new(),
+            flow: Flow::default(),
+            successors: Successors::new(),
+            jump_table: None,
+            go_call: None,
+            thumb_it: None,
+            pe_import: None,
+            xbe_kernel_import: None,
+        };
+        let graph = crate::analysis::FunctionGraph {
+            schema_version: 1,
+            stage: "test".into(),
+            format: crate::dos::FORMAT.into(),
+            architecture: crate::dos::ARCHITECTURE.into(),
+            arm_mode: None,
+            entry: 0x10000,
+            limits: crate::analysis::Limits {
+                max_instructions: 1,
+                max_blocks: 1,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Inferred,
+            instruction_count: 1,
+            blocks: vec![crate::analysis::Block {
+                start: 0x10000,
+                instructions: vec![record],
+                successors: Successors::new(),
+            }],
+            exception_cleanup: None,
+            call_targets: vec![],
+            warnings: vec![],
+        };
+        crate::ir::lift_function_for_schema(
+            &graph,
+            crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION,
+        )
+        .blocks[0]
+            .instructions[0]
+            .clone()
+    };
+    let set_word = |root: &str, value: u32| {
+        exact(vec![write(
+            register(root, 0, 32),
+            constant(u64::from(value), 32),
+            false,
+        )])
+    };
+    let run_program = |mut program: Vec<(LiftStatus, Vec<Effect>)>| {
+        program.push(exact(vec![Effect::Return { stack_pop_bytes: 0 }]));
+        let mut ir = straight_line(program);
+        ir.schema_version = crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION;
+        run_ir(&ir, 3, 64).unwrap()
+    };
+    let ss_slot = |displacement: i64| Location::Memory {
+        address: EffectiveAddress::from(EffectiveAddressParts {
+            segment: Some("ss".into()),
+            base: Some(slice("esp", 0, 16)),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement,
+            address_bits: 16,
+            linear_bits: Some(32),
+            absolute: None,
+        }),
+        bits: 16,
+    };
+    let setup_alias = || {
+        vec![
+            set_word("esp", 0),
+            set_word("ebp", 0),
+            exact(vec![write(
+                Location::SegmentBase {
+                    segment: "ss".into(),
+                },
+                constant(0, 64),
+                false,
+            )]),
+            exact(vec![write(ss_slot(-2), constant(0xdead, 16), false)]),
+        ]
+    };
+
+    // Generic `ENTER 8,2` with BP=SP: the obligatory BP push writes SS:fffe,
+    // and the first copy's `*BPt` source is that same staged word, not the
+    // stale 0xdead. The frame word receives the saved SP (fffe).
+    let generic = lift("36c8080002");
+    assert_eq!(generic.status, LiftStatus::Exact);
+    assert!(matches!(
+        generic.effects.as_slice(),
+        [Effect::X86EnterFrame {
+            allocation: 8,
+            frames: 2,
+            source_segment: Some(segment),
+        }] if segment == "ss"
+    ));
+    let trace = run_program({
+        let mut program = setup_alias();
+        program.push(exact(generic.effects));
+        program
+    });
+    assert_eq!(trace.machine.load(0xfffe, 16), Some(0));
+    assert_eq!(trace.machine.load(0xfffc, 16), Some(0));
+    assert_eq!(trace.machine.load(0xfffa, 16), Some(0xfffe));
+    assert_eq!(trace.machine.register("ebp"), Some(0xfffe));
+    assert_eq!(trace.machine.register("esp"), Some(0xfff2));
+
+    // Two copies: the second source aliases the first destination. The
+    // obligatory push writes the entry BP (0x100) to 0xfe; copy 1 reads that
+    // staged word rather than the stale 0x1234 and writes 0x100 to 0xfc;
+    // copy 2 must then read 0xfc at its source BP-4.
+    let nested = lift("36c8000003");
+    assert_eq!(nested.status, LiftStatus::Exact);
+    let trace = run_program(vec![
+        set_word("esp", 0x100),
+        set_word("ebp", 0x100),
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: "ss".into(),
+            },
+            constant(0, 64),
+            false,
+        )]),
+        exact(vec![write(absolute(0xfe, 16), constant(0x1234, 16), false)]),
+        exact(nested.effects),
+    ]);
+    assert_eq!(trace.machine.load(0xfc, 16), Some(0x100));
+    assert_eq!(trace.machine.load(0xfa, 16), Some(0x100));
+    assert_eq!(trace.machine.load(0xf8, 16), Some(0xfe));
+    assert_eq!(trace.machine.register("esp"), Some(0xf8));
+
+    // `seg16` reads through the prefix (CS), not SS.
+    let cs = lift("2ec8000002");
+    assert_eq!(cs.status, LiftStatus::Exact);
+    let trace = run_program(vec![
+        set_word("esp", 0x2000),
+        set_word("ebp", 0x1000),
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: "ss".into(),
+            },
+            constant(0x10000, 64),
+            false,
+        )]),
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: "cs".into(),
+            },
+            constant(0x30000, 64),
+            false,
+        )]),
+        exact(vec![write(
+            absolute(0x10ffe, 16),
+            constant(0x1111, 16),
+            false,
+        )]),
+        exact(vec![write(
+            absolute(0x30ffe, 16),
+            constant(0x2222, 16),
+            false,
+        )]),
+        exact(cs.effects),
+    ]);
+    assert_eq!(trace.machine.load(0x11ffc, 16), Some(0x2222));
+
+    // Signed ii loop copies once for high generic counts, while the full
+    // unsigned byte still controls final SP movement and frame-word address.
+    for frames in [0x82u8, 0x9f, 0xa2, 0xff] {
+        let enter = lift(&format!("36c80000{frames:02x}"));
+        let mut program = setup_alias();
+        program.push(exact(enter.effects));
+        let trace = run_program(program);
+        let frame_at = 0u16.wrapping_sub(4 + 2 * u16::from(frames - 1));
+        assert_eq!(trace.machine.load(0xfffc, 16), Some(0));
+        assert_eq!(trace.machine.load(u64::from(frame_at), 16), Some(0xfffe));
+        assert_eq!(trace.machine.register("esp"), Some(u128::from(frame_at)));
+        // Exactly push BP, one loop copy, and push frameTemp.
+        assert_eq!(
+            trace
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Store { .. }))
+                .count(),
+            4
+        );
+    }
+
+    // Flat and one-level wrap at 16 bits; one-level also pushes the frame
+    // word. Both apply the allocation after their pushes.
+    let flat = lift("c8010000");
+    assert_eq!(flat.status, LiftStatus::Exact);
+    let trace = run_program(vec![
+        set_word("esp", 0),
+        set_word("ebp", 0x1234),
+        exact(flat.effects),
+    ]);
+    assert_eq!(trace.machine.register("ebp"), Some(0xfffe));
+    assert_eq!(trace.machine.register("esp"), Some(0xfffd));
+    let one = lift("c8010001");
+    assert_eq!(one.status, LiftStatus::Exact);
+    let trace = run_program(vec![
+        set_word("esp", 0),
+        set_word("ebp", 0x1234),
+        exact(one.effects),
+    ]);
+    assert_eq!(trace.machine.register("ebp"), Some(0xfffe));
+    assert_eq!(trace.machine.register("esp"), Some(0xfffb));
+}
+
+#[test]
 fn x86_division_follows_the_manual_and_faults_before_writing() {
     let divide = |bits, signed, divisor| {
         exact(vec![Effect::X86Divide {
@@ -1893,6 +2405,86 @@ fn x86_bit_instructions_follow_the_manual() {
 }
 
 #[test]
+fn dos_locked_exchange_uses_old_address_and_preserves_other_register_bits() {
+    // lockable.sinc:1244-1247 builds the memory operand before exchanging
+    // it. XCHG [BX],BX must store at old BX even though BX itself changes.
+    for (bits, low_bit, old_register, old_memory, expected_register, expected_store) in [
+        (16, 0, 0x1234_ffffu64, 0x5678u64, 0x1234_5678u64, 0xffffu64),
+        (8, 8, 0x1234_ffffu64, 0x56u64, 0x1234_56ffu64, 0xffu64),
+    ] {
+        let address = EffectiveAddress::from(EffectiveAddressParts {
+            segment: Some("ds".into()),
+            linear_bits: Some(32),
+            base: Some(RegisterSlice {
+                root: "ebx".into(),
+                low_bit: 0,
+                bits: 16,
+            }),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement: 0,
+            address_bits: 16,
+            absolute: None,
+        });
+        let mut ir = straight_line(vec![
+            exact(vec![write(
+                register("ebx", 0, 32),
+                constant(old_register, 32),
+                false,
+            )]),
+            exact(vec![write(
+                Location::SegmentBase {
+                    segment: "ds".into(),
+                },
+                constant(0x20000, 64),
+                false,
+            )]),
+            exact(vec![write(
+                Location::Memory {
+                    address: address.clone(),
+                    bits,
+                },
+                constant(old_memory, bits),
+                false,
+            )]),
+            exact(vec![Effect::X86Exchange {
+                address,
+                register: RegisterSlice {
+                    root: "ebx".into(),
+                    low_bit,
+                    bits: bits as u8,
+                },
+                bits,
+            }]),
+            exact(vec![Effect::Return { stack_pop_bytes: 0 }]),
+        ]);
+        ir.schema_version = crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION;
+        ir.source_schema_version = ir.schema_version;
+        let trace = run_ir(&ir, 3, 64).unwrap();
+        assert_eq!(
+            trace.machine.register("ebx"),
+            Some(u128::from(expected_register))
+        );
+        assert_eq!(
+            trace.machine.load(0x2ffff, bits),
+            Some(u128::from(expected_store))
+        );
+        let hir = crate::decompile::ssa_build::build(
+            &ir,
+            &crate::decompile::ssa_build::BuildOptions {
+                observe_all_exits: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .function;
+        let rebuilt = run_hir(&hir, 3, 64).unwrap();
+        check_refines(&trace, &rebuilt).unwrap();
+    }
+}
+
+#[test]
 fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
     let exchange = exact(vec![Effect::X86CompareExchange {
         destination: register("rbx", 0, 64),
@@ -1929,6 +2521,7 @@ fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
             count: constant(1, 8),
             left,
             bits: 8,
+            semantics: X86RotateCarrySemantics::Masked,
         }])
     };
     // RCL al, 1 with AL = 0x80, CF = 0: AL = 0, CF = 1, OF = 0 xor 1.
@@ -1980,6 +2573,190 @@ fn x86_exchange_rotate_shift_and_flag_load_follow_the_manual() {
         exact(vec![Effect::X86LoadAh]),
     ]);
     assert_eq!(trace.machine.register("rax"), Some(0x9700));
+}
+
+#[test]
+fn ghidra_carry_rotates_reduce_counts_and_preserve_overflow() {
+    use crate::ir::X86RotateCarrySemantics;
+    let clear_carry = || {
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Carry,
+            update: X86BitUpdate::Reset,
+        }])
+    };
+    let set_carry = || {
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Carry,
+            update: X86BitUpdate::Set,
+        }])
+    };
+    // 0x7fff + 1 sets OF and clears CF; 0 + 0 clears both.
+    let overflow = |set: bool| {
+        exact(vec![Effect::Flags {
+            op: BinaryOp::Add,
+            rule: FlagRule::X86Add,
+            left: constant(if set { 0x7fff } else { 0 }, 16),
+            right: constant(if set { 1 } else { 0 }, 16),
+            bits: 16,
+        }])
+    };
+    let rotate = |count: Value, left: bool, semantics: X86RotateCarrySemantics| {
+        exact(vec![Effect::X86RotateCarry {
+            destination: register("rax", 0, 8),
+            count,
+            left,
+            bits: 8,
+            semantics,
+        }])
+    };
+
+    // Ghidra rcl8 uses (count & 0x1f) % 9: 10 reduces to 1, so OF is the
+    // result MSB xor the new CF.
+    let trace = run_program(vec![
+        set("rax", 0x80),
+        overflow(false),
+        clear_carry(),
+        rotate(constant(10, 8), true, X86RotateCarrySemantics::Ghidra),
+    ]);
+    assert_eq!(trace.machine.register("rax"), Some(0));
+    assert_eq!((flags_of(&trace).cf, flags_of(&trace).of), (T, T));
+
+    // 9 reduces to 0: AL, CF and OF are all preserved. The legacy rule would
+    // have written CF and left OF undefined.
+    let trace = run_program(vec![
+        set("rax", 0x80),
+        overflow(true),
+        set_carry(),
+        rotate(constant(9, 8), true, X86RotateCarrySemantics::Ghidra),
+    ]);
+    assert_eq!(trace.machine.register("rax"), Some(0x80));
+    assert_eq!((flags_of(&trace).cf, flags_of(&trace).of), (T, T));
+
+    // 18 reduces to 0 for both widths.
+    let trace = run_program(vec![
+        set("rax", 0x01),
+        overflow(true),
+        set_carry(),
+        rotate(constant(18, 8), false, X86RotateCarrySemantics::Ghidra),
+    ]);
+    assert_eq!(trace.machine.register("rax"), Some(0x01));
+    assert_eq!((flags_of(&trace).cf, flags_of(&trace).of), (T, T));
+
+    // At a reduced count above one, OF is preserved rather than undefined.
+    let trace = run_program(vec![
+        set("rax", 0x40),
+        overflow(true),
+        clear_carry(),
+        rotate(constant(2, 8), true, X86RotateCarrySemantics::Ghidra),
+    ]);
+    assert_eq!(trace.machine.register("rax"), Some(0));
+    assert_eq!((flags_of(&trace).cf, flags_of(&trace).of), (T, T));
+
+    // A count in CL takes the same path.
+    let trace = run_program(vec![
+        set("rax", 0x80),
+        set("rcx", 10),
+        overflow(false),
+        clear_carry(),
+        rotate(
+            read(register("rcx", 0, 8)),
+            true,
+            X86RotateCarrySemantics::Ghidra,
+        ),
+    ]);
+    assert_eq!(trace.machine.register("rax"), Some(0));
+    assert_eq!((flags_of(&trace).cf, flags_of(&trace).of), (T, T));
+
+    // The schema 94-98 semantics stay frozen: a masked count of two leaves
+    // OF undefined.
+    let trace = run_program(vec![
+        set("rax", 0x40),
+        overflow(true),
+        clear_carry(),
+        rotate(constant(2, 8), true, X86RotateCarrySemantics::Masked),
+    ]);
+    assert_eq!(trace.machine.register("rax"), Some(0));
+    assert_eq!((flags_of(&trace).cf, flags_of(&trace).of), (T, U));
+}
+
+#[test]
+fn ghidra_carry_rotates_cover_every_count_in_both_widths() {
+    use crate::ir::X86RotateCarrySemantics;
+    let mut cases = 0;
+    for bits in [8u16, 16] {
+        let mask = (1u64 << bits) - 1;
+        let top = 1u64 << (bits - 1);
+        for value in [0, 1, top, mask, mask >> 1] {
+            for count in 0u64..=255 {
+                let steps = (count & 31) % u64::from(bits + 1);
+                for left in [false, true] {
+                    for carry in [false, true] {
+                        for overflow in [false, true] {
+                            // Independent one-bit stepping of Ghidra's CF:dest ring.
+                            let mut expected = value;
+                            let mut cf = carry;
+                            for _ in 0..steps {
+                                let before = expected;
+                                if left {
+                                    expected = ((before << 1) | u64::from(cf)) & mask;
+                                    cf = before & top != 0;
+                                } else {
+                                    expected = (before >> 1) | if cf { top } else { 0 };
+                                    cf = before & 1 != 0;
+                                }
+                            }
+                            let of = if steps == 1 {
+                                if left {
+                                    (expected & top != 0) ^ cf
+                                } else {
+                                    (value & top != 0) ^ carry
+                                }
+                            } else {
+                                overflow
+                            };
+                            let trace = run_program(vec![
+                                set("rax", value),
+                                exact(vec![Effect::Flags {
+                                    op: BinaryOp::Add,
+                                    rule: FlagRule::X86Add,
+                                    left: constant(if overflow { 0x7fff } else { 0 }, 16),
+                                    right: constant(if overflow { 1 } else { 0 }, 16),
+                                    bits: 16,
+                                }]),
+                                exact(vec![Effect::X86FlagUpdate {
+                                    flag: X86Flag::Carry,
+                                    update: if carry {
+                                        X86BitUpdate::Set
+                                    } else {
+                                        X86BitUpdate::Reset
+                                    },
+                                }]),
+                                exact(vec![Effect::X86RotateCarry {
+                                    destination: register("rax", 0, bits as u8),
+                                    count: constant(count, 8),
+                                    left,
+                                    bits,
+                                    semantics: X86RotateCarrySemantics::Ghidra,
+                                }]),
+                            ]);
+                            assert_eq!(
+                                trace.machine.register("rax"),
+                                Some(u128::from(expected)),
+                                "bits={bits} value={value:x} count={count} left={left} carry={carry}"
+                            );
+                            assert_eq!(
+                                (flags_of(&trace).cf, flags_of(&trace).of),
+                                (Some(cf), Some(of)),
+                                "bits={bits} value={value:x} count={count} left={left} carry={carry} overflow={overflow}"
+                            );
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 20_480);
 }
 
 #[test]
@@ -2036,6 +2813,427 @@ fn repeated_string_instructions_run_to_completion() {
     assert_eq!(trace.machine.register("rcx"), Some(1));
     assert_eq!(trace.machine.register("rsi"), Some(0x3003));
     assert_eq!((flags_of(&trace).zf, flags_of(&trace).cf), (F, T));
+}
+
+#[test]
+fn real_mode_string_source_segment_overrides_read_through_the_named_base() {
+    use crate::ir::{X86Repeat, X86StringOp};
+    // ia.sinc:1119-1125 `seg16`: a `CS`/`SS`/`ES` prefix replaces only the
+    // source, while `eseDI*` (1458-1461) keeps the destination at `ES:DI`.
+    let segment = |name: &str, base: u64| {
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: name.to_owned(),
+            },
+            constant(base, 64),
+            false,
+        )])
+    };
+    let memory = |address: u64, value: u64| {
+        exact(vec![write(
+            absolute(address, 32),
+            constant(value, 32),
+            false,
+        )])
+    };
+    let index = |root: &str, value: u64| {
+        exact(vec![write(
+            register(root, 0, 16),
+            constant(value, 16),
+            false,
+        )])
+    };
+    let run = |mut program: Vec<(LiftStatus, Vec<Effect>)>| {
+        program.push(exact(vec![Effect::Return { stack_pop_bytes: 0 }]));
+        let mut ir = straight_line(program);
+        ir.schema_version = crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION;
+        run_ir(&ir, 3, 64)
+    };
+    // REP MOVSB with a `CS:` source reads `[CS:SI]` while `DS:0x0100` holds
+    // other bytes, and still stores through `ES:DI`.
+    let trace = run(vec![
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Reset,
+        }]),
+        segment("cs", 0x30000),
+        segment("ds", 0x10000),
+        segment("es", 0x20000),
+        memory(0x30100, 0x00_63_62_61),
+        memory(0x10100, 0x00_7a_79_78),
+        index("esi", 0x0100),
+        index("edi", 0x0200),
+        index("ecx", 3),
+        exact(vec![Effect::X86StringReal {
+            op: X86StringOp::Move,
+            element_bits: 8,
+            repeat: X86Repeat::Count,
+            source_segment: Some("cs".into()),
+        }]),
+    ])
+    .unwrap();
+    assert_eq!(
+        trace
+            .machine
+            .load(0x20200, 32)
+            .map(|value| value & 0xff_ffff),
+        Some(0x63_6261),
+        "the copy reads CS, not DS"
+    );
+    assert_eq!(
+        trace.machine.register("esi").map(|value| value & 0xffff),
+        Some(0x0103)
+    );
+    assert_eq!(
+        trace.machine.register("edi").map(|value| value & 0xffff),
+        Some(0x0203)
+    );
+    assert_eq!(
+        trace.machine.register("ecx").map(|value| value & 0xffff),
+        Some(0)
+    );
+    // LODSB through `SS:SI` at `0xffff` wraps the 16-bit index to zero.
+    let trace = run(vec![
+        segment("ss", 0x40000),
+        memory(0x4ffff, 0x5a),
+        index("eax", 0),
+        index("esi", 0xffff),
+        exact(vec![Effect::X86StringReal {
+            op: X86StringOp::Load,
+            element_bits: 8,
+            repeat: X86Repeat::None,
+            source_segment: Some("ss".into()),
+        }]),
+    ])
+    .unwrap();
+    assert_eq!(
+        trace.machine.register("eax").map(|value| value & 0xff),
+        Some(0x5a)
+    );
+    assert_eq!(
+        trace.machine.register("esi").map(|value| value & 0xffff),
+        Some(0),
+        "SI advances in 16-bit arithmetic"
+    );
+    // CMPSB with an `ES:` source compares `[ES:SI]` with `[ES:DI]`.
+    let trace = run(vec![
+        segment("es", 0x20000),
+        memory(0x20000, 0x61),
+        memory(0x20001, 0x61),
+        index("esi", 0),
+        index("edi", 1),
+        exact(vec![Effect::X86StringReal {
+            op: X86StringOp::Compare,
+            element_bits: 8,
+            repeat: X86Repeat::None,
+            source_segment: Some("es".into()),
+        }]),
+    ])
+    .unwrap();
+    assert_eq!(flags_of(&trace).zf, T);
+    assert_eq!(
+        trace.machine.register("esi").map(|value| value & 0xffff),
+        Some(1)
+    );
+    assert_eq!(
+        trace.machine.register("edi").map(|value| value & 0xffff),
+        Some(2)
+    );
+    // `std` makes the same `CS:` MOVSB walk backwards.
+    let trace = run(vec![
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Set,
+        }]),
+        segment("cs", 0x30000),
+        segment("es", 0x20000),
+        memory(0x30001, 0x62),
+        memory(0x30002, 0x63),
+        index("esi", 2),
+        index("edi", 0),
+        exact(vec![Effect::X86StringReal {
+            op: X86StringOp::Move,
+            element_bits: 8,
+            repeat: X86Repeat::None,
+            source_segment: Some("cs".into()),
+        }]),
+    ])
+    .unwrap();
+    assert_eq!(
+        trace.machine.load(0x20000, 8).map(|value| value & 0xff),
+        Some(0x63),
+        "one element from CS:2 lands at ES:0"
+    );
+    assert_eq!(
+        trace.machine.register("esi").map(|value| value & 0xffff),
+        Some(1),
+        "SI steps back by one"
+    );
+    // A schema-100 document cannot carry the override.
+    let mut program = vec![exact(vec![Effect::X86StringReal {
+        op: X86StringOp::Move,
+        element_bits: 8,
+        repeat: X86Repeat::None,
+        source_segment: Some("cs".into()),
+    }])];
+    program.push(exact(vec![Effect::Return { stack_pop_bytes: 0 }]));
+    let mut ir = straight_line(program);
+    ir.schema_version = crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION;
+    assert!(run_ir(&ir, 3, 64).is_err());
+}
+
+#[test]
+fn real_mode_strings_read_through_ds_and_write_through_es() {
+    use crate::ir::{X86Repeat, X86StringOp};
+    // "abc" at DS:0x0100, copied to ES:0x0200 with REP MOVSB. The 16-bit
+    // indices are esi/edi/ecx slices, and the two addresses go through the
+    // staged segment bases, not a flat index.
+    let trace = run_program(vec![
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Reset,
+        }]),
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: "ds".to_owned(),
+            },
+            constant(0x10000, 64),
+            false,
+        )]),
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: "es".to_owned(),
+            },
+            constant(0x20000, 64),
+            false,
+        )]),
+        exact(vec![write(
+            absolute(0x10100, 32),
+            constant(0x00_63_62_61, 32),
+            false,
+        )]),
+        exact(vec![write(
+            register("esi", 0, 16),
+            constant(0x0100, 16),
+            false,
+        )]),
+        exact(vec![write(
+            register("edi", 0, 16),
+            constant(0x0200, 16),
+            false,
+        )]),
+        exact(vec![write(register("ecx", 0, 16), constant(3, 16), false)]),
+        exact(vec![Effect::X86StringReal {
+            op: X86StringOp::Move,
+            element_bits: 8,
+            repeat: X86Repeat::Count,
+            source_segment: None,
+        }]),
+    ]);
+    assert_eq!(
+        trace
+            .machine
+            .load(0x20200, 32)
+            .map(|value| value & 0xff_ffff),
+        Some(0x63_6261)
+    );
+    // The indices advance inside their 16-bit slices; the count reaches zero.
+    assert_eq!(
+        trace.machine.register("esi").map(|value| value & 0xffff),
+        Some(0x0103)
+    );
+    assert_eq!(
+        trace.machine.register("edi").map(|value| value & 0xffff),
+        Some(0x0203)
+    );
+    assert_eq!(
+        trace.machine.register("ecx").map(|value| value & 0xffff),
+        Some(0)
+    );
+}
+
+#[test]
+fn far_returns_continue_at_the_popped_selector_and_offset() {
+    // ia.sinc:4608 `:RETF { pop22(IP); pop22(CS); EIP = segment(CS,IP);
+    // return [EIP]; }` with SS:SP holding offset 0x0014 and selector 0x1000:
+    // the return continues at flat 0x10014 and CS becomes 0x1000 << 4.
+    let stack = |displacement: i64| Location::Memory {
+        address: EffectiveAddress::from(EffectiveAddressParts {
+            segment: Some("ss".to_owned()),
+            base: Some(slice("esp", 0, 16)),
+            index: None,
+            index_signed: false,
+            scale: 1,
+            displacement,
+            address_bits: 16,
+            linear_bits: Some(32),
+            absolute: None,
+        }),
+        bits: 16,
+    };
+    let word = |value: u64| constant(value, 16);
+    let extend = |value: Value| Value::Extend {
+        value: Box::new(value),
+        bits: 32,
+        signed: false,
+    };
+    let selector_base = |value: Value| Value::Binary {
+        op: BinaryOp::ShiftLeft,
+        left: Box::new(value),
+        right: Box::new(constant(4, 32)),
+        bits: 32,
+    };
+    let trace = run_program(vec![
+        exact(vec![write(
+            Location::SegmentBase {
+                segment: "ss".to_owned(),
+            },
+            constant(0x3000_0, 64),
+            false,
+        )]),
+        exact(vec![write(register("esp", 0, 16), word(0x0100), false)]),
+        exact(vec![write(stack(0), word(0x0014), false)]),
+        exact(vec![write(stack(2), word(0x1000), false)]),
+        exact(vec![
+            write(
+                Location::SegmentBase {
+                    segment: "cs".to_owned(),
+                },
+                selector_base(Value::Read {
+                    location: Box::new(stack(2)),
+                }),
+                false,
+            ),
+            write(
+                register("esp", 0, 16),
+                Value::Binary {
+                    op: BinaryOp::Add,
+                    left: Box::new(Value::Read {
+                        location: Box::new(register("esp", 0, 16)),
+                    }),
+                    right: Box::new(word(4)),
+                    bits: 16,
+                },
+                false,
+            ),
+            Effect::RegisterReturn {
+                target: Value::Binary {
+                    op: BinaryOp::Add,
+                    left: Box::new(selector_base(Value::Read {
+                        location: Box::new(stack(2)),
+                    })),
+                    right: Box::new(extend(Value::Read {
+                        location: Box::new(stack(0)),
+                    })),
+                    bits: 32,
+                },
+            },
+        ]),
+    ]);
+    // SS base 0x30000 + SP 0x0100 = flat 0x30100.
+    assert_eq!(
+        trace.exit,
+        Exit::Return {
+            target: Some(Some(0x1_0014)),
+            stack_pop_bytes: 0,
+        }
+    );
+    assert_eq!(
+        trace.machine.variable(&Variable::SegmentBase {
+            segment: "cs".to_owned()
+        }),
+        V::Int(Some(0x1_0000))
+    );
+    assert_eq!(
+        trace.machine.register("esp").map(|value| value & 0xffff),
+        Some(0x0104)
+    );
+}
+
+#[test]
+fn pushf_packs_the_tracked_flags_and_popf_restores_them() {
+    // ia.sinc:2100 `packflags`: NT 0x4000, OF 0x0800, DF 0x0400, IF 0x0200,
+    // TF 0x0100, SF 0x0080, ZF 0x0040, AF 0x0010, PF 0x0004, CF 0x0001. Every
+    // other bit is zero because the IR tracks no other flag.
+    let address = || match absolute(0x2000, 16) {
+        Location::Memory { address, .. } => address,
+        _ => unreachable!(),
+    };
+    let slot = || absolute(0x2000, 16);
+    let trace = run_program(vec![
+        // CF and ZF from an arithmetic result, then DF, IF and TF by name.
+        exact(vec![Effect::Flags {
+            op: BinaryOp::Subtract,
+            rule: FlagRule::X86Subtract,
+            left: constant(1, 16),
+            right: constant(1, 16),
+            bits: 16,
+        }]),
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Direction,
+            update: X86BitUpdate::Set,
+        }]),
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Interrupt,
+            update: X86BitUpdate::Set,
+        }]),
+        exact(vec![Effect::X86FlagUpdate {
+            flag: X86Flag::Trap,
+            update: X86BitUpdate::Set,
+        }]),
+        exact(vec![Effect::X86PushFlags { address: address() }]),
+    ]);
+    let packed = trace.machine.load(0x2000, 16).unwrap();
+    // `1 - 1` leaves CF, OF, SF and AF clear and ZF set, with PF set by the
+    // even result; the three status flags and DF are set above.
+    assert_eq!(
+        format!("{packed:016b}"),
+        "0000011101000100",
+        "DF 0x0400, IF 0x0200, TF 0x0100, ZF 0x0040, PF 0x0004"
+    );
+    assert_eq!(packed & 0x3000, 0, "IOPL is not modeled, as in Ghidra");
+    assert_eq!(packed & 0b10, 0, "the reserved bit is not modeled");
+    assert_eq!(packed & 0x8000, 0, "NT is only written by POPF");
+
+    // `POPF` reads a word whose bits are all one, so every tracked flag is
+    // set and the two untracked ones are ignored.
+    let trace = run_program(vec![
+        exact(vec![write(slot(), constant(0xffff, 16), false)]),
+        exact(vec![Effect::X86PopFlags { address: address() }]),
+    ]);
+    let flags = flags_of(&trace);
+    assert_eq!(
+        (flags.cf, flags.zf, flags.sf, flags.of, flags.af, flags.pf),
+        (T, T, T, T, T, T)
+    );
+    assert_eq!(
+        trace.machine.variable(&Variable::DirectionFlag),
+        V::Int(Some(1))
+    );
+    for flag in crate::ir::X86ControlFlag::ALL {
+        assert_eq!(
+            trace.machine.variable(&Variable::X86ControlFlag { flag }),
+            V::Int(Some(1)),
+            "{flag:?}"
+        );
+    }
+    // A word with only CF and NT set clears every other tracked flag.
+    let trace = run_program(vec![
+        exact(vec![write(slot(), constant(0x4001, 16), false)]),
+        exact(vec![Effect::X86PopFlags { address: address() }]),
+    ]);
+    let flags = flags_of(&trace);
+    assert_eq!((flags.cf, flags.zf, flags.sf, flags.of), (T, F, F, F));
+    assert_eq!(
+        trace.machine.variable(&Variable::DirectionFlag),
+        V::Int(Some(0))
+    );
+    assert_eq!(
+        trace.machine.variable(&Variable::X86ControlFlag {
+            flag: crate::ir::X86ControlFlag::Interrupt
+        }),
+        V::Int(Some(0))
+    );
 }
 
 #[test]
@@ -2552,6 +3750,195 @@ fn conditional_compare_flags_refine_the_ir() {
                         check_refines(&expected, &actual).unwrap_or_else(|error| {
                             panic!("{bits} {code} {fallback} {op:?}: {error:?}")
                         });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The decimal-adjust family against the `ia.sinc` rules, read one field at a
+/// time: `DAA`/`DAS` write CF, AF, SF, ZF and PF; `AAA`/`AAS` write CF and
+/// AF; `AAM`/`AAD` write SF, ZF and PF. Every other status flag is preserved.
+#[test]
+fn decimal_adjust_matches_ghidra_accumulator_and_flag_updates() {
+    use crate::ir::X86DecimalOp;
+    for (op, immediate) in [
+        (X86DecimalOp::Daa, None),
+        (X86DecimalOp::Das, None),
+        (X86DecimalOp::Aaa, None),
+        (X86DecimalOp::Aas, None),
+        (X86DecimalOp::Aam, Some(10u8)),
+        (X86DecimalOp::Aam, Some(0x0b)),
+        (X86DecimalOp::Aad, Some(10u8)),
+        (X86DecimalOp::Aad, Some(0x0b)),
+    ] {
+        let ir = straight_line(vec![(
+            LiftStatus::Exact,
+            vec![Effect::X86DecimalAdjust { op, immediate }],
+        )]);
+        for seed in 0..64 {
+            let trace = run_ir(&ir, seed, 4).unwrap();
+            let previous = initial_flags(seed);
+            let root = initial_register(seed, "eax");
+            let al = root & 0xff;
+            let ah = (root >> 8) & 0xff;
+            let af = previous.af.unwrap();
+            let cf = previous.cf.unwrap();
+            let carry = (al & 0xf) > 9 || af;
+            let high = al > 0x99 || cf;
+            let (low, high_byte, cf, af, sf, zf, pf, of) = match op {
+                X86DecimalOp::Daa => {
+                    let low = (al.wrapping_add(6 * u128::from(carry)) & 0xff)
+                        .wrapping_add(0x60 * u128::from(high))
+                        & 0xff;
+                    (
+                        low,
+                        ah,
+                        Some(high),
+                        Some(carry),
+                        None,
+                        None,
+                        None,
+                        previous.of,
+                    )
+                }
+                X86DecimalOp::Das => {
+                    let low = (al.wrapping_sub(6 * u128::from(carry)) & 0xff)
+                        .wrapping_sub(0x60 * u128::from(high))
+                        & 0xff;
+                    (
+                        low,
+                        ah,
+                        Some(high),
+                        Some(carry),
+                        None,
+                        None,
+                        None,
+                        previous.of,
+                    )
+                }
+                X86DecimalOp::Aaa => (
+                    al.wrapping_add(6 * u128::from(carry)) & 0xf,
+                    ah.wrapping_add(u128::from(carry)) & 0xff,
+                    Some(carry),
+                    Some(carry),
+                    previous.sf,
+                    previous.zf,
+                    previous.pf,
+                    previous.of,
+                ),
+                X86DecimalOp::Aas => (
+                    al.wrapping_sub(6 * u128::from(carry)) & 0xf,
+                    ah.wrapping_sub(u128::from(carry)) & 0xff,
+                    Some(carry),
+                    Some(carry),
+                    previous.sf,
+                    previous.zf,
+                    previous.pf,
+                    previous.of,
+                ),
+                X86DecimalOp::Aam => {
+                    let divisor = u128::from(immediate.unwrap());
+                    (
+                        al % divisor,
+                        al / divisor,
+                        previous.cf,
+                        previous.af,
+                        None,
+                        None,
+                        None,
+                        previous.of,
+                    )
+                }
+                X86DecimalOp::Aad => {
+                    let base = u128::from(immediate.unwrap());
+                    (
+                        al.wrapping_add(base * ah) & 0xff,
+                        0,
+                        previous.cf,
+                        previous.af,
+                        None,
+                        None,
+                        None,
+                        previous.of,
+                    )
+                }
+            };
+            let expected_flags = FlagsValue {
+                cf,
+                af,
+                sf: sf.or_else(|| Some(low & 0x80 != 0)),
+                zf: zf.or_else(|| Some(low == 0)),
+                pf: pf.or_else(|| Some(even_parity(low))),
+                of,
+                ..FlagsValue::default()
+            };
+            let expected_root = (root & !0xffff) | low | (high_byte << 8);
+            assert_eq!(
+                trace.machine.register("eax"),
+                Some(expected_root),
+                "{op:?} {immediate:?} seed {seed}"
+            );
+            let V::Flags(actual_flags) = trace.machine.variable(&Variable::Flags) else {
+                panic!("the decimal effect must write the flags");
+            };
+            assert_eq!(
+                actual_flags, expected_flags,
+                "{op:?} {immediate:?} seed {seed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decimal_daa_das_exhaust_old_al_af_cf_and_preserve_of() {
+    // Transcription of ia.sinc:3239-3260. In particular the second test
+    // uses saved oldAL, never the AL already adjusted by six.
+    for subtract in [false, true] {
+        for old_al in 0u8..=255 {
+            for af in [false, true] {
+                for cf in [false, true] {
+                    for of in [false, true] {
+                        let mut machine = Machine::new(0);
+                        let root = 0x1234_5600u128 | u128::from(old_al);
+                        machine.registers.insert("eax".into(), Some(root));
+                        machine.flags = x86([Some(cf), T, Some(af), F, T, Some(of)]);
+                        let mut staged = Staged::default();
+                        let op = if subtract {
+                            crate::ir::X86DecimalOp::Das
+                        } else {
+                            crate::ir::X86DecimalOp::Daa
+                        };
+                        machine.stage_x86_decimal(&mut staged, 0, op, None).unwrap();
+                        let mut expected = old_al;
+                        let low_adjust = (old_al & 15) > 9 || af;
+                        if low_adjust {
+                            expected = if subtract {
+                                expected.wrapping_sub(6)
+                            } else {
+                                expected.wrapping_add(6)
+                            };
+                        }
+                        let high_adjust = old_al > 0x99 || cf;
+                        if high_adjust {
+                            expected = if subtract {
+                                expected.wrapping_sub(0x60)
+                            } else {
+                                expected.wrapping_add(0x60)
+                            };
+                        }
+                        assert_eq!(
+                            staged.registers,
+                            vec![("eax".into(), Some((root & !0xff) | u128::from(expected)))]
+                        );
+                        let flags = staged.flags.unwrap();
+                        assert_eq!(flags.cf, Some(high_adjust));
+                        assert_eq!(flags.af, Some(low_adjust));
+                        assert_eq!(flags.of, Some(of));
+                        assert_eq!(flags.sf, Some(expected & 0x80 != 0));
+                        assert_eq!(flags.zf, Some(expected == 0));
+                        assert_eq!(flags.pf, Some(expected.count_ones() % 2 == 0));
                     }
                 }
             }

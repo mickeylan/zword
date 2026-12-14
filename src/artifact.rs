@@ -86,6 +86,11 @@ pub enum ArtifactKind {
     ArArchive,
     /// A COFF object (`.obj`, MinGW `.o`) or a short import object.
     CoffObject,
+    /// A 16-bit MS-DOS `MZ` executable.
+    DosMz,
+    /// A 16-bit MS-DOS `COM` executable: one segment, no header, code at
+    /// `0x100`, recognised by its extension and a content score.
+    DosCom,
     /// A 16-bit NE executable after an MZ stub (Windows 3.x, OS/2 1.x).
     Ne,
     /// An LE linear executable (Windows 3.x/9x VxD, OS/2 2.x).
@@ -243,6 +248,9 @@ pub struct ArtifactInfo {
     /// The header fields of an NE, LE or LX executable, which is unsupported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_executable: Option<crate::pe_header::legacy::LegacyExecutable>,
+    /// The declared header, geometry and entry of a DOS `MZ` executable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dos: Option<crate::dos::MzReport>,
 }
 
 /// A relocatable object has no image layout until it is linked. `status`
@@ -650,10 +658,35 @@ fn detect_disc(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<Dis
 pub fn kind(path: &Path) -> Result<ArtifactKind> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let length = file.metadata()?.len();
-    Ok(classify(&mut file, length)?.0)
+    Ok(classify(&mut file, length, Some(path))?.0)
 }
 
-fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLayout>)> {
+/// `ComLoader.findSupportedLoadSpecs`, used as the fallback it is: a `.com`
+/// name, a non-empty image no larger than `COM_MAX_LEN`, no `MZ` signature,
+/// and a content score of at least the loader's threshold.
+fn com_detect(path: Option<&Path>, file: &mut File, length: u64) -> Result<bool> {
+    // A store snapshot is always `input.bin`; the import records the name the
+    // format depends on beside it (`store::analysis_file_name`).
+    let Some(name) = path.and_then(crate::store::analysis_file_name) else {
+        return Ok(false);
+    };
+    if !crate::dos::com::has_extension(Some(&name))
+        || length == 0
+        || length > crate::dos::com::COM_MAX_LEN
+    {
+        return Ok(false);
+    }
+    let mut data = vec![0_u8; length as usize];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut data)?;
+    Ok(crate::dos::com::detect(Some(&name), &data))
+}
+
+fn classify(
+    file: &mut File,
+    length: u64,
+    path: Option<&Path>,
+) -> Result<(ArtifactKind, Option<DiscLayout>)> {
     let mut head = [0_u8; 36];
     let n = file.read(&mut head)?;
     let bytes = &head[..n];
@@ -665,7 +698,16 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
             Some((LegacyFormat::Ne, _)) => ArtifactKind::Ne,
             Some((LegacyFormat::Le, _)) => ArtifactKind::Le,
             Some((LegacyFormat::Lx, _)) => ArtifactKind::Lx,
-            None => ArtifactKind::Pe,
+            None => {
+                // No NE, LE or LX header behind the stub: a PE image or a DOS
+                // executable. The bytes at `e_lfanew` decide, and they lie
+                // past the 36 bytes already read.
+                if crate::dos::is_dos_mz(file, length)? {
+                    ArtifactKind::DosMz
+                } else {
+                    ArtifactKind::Pe
+                }
+            }
         }
     } else if bytes.starts_with(psx::MAGIC) {
         ArtifactKind::PsxExe
@@ -746,6 +788,8 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
         crate::coff_obj::probe(&head[..read], length).is_some()
     } {
         ArtifactKind::CoffObject
+    } else if com_detect(path, file, length)? {
+        ArtifactKind::DosCom
     } else {
         return detect_disc(file, length);
     };
@@ -901,7 +945,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let metadata = file.metadata()?;
     let file_len = metadata.len();
-    let (kind, disc) = classify(&mut file, file_len)?;
+    let (kind, disc) = classify(&mut file, file_len, Some(path))?;
     let ps_tim = (kind == ArtifactKind::PsTim)
         .then(|| ps_tim::inspect(&mut file, 0, file_len))
         .transpose()?;
@@ -957,7 +1001,12 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                 }
             }
         }
-        ArtifactKind::Elf | ArtifactKind::Pe | ArtifactKind::MachO | ArtifactKind::PsxExe
+        ArtifactKind::Elf
+        | ArtifactKind::Pe
+        | ArtifactKind::MachO
+        | ArtifactKind::PsxExe
+        | ArtifactKind::DosMz
+        | ArtifactKind::DosCom
             if fat.is_none() && image_status.is_none() =>
         {
             match Image::open(path) {
@@ -987,9 +1036,18 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                         Some(psx::ParseError::Unsupported(_)) => {
                             ImageUnavailable::unsupported(error.to_string())
                         }
-                        None => ImageUnavailable::unsupported(format!(
-                            "native image headers could not be parsed: {error:#}"
-                        )),
+                        None => match error.downcast_ref::<crate::dos::ParseError>() {
+                            Some(crate::dos::ParseError::Malformed(_)) => ImageUnavailable {
+                                status: "malformed",
+                                reason: error.to_string(),
+                            },
+                            Some(crate::dos::ParseError::Unsupported(_)) => {
+                                ImageUnavailable::unsupported(error.to_string())
+                            }
+                            None => ImageUnavailable::unsupported(format!(
+                                "native image headers could not be parsed: {error:#}"
+                            )),
+                        },
                     });
                     None
                 }
@@ -1159,6 +1217,16 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         None
     };
     let relocatable = relocatable_note(path, kind)?;
+    let dos = if kind == ArtifactKind::DosMz {
+        // A header that does not parse is already reported through
+        // `image_status` by the image-open arm above.
+        let mut file = File::open(path)?;
+        let mut prefix = [0_u8; crate::dos::FULL_HEADER_BYTES];
+        let read = file.read(&mut prefix)?;
+        crate::dos::report(&prefix[..read], file_len).ok()
+    } else {
+        None
+    };
     let legacy_executable = match kind {
         ArtifactKind::Ne | ArtifactKind::Le | ArtifactKind::Lx => {
             let mut file = File::open(path)?;
@@ -1233,6 +1301,7 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
         .then_some(crate::pe_resources::RESOURCE_ONLY_MESSAGE),
         pe_header,
         legacy_executable,
+        dos,
     })
 }
 
@@ -1800,7 +1869,7 @@ pub fn materialize_entry(
         }
         if !has_zip_magic(&magic) {
             probe.seek(SeekFrom::Start(0))?;
-            match classify(&mut probe, file_len)?.1 {
+            match classify(&mut probe, file_len, Some(archive_path))?.1 {
                 Some(DiscLayout::Iso9660(layout)) => {
                     return materialize_disc_member(
                         archive_path,

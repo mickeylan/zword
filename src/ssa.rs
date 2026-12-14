@@ -72,6 +72,30 @@ pub enum Variable {
     /// The x86 direction flag. It is tracked apart from `Flags` so that
     /// arithmetic flag definitions do not hide the instruction that set it.
     DirectionFlag,
+    /// The x86 status flags `ia.sinc`'s `packflags` packs besides DF: `IF`,
+    /// `TF` and `NT`. `PUSHF`/`POPF` move them, and `CLI`/`STI` write `IF`.
+    X86ControlFlag {
+        flag: crate::ir::X86ControlFlag,
+    },
+}
+
+/// The state variable an [`crate::ir::X86FlagUpdate`] writes. One
+/// implementation for the SSA gates and the renderer, so a flag cannot map to
+/// two different variables.
+pub(crate) fn x86_flag_variable(flag: crate::ir::X86Flag) -> Variable {
+    match flag {
+        crate::ir::X86Flag::Carry => Variable::Flags,
+        crate::ir::X86Flag::Direction => Variable::DirectionFlag,
+        crate::ir::X86Flag::Interrupt => Variable::X86ControlFlag {
+            flag: crate::ir::X86ControlFlag::Interrupt,
+        },
+        crate::ir::X86Flag::Trap => Variable::X86ControlFlag {
+            flag: crate::ir::X86ControlFlag::Trap,
+        },
+        crate::ir::X86Flag::NestedTask => Variable::X86ControlFlag {
+            flag: crate::ir::X86ControlFlag::NestedTask,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -375,6 +399,15 @@ fn populate(ir: &FunctionIr, result: &mut FunctionSsa) -> Result<(), SsaIssue> {
                 }
                 let access = effect_access(effect, &mut remaining_nodes, ir.schema_version)?;
                 for variable in access.writes.as_slice() {
+                    // `Variable::Memory` is one coarse slot, so an instruction
+                    // that stores several words (`PUSHA`) writes it more than
+                    // once by design. That is not a conflicting scalar write:
+                    // each store keeps its own definition, and clobbering every
+                    // register for it loses the registers the instruction
+                    // actually preserves.
+                    if *variable == Variable::Memory {
+                        continue;
+                    }
                     if !written.insert(variable.clone()) {
                         clobber = Clobber::All;
                         result.partial(SsaIssue::ConflictingWrites);
@@ -718,6 +751,9 @@ pub(crate) fn simple_effect_variables<'a>(
                     read(Read::Variable(Variable::Memory));
                     write(Read::Variable(Variable::Memory));
                 }
+                Location::SegmentBase { segment } => {
+                    write(Read::Variable(Variable::SegmentBase { segment: segment.clone() }));
+                }
             }
             Some(true)
         }
@@ -815,6 +851,40 @@ fn effect_access(
 ) -> Result<Access, SsaIssue> {
     let mut access = Access::default();
     match effect {
+        // `ia.sinc:3406`/`:3412`/`:3447`: one memory output, plus final BP
+        // and SP.
+        Effect::X86EnterFrame {
+            frames,
+            source_segment,
+            ..
+        } => {
+            let (copies, pushes_frame_word) = crate::ir::x86_enter_shape(*frames);
+            let valid_segment = source_segment
+                .as_deref()
+                .is_none_or(|segment| matches!(segment, "cs" | "ss" | "es"));
+            if schema_version < crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION
+                || !valid_segment
+                || (copies > 0 && !pushes_frame_word)
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            access.reads.insert(Variable::SegmentBase {
+                segment: "ss".into(),
+            });
+            if copies > 0 {
+                access.reads.insert(Variable::SegmentBase {
+                    segment: source_segment.as_deref().unwrap_or("ds").into(),
+                });
+            }
+            access.reads.insert(register("esp"));
+            access.reads.insert(register("ebp"));
+            access.reads.insert(Variable::Memory);
+            access.writes = Writes::Many(Box::new([
+                Variable::Memory,
+                register("ebp"),
+                register("esp"),
+            ]));
+        }
         Effect::Write {
             destination,
             value,
@@ -822,6 +892,9 @@ fn effect_access(
         } => {
             value_reads([value], &mut access.reads, remaining_nodes)?;
             access.writes = Writes::One(match destination {
+                Location::SegmentBase { segment } => Variable::SegmentBase {
+                    segment: segment.clone(),
+                },
                 Location::Register { slice } => {
                     let variable = register(&slice.root);
                     let root_bits = slice.root_bits();
@@ -956,6 +1029,60 @@ fn effect_access(
                 let rdx = register("rdx");
                 access.reads.insert(rdx.clone());
                 outputs.push(rdx);
+            }
+            outputs.push(Variable::Flags);
+            access.writes = Writes::Many(outputs.into_boxed_slice());
+        }
+        Effect::X86WideMultiplySlices {
+            multiplier,
+            bits,
+            accumulator,
+            high,
+            ..
+        } => {
+            if !crate::decompile::ssa_build::real_mode_wide_slices(
+                *bits,
+                accumulator,
+                high.as_ref(),
+            ) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads([multiplier], &mut access.reads, remaining_nodes)?;
+            let low = register(&accumulator.root);
+            access.reads.insert(low.clone());
+            let mut outputs = Vec::with_capacity(3);
+            outputs.push(low);
+            if let Some(high) = high {
+                let high = register(&high.root);
+                access.reads.insert(high.clone());
+                outputs.push(high);
+            }
+            outputs.push(Variable::Flags);
+            access.writes = Writes::Many(outputs.into_boxed_slice());
+        }
+        Effect::X86DivideSlices {
+            divisor,
+            bits,
+            accumulator,
+            high,
+            ..
+        } => {
+            if !crate::decompile::ssa_build::real_mode_wide_slices(
+                *bits,
+                accumulator,
+                high.as_ref(),
+            ) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads([divisor], &mut access.reads, remaining_nodes)?;
+            let quotient = register(&accumulator.root);
+            access.reads.insert(quotient.clone());
+            let mut outputs = Vec::with_capacity(3);
+            outputs.push(quotient);
+            if let Some(high) = high {
+                let remainder = register(&high.root);
+                access.reads.insert(remainder.clone());
+                outputs.push(remainder);
             }
             outputs.push(Variable::Flags);
             access.writes = Writes::Many(outputs.into_boxed_slice());
@@ -1297,17 +1424,26 @@ fn effect_access(
         Effect::X86Lock
         | Effect::X86FlagUpdate { .. }
         | Effect::X86LoadAh
+        | Effect::X86LoadAhReal { .. }
+        | Effect::X86DecimalAdjust { .. }
         | Effect::X86RotateCarry { .. }
         | Effect::X86DoubleShift { .. }
         | Effect::X86CompareExchange { .. }
+        | Effect::X86Exchange { .. }
         | Effect::X86CountBranch { .. }
         | Effect::X86String { .. }
+        | Effect::X86StringReal { .. }
+        | Effect::X86PortIn { .. }
+        | Effect::X86PortOut { .. }
+        | Effect::X86PortString { .. }
+        | Effect::X86PushFlags { .. }
+        | Effect::X86PopFlags { .. }
         | Effect::X86System { .. }
         | Effect::BoundedOpaque { .. } => {
             if schema_version < X86_CORE_IR_SCHEMA_VERSION {
                 return Err(SsaIssue::SourceSchema);
             }
-            x86_core_access(effect, &mut access, remaining_nodes)?;
+            x86_core_access(effect, schema_version, &mut access, remaining_nodes)?;
         }
         // IR schema 33 effects, which only the native pipeline lowers.
         Effect::Aarch64PointerAuth { .. }
@@ -1336,18 +1472,23 @@ fn writes_from(mut variables: Vec<Variable>) -> Writes {
 /// The pseudocode renderer relies on the order of the written variables.
 fn x86_core_access(
     effect: &Effect,
+    schema_version: u32,
     access: &mut Access,
     remaining_nodes: &mut usize,
 ) -> Result<(), SsaIssue> {
     let width_matches = |location: &Location, bits: u16| match location {
         Location::Register { slice } => u16::from(slice.bits) == bits,
         Location::Memory { bits: width, .. } => *width == bits,
+        Location::SegmentBase { .. } => false,
     };
     match effect {
         Effect::X86FlagUpdate { flag, .. } => {
             let variable = match flag {
                 X86Flag::Carry => Variable::Flags,
                 X86Flag::Direction => Variable::DirectionFlag,
+                X86Flag::Interrupt | X86Flag::Trap | X86Flag::NestedTask => {
+                    x86_flag_variable(*flag)
+                }
             };
             access.reads.insert(variable.clone());
             access.writes = Writes::One(variable);
@@ -1358,13 +1499,40 @@ fn x86_core_access(
             access.reads.insert(rax.clone());
             access.writes = Writes::One(rax);
         }
+        // `ia.sinc:3798`: the `AH` byte of the 16-bit accumulator, so the
+        // write is a partial write of the `eax` root.
+        Effect::X86LoadAhReal { destination } => {
+            if destination.bits != 8 {
+                return Err(SsaIssue::SourceSchema);
+            }
+            let root = register(&destination.root);
+            access.reads.insert(Variable::Flags);
+            access.reads.insert(root.clone());
+            access.writes = Writes::One(root);
+        }
+        // The decimal-adjust rules update the real-mode `AX` low word of the
+        // `eax` root and some or all of the status flags.
+        Effect::X86DecimalAdjust { op, immediate } => {
+            if op.has_immediate() != immediate.is_some() {
+                return Err(SsaIssue::SourceSchema);
+            }
+            let root = register("eax");
+            access.reads.insert(root.clone());
+            access.reads.insert(Variable::Flags);
+            access.writes = Writes::Many(vec![root, Variable::Flags].into_boxed_slice());
+        }
         Effect::X86RotateCarry {
             destination,
             count,
             bits,
+            semantics,
             ..
         } => {
-            if !matches!(bits, 8 | 16 | 32 | 64) || !width_matches(destination, *bits) {
+            if !matches!(bits, 8 | 16 | 32 | 64)
+                || (*semantics == crate::ir::X86RotateCarrySemantics::Ghidra
+                    && !matches!(bits, 8 | 16))
+                || !width_matches(destination, *bits)
+            {
                 return Err(SsaIssue::SourceSchema);
             }
             value_reads([count], &mut access.reads, remaining_nodes)?;
@@ -1408,10 +1576,36 @@ fn x86_core_access(
                 Writes::Many(Box::new([target, rax, Variable::Flags]))
             };
         }
+        // `lockable.sinc:1228-1249`: one always-locked transaction. Both
+        // outputs read the pre-instruction state; the memory output is
+        // defined first so the printed pair names memory then register.
+        Effect::X86Exchange {
+            address,
+            register: slice,
+            bits,
+        } => {
+            if schema_version < crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+                || !matches!(bits, 8 | 16)
+                || u16::from(slice.bits) != *bits
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            address_reads(address, &mut access.reads);
+            let variable = register(&slice.root);
+            access.reads.insert(Variable::Memory);
+            access.reads.insert(variable.clone());
+            access.writes = Writes::Many(Box::new([Variable::Memory, variable]));
+        }
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
-            if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64) {
+            // Real-mode `JCXZ`/`LOOP` count with the 16-bit slice of ECX.
+            let real_mode = counter.root == "ecx" && counter.low_bit == 0 && counter.bits == 16;
+            if !real_mode
+                && (counter.root != "rcx"
+                    || counter.low_bit != 0
+                    || !matches!(counter.bits, 32 | 64))
+            {
                 return Err(SsaIssue::SourceSchema);
             }
             access.reads.insert(register(&counter.root));
@@ -1459,6 +1653,178 @@ fn x86_core_access(
             if op.compares() {
                 writes.push(Variable::Flags);
             }
+            access.writes = writes_from(writes);
+        }
+        Effect::X86StringReal {
+            op,
+            element_bits,
+            repeat,
+            source_segment,
+        } => {
+            if !matches!(element_bits, 8 | 16) || !repeat.valid_for(*op) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            // Validate the source override, then include schema-101 DS/ES
+            // dependencies while leaving older schema access sets frozen.
+            if let Some(segment) = source_segment {
+                if schema_version < crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION
+                    || !op.reads_source_index()
+                    || !matches!(segment.as_str(), "cs" | "ss" | "ds" | "es")
+                {
+                    return Err(SsaIssue::SourceSchema);
+                }
+            }
+            for segment in crate::decompile::ssa_build::real_mode_string_segments(
+                *op,
+                source_segment.as_deref(),
+                schema_version,
+            )
+            .into_iter()
+            .flatten()
+            {
+                access.reads.insert(Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                });
+            }
+            let [source, destination, count, accumulator] =
+                crate::decompile::ssa_build::real_mode_string_slices();
+            access.reads.insert(Variable::DirectionFlag);
+            if op.compares() {
+                access.reads.insert(Variable::Flags);
+            }
+            access.reads.insert(Variable::Memory);
+            let mut outputs = Vec::with_capacity(4);
+            let mut touch = |slice: &RegisterSlice| {
+                let variable = register(&slice.root);
+                access.reads.insert(variable.clone());
+                outputs.push(variable);
+            };
+            if op.reads_source_index() {
+                touch(&source);
+            }
+            if op.reads_destination_index() {
+                touch(&destination);
+            }
+            if *repeat != X86Repeat::None {
+                touch(&count);
+            }
+            if *op == X86StringOp::Load {
+                touch(&accumulator);
+            } else if op.reads_accumulator() {
+                access.reads.insert(register(&accumulator.root));
+            }
+            if op.writes_memory() {
+                outputs.push(Variable::Memory);
+            }
+            if op.compares() {
+                outputs.push(Variable::Flags);
+            }
+            access.writes = writes_from(outputs);
+        }
+        // `ia.sinc:3672` `:IN AL, imm8 … { AL = in(tmp); }`.
+        Effect::X86PortIn {
+            port,
+            destination,
+            bits,
+        } => {
+            if u16::from(destination.bits) != *bits || !matches!(bits, 8 | 16 | 32) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads([port], &mut access.reads, remaining_nodes)?;
+            let variable = register(&destination.root);
+            access.reads.insert(variable.clone());
+            access.writes = Writes::One(variable);
+        }
+        // `ia.sinc:4291` `:OUT imm8,AL … { out(tmp,AL); }`.
+        Effect::X86PortOut { port, source, bits } => {
+            if u16::from(source.bits) != *bits || !matches!(bits, 8 | 16 | 32) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads([port], &mut access.reads, remaining_nodes)?;
+            access.reads.insert(register(&source.root));
+        }
+        // `ia.sinc:3696`/`4298`, the `INS`/`OUTS` string forms.
+        Effect::X86PortString {
+            op,
+            element_bits,
+            repeat,
+        } => {
+            if !matches!(element_bits, 8 | 16) || !op.valid_repeat(*repeat) {
+                return Err(SsaIssue::SourceSchema);
+            }
+            let (index, _) = crate::decompile::ssa_build::real_mode_port_slices(*op);
+            let [_, _, count, _] = crate::decompile::ssa_build::real_mode_string_slices();
+            access.reads.insert(Variable::DirectionFlag);
+            access.reads.insert(Variable::Memory);
+            let mut outputs = Vec::with_capacity(3);
+            let mut touch = |slice: &RegisterSlice| {
+                let variable = register(&slice.root);
+                access.reads.insert(variable.clone());
+                outputs.push(variable);
+            };
+            touch(&index);
+            if *repeat != X86Repeat::None {
+                touch(&count);
+            }
+            if op.writes_memory() {
+                outputs.push(Variable::Memory);
+            }
+            access.writes = writes_from(outputs);
+        }
+        // `ia.sinc:3406`/`:3412`/`:3447`: one sequential stack effect. The
+        // entry SP and BP and the pre-instruction memory are read, and the
+        // stores produce one memory state plus the final BP and SP.
+        Effect::X86EnterFrame {
+            frames,
+            source_segment,
+            ..
+        } => {
+            let (copies, pushes_frame_word) = crate::ir::x86_enter_shape(*frames);
+            let valid_segment = source_segment
+                .as_deref()
+                .is_none_or(|segment| matches!(segment, "cs" | "ss" | "es"));
+            if schema_version < crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION
+                || !valid_segment
+                || (copies > 0 && !pushes_frame_word)
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            access.reads.insert(Variable::SegmentBase {
+                segment: "ss".into(),
+            });
+            if copies > 0 {
+                access.reads.insert(Variable::SegmentBase {
+                    segment: source_segment.as_deref().unwrap_or("ds").into(),
+                });
+            }
+            access.reads.insert(register("esp"));
+            access.reads.insert(register("ebp"));
+            access.reads.insert(Variable::Memory);
+            access.writes = writes_from(vec![Variable::Memory, register("ebp"), register("esp")]);
+        }
+        // `ia.sinc:4446` `:PUSHF { packflags(flags); push22(flags); }`.
+        Effect::X86PushFlags { address } => {
+            address_reads(address, &mut access.reads);
+            access.reads.insert(Variable::Flags);
+            access.reads.insert(Variable::DirectionFlag);
+            access.reads.extend(
+                crate::ir::X86ControlFlag::ALL
+                    .into_iter()
+                    .map(|flag| Variable::X86ControlFlag { flag }),
+            );
+            access.reads.insert(Variable::Memory);
+            access.writes = writes_from(vec![Variable::Memory]);
+        }
+        // `ia.sinc:4357` `:POPF { pop22(flags); unpackflags(flags); }`.
+        Effect::X86PopFlags { address } => {
+            address_reads(address, &mut access.reads);
+            access.reads.insert(Variable::Memory);
+            let mut writes = vec![Variable::Memory, Variable::Flags, Variable::DirectionFlag];
+            writes.extend(
+                crate::ir::X86ControlFlag::ALL
+                    .into_iter()
+                    .map(|flag| Variable::X86ControlFlag { flag }),
+            );
             access.writes = writes_from(writes);
         }
         Effect::X86System { op } => match op {
@@ -1566,6 +1932,9 @@ fn location_variable(location: &Location, reads: &mut BTreeSet<Variable>) -> Var
             address_reads(address, reads);
             Variable::Memory
         }
+        Location::SegmentBase { segment } => Variable::SegmentBase {
+            segment: segment.clone(),
+        },
     }
 }
 
@@ -1659,6 +2028,9 @@ fn value_reads_each<'a>(
                 Location::Memory { address, .. } => {
                     address_reads_each(address, each);
                     each(Read::Variable(Variable::Memory));
+                }
+                Location::SegmentBase { segment } => {
+                    each(Read::Variable(Variable::SegmentBase { segment: segment.clone() }));
                 }
             },
             // IR schema 47, which the legacy SSA never reads.
@@ -1795,6 +2167,7 @@ fn direct_value_bits(value: &Value) -> Option<u16> {
         Value::Read { location } => match location.as_ref() {
             Location::Register { slice } => Some(u16::from(slice.bits)),
             Location::Memory { bits, .. } => Some(*bits),
+            Location::SegmentBase { .. } => None,
         },
         _ => None,
     }
@@ -2131,6 +2504,101 @@ mod tests {
             ),
             Err(SsaIssue::SourceSchema)
         ));
+    }
+
+    #[test]
+    fn a_real_mode_string_reads_source_and_destination_bases_from_schema_101() {
+        use crate::ir::{X86Repeat, X86StringOp};
+        let effect = |op, repeat, source: Option<&str>| Effect::X86StringReal {
+            op,
+            element_bits: 8,
+            repeat,
+            source_segment: source.map(str::to_owned),
+        };
+        let access = |effect: &Effect, schema: u32| {
+            let mut remaining_nodes = MAX_EXPRESSION_NODES;
+            effect_access(effect, &mut remaining_nodes, schema)
+        };
+        let register = |root: &str| Variable::Register { root: root.into() };
+        let segment_base = |segment: &str| Variable::SegmentBase {
+            segment: segment.into(),
+        };
+        let schema = crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION;
+        // Old serialized effects keep their original access sets.
+        let default = access(&effect(X86StringOp::Load, X86Repeat::None, None), 100).unwrap();
+        assert_eq!(
+            default.reads,
+            [
+                Variable::DirectionFlag,
+                Variable::Memory,
+                register("esi"),
+                register("eax"),
+            ]
+            .into()
+        );
+        assert!(!default.reads.contains(&segment_base("ds")));
+        // Ghidra dseSI defaults to DS; eseDI always uses ES. Schema 101
+        // makes both concrete address dependencies visible to SSA.
+        for (op, ds, es) in [
+            (X86StringOp::Move, true, true),
+            (X86StringOp::Compare, true, true),
+            (X86StringOp::Load, true, false),
+            (X86StringOp::Store, false, true),
+            (X86StringOp::Scan, false, true),
+        ] {
+            let current = access(&effect(op, X86Repeat::None, None), schema).unwrap();
+            assert_eq!(current.reads.contains(&segment_base("ds")), ds, "{op:?}");
+            assert_eq!(current.reads.contains(&segment_base("es")), es, "{op:?}");
+            let old = access(&effect(op, X86Repeat::None, None), 100).unwrap();
+            assert!(!old.reads.contains(&segment_base("ds")), "{op:?}");
+            assert!(!old.reads.contains(&segment_base("es")), "{op:?}");
+        }
+        // Overriding the source must not remove the ES destination read.
+        let overridden = access(
+            &effect(X86StringOp::Move, X86Repeat::Count, Some("cs")),
+            schema,
+        )
+        .unwrap();
+        for expected in [
+            Variable::DirectionFlag,
+            Variable::Memory,
+            segment_base("cs"),
+            register("esi"),
+            register("edi"),
+            register("ecx"),
+        ] {
+            assert!(overridden.reads.contains(&expected), "{expected:?}");
+        }
+        assert!(overridden.reads.contains(&segment_base("es")));
+        assert!(!overridden.reads.contains(&segment_base("ds")));
+        assert!(!overridden.writes.as_slice().contains(&segment_base("cs")));
+        assert!(overridden.writes.as_slice().contains(&Variable::Memory));
+        // Older schemas and the forms `seg16` gives no source to reject the
+        // field rather than read the wrong base.
+        for (op, source) in [
+            (X86StringOp::Move, "cs"),
+            (X86StringOp::Store, "es"),
+            (X86StringOp::Scan, "cs"),
+        ] {
+            let effect = effect(op, X86Repeat::None, Some(source));
+            assert!(
+                access(&effect, crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION).is_err(),
+                "{op:?} at schema 100"
+            );
+            if !op.reads_source_index() {
+                assert!(access(&effect, schema).is_err(), "{op:?} names ES:DI only");
+            }
+        }
+        for segment in ["fs", "gs", ""] {
+            assert!(
+                access(
+                    &effect(X86StringOp::Move, X86Repeat::None, Some(segment)),
+                    schema
+                )
+                .is_err(),
+                "{segment:?} is not a real-mode source segment"
+            );
+        }
     }
 
     #[test]
@@ -2685,6 +3153,7 @@ mod tests {
                 count: Value::Constant { value: 1, bits: 8 },
                 left: true,
                 bits: 32,
+                semantics: crate::ir::X86RotateCarrySemantics::Masked,
             },
             Effect::X86DoubleShift {
                 destination: memory,

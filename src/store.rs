@@ -272,12 +272,20 @@ const ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER: &str = concat!(
     "+reachable-disassembly-unoptimized-dispatch-v1"
 );
 
+const DOS_SYSTEM_ANALYZER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "+reachable-disassembly-dos-system-v1"
+);
+
 fn analyzer_version(
     profile: AnalysisProfile,
     format: &str,
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
+    if matches!(profile, AnalysisProfile::DosSystem) {
+        return DOS_SYSTEM_ANALYZER;
+    }
     // Only `Current` itself (one-function commands and sweep v137) recovers
     // the jump tables of unoptimized ELF x86-64 code; sweep v132 arrives as
     // `PreUnoptimizedDispatch`, which is `Current` without them, and keeps
@@ -933,7 +941,7 @@ pub(crate) fn transient_input(
     max_bytes: u64,
 ) -> Result<TransientInput> {
     let input = open_bounded_input(source, max_bytes)?;
-    transient_input_from_file(input, root, max_bytes)
+    transient_input_from_file_named(input, root, max_bytes, name_dependent_extension(source))
 }
 
 /// Make a private, automatically removed copy of an MCP key file from an
@@ -945,7 +953,7 @@ pub fn transient_input_under_root(
     max_bytes: u64,
 ) -> Result<TransientInput> {
     let input = open_import_root_file(import_root, source)?;
-    transient_input_from_file(input, root, max_bytes)
+    transient_input_from_file_named(input, root, max_bytes, name_dependent_extension(source))
 }
 
 /// A pathname for legacy path-based readers that resolves back to the already
@@ -1013,11 +1021,24 @@ pub fn transient_input_from_file(
     root: &Path,
     max_bytes: u64,
 ) -> Result<TransientInput> {
+    transient_input_from_file_named(input, root, max_bytes, None)
+}
+
+/// `transient_input_from_file` with the staging name a name-dependent format
+/// needs. A COM executable has no signature: Ghidra's `ComLoader` recognises
+/// it by its `.com` suffix, and so does this reader, so a copy staged under
+/// another name would be read as data.
+pub fn transient_input_from_file_named(
+    input: File,
+    root: &Path,
+    max_bytes: u64,
+    extension: Option<&str>,
+) -> Result<TransientInput> {
     validate_bounded_input(&input, max_bytes)?;
     let staging = store_directory(root, &["staging"], true)?;
     #[cfg(target_os = "macos")]
     let _staging_guard = mac_private_container(&staging)?;
-    let path = unique_temp_path(&staging, "preview")?;
+    let path = unique_temp_path_with_extension(&staging, "preview", extension)?;
     let mut output = create_private_store_file(&path)?;
     #[cfg(target_os = "macos")]
     if let Err(error) = mac_private_created_file(&output) {
@@ -1278,6 +1299,9 @@ fn snapshot_input_inner_from_file(
     if let Some(proven) = proven {
         crate::snapshot_verify::record_verified(&path, &binary_id, proven);
     }
+    // A format that is recognised by its name (MS-DOS COM) would lose that
+    // name with the snapshot, so record it beside the bytes.
+    record_source_extension(&dir, source)?;
     if !crate::capsule::omit_draft_sync(&dir)
         && let Ok(directory) = File::open(&dir)
     {
@@ -2798,6 +2822,77 @@ fn unique_temp_path(dir: &Path, stem: &str) -> Result<PathBuf> {
     Ok(dir.join(format!(".{stem}.{}.tmp", unique_suffix()?)))
 }
 
+/// `unique_temp_path` with a final extension instead of `.tmp`: a staged copy
+/// of a name-dependent format must keep the suffix that names it.
+fn unique_temp_path_with_extension(
+    dir: &Path,
+    stem: &str,
+    extension: Option<&str>,
+) -> Result<PathBuf> {
+    Ok(match extension {
+        Some(extension) => dir.join(format!(".{stem}.{}{extension}", unique_suffix()?)),
+        None => unique_temp_path(dir, stem)?,
+    })
+}
+
+/// The staging extension a format needs to be recognised through a copy.
+fn name_dependent_extension(source: &Path) -> Option<&'static str> {
+    crate::dos::com::has_extension(source.file_name().and_then(|name| name.to_str()))
+        .then_some(".com")
+}
+
+/// The sidecar that records the only format property a snapshot loses: the
+/// extension a name-dependent loader needs. It sits beside the snapshot it
+/// describes, so the bytes stay content-addressed under `input.bin`.
+const SNAPSHOT_EXTENSION_FILE: &str = "input.ext";
+
+/// Record the extension `source` had, when the format depends on it.
+///
+/// A snapshot is always `input.bin`, so a `.com` input would stop being
+/// recognisable after import: `ComLoader` has no signature and needs the
+/// name. The sidecar is written only for such a format, and failing to write
+/// it fails the import, because silently dropping it would restore exactly
+/// the misclassification it exists to prevent.
+fn record_source_extension(dir: &Path, source: &Path) -> Result<()> {
+    let Some(extension) = name_dependent_extension(source) else {
+        return Ok(());
+    };
+    let hint = extension.trim_start_matches('.');
+    write_bytes_sync(&dir.join(SNAPSHOT_EXTENSION_FILE), hint.as_bytes())
+        .context("recording the source extension of a name-dependent snapshot")
+}
+
+/// The extension a store snapshot recorded for its source, if any.
+///
+/// Read only for a file this store named `input.bin`: any other path keeps
+/// whatever name its caller gave it.
+fn snapshot_extension(snapshot: &Path) -> Option<String> {
+    if snapshot.file_name()? != "input.bin" {
+        return None;
+    }
+    let path = snapshot.parent()?.join(SNAPSHOT_EXTENSION_FILE);
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if is_redirect(&metadata) || !metadata.is_file() || metadata.len() > 16 {
+        return None;
+    }
+    let hint = fs::read_to_string(&path).ok()?;
+    let hint = hint.trim();
+    (!hint.is_empty() && hint.len() <= 8 && hint.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| hint.to_owned())
+}
+
+/// The file name an analysis should classify `snapshot` by: the extension its
+/// import recorded, or the path's own name when it recorded none.
+pub(crate) fn analysis_file_name(snapshot: &Path) -> Option<String> {
+    match snapshot_extension(snapshot) {
+        Some(extension) => Some(format!("input.{extension}")),
+        None => snapshot
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+    }
+}
+
 fn write_bytes_sync(path: &Path, value: &[u8]) -> Result<()> {
     #[cfg(target_os = "macos")]
     let _directory_guard =
@@ -3498,6 +3593,7 @@ fn best_function_dir_manifest(
         return Ok(None);
     }
     let version = match profile {
+        Some(AnalysisProfile::DosSystem) => DOS_SYSTEM_ANALYZER,
         Some(AnalysisProfile::Direct) => DIRECT_ANALYZER,
         Some(AnalysisProfile::X86Tables) => X86_TABLE_ANALYZER,
         Some(AnalysisProfile::ElfTables) => AARCH64_TABLE_ANALYZER,
@@ -8216,5 +8312,52 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    /// A name-dependent format keeps its name across a snapshot: the import
+    /// records the source extension beside the bytes, and the analysis reads
+    /// it back for the file this store always calls `input.bin`.
+    #[test]
+    fn a_snapshot_records_the_source_extension_of_a_name_dependent_format() {
+        let dir =
+            std::env::temp_dir().join(format!("zword-ext-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snapshot = dir.join("input.bin");
+        fs::write(&snapshot, b"hello").unwrap();
+
+        // A path with its own name is classified by that name.
+        assert_eq!(
+            super::analysis_file_name(&snapshot).as_deref(),
+            Some("input.bin")
+        );
+
+        // A `.com` source records `com`, and the snapshot then reads back as
+        // a `.com` name even though the file stays `input.bin`.
+        super::record_source_extension(&dir, Path::new("REKO3.COM")).unwrap();
+        assert_eq!(
+            super::analysis_file_name(&snapshot).as_deref(),
+            Some("input.com")
+        );
+
+        // A source whose format does not depend on its name records nothing.
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("input.bin"), b"hello").unwrap();
+        super::record_source_extension(&other, Path::new("program.exe")).unwrap();
+        assert!(!other.join(super::SNAPSHOT_EXTENSION_FILE).exists());
+        assert_eq!(
+            super::analysis_file_name(&other.join("input.bin")).as_deref(),
+            Some("input.bin")
+        );
+
+        // A sidecar that is not a short alphanumeric extension is ignored.
+        fs::write(dir.join(super::SNAPSHOT_EXTENSION_FILE), b"not a suffix!").unwrap();
+        assert_eq!(
+            super::analysis_file_name(&snapshot).as_deref(),
+            Some("input.bin")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

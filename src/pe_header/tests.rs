@@ -729,7 +729,8 @@ fn ne_le_and_lx_are_recognised_and_unsupported() {
     let info = serde_json::to_value(crate::artifact::inspect(&path, 16).unwrap()).unwrap();
     assert_eq!(info["kind"], "lx");
     // Hostile: a resident-name offset past the file, a truncated header, an
-    // e_lfanew past the end (an MZ-only file stays kind pe).
+    // e_lfanew past the end (no later header is reachable, so the file is a
+    // DOS executable rather than a broken PE image).
     let mut hostile = ne_stub(b"NE");
     put16(&mut hostile, 0x80 + 0x26, 0xfff0);
     hostile.truncate(0x90);
@@ -752,7 +753,7 @@ fn ne_le_and_lx_are_recognised_and_unsupported() {
     );
     assert_eq!(
         crate::artifact::kind(&path).unwrap(),
-        crate::artifact::ArtifactKind::Pe
+        crate::artifact::ArtifactKind::DosMz
     );
 }
 

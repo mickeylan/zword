@@ -103,6 +103,7 @@ pub mod dex_store;
 pub mod dex_sweep;
 pub mod discovery;
 pub mod dmg;
+pub mod dos;
 mod dyld_analysis;
 pub mod dyld_cache;
 pub mod dyld_cli;
@@ -248,6 +249,9 @@ pub mod wasm_sweep;
 // The principal rules and the operator override compile everywhere; the
 // checks themselves are Windows only.
 pub mod windows_path_trust;
+mod x86_16;
+#[cfg(test)]
+mod x86_16_coverage;
 pub mod x86_32_abi;
 pub mod xbe;
 pub mod xdvdfs;

@@ -1148,7 +1148,7 @@ fn compare_cases() -> Vec<Case> {
 
 const LOGIC_OPS: [BinaryOp; 3] = [BinaryOp::And, BinaryOp::Or, BinaryOp::Xor];
 
-const X86_RULES: [FlagRule; 16] = [
+const X86_RULES: [FlagRule; 17] = [
     FlagRule::X86Add,
     FlagRule::X86Subtract,
     FlagRule::X86AddCarry,
@@ -1158,6 +1158,7 @@ const X86_RULES: [FlagRule; 16] = [
     FlagRule::X86Decrement,
     FlagRule::X86SignedMultiply,
     FlagRule::X86Rotate,
+    FlagRule::X86RotatePreserveOf,
     FlagRule::X86Andn,
     FlagRule::X86Blsi,
     FlagRule::X86Blsr,
@@ -1216,7 +1217,9 @@ fn rule_operators(rule: FlagRule) -> Vec<BinaryOp> {
         | FlagRule::Arm32LogicKeepCv
         | FlagRule::Arm32LogicClearC
         | FlagRule::Arm32LogicSetC => LOGIC_OPS.to_vec(),
-        FlagRule::X86Rotate => vec![BinaryOp::RotateLeft, BinaryOp::RotateRight],
+        FlagRule::X86Rotate | FlagRule::X86RotatePreserveOf => {
+            vec![BinaryOp::RotateLeft, BinaryOp::RotateRight]
+        }
         FlagRule::X86Subtract
         | FlagRule::X86SubtractBorrow
         | FlagRule::X86Decrement

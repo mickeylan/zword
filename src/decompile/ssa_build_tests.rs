@@ -11,7 +11,9 @@ use crate::analysis::BoundaryConfidence;
 use crate::decompile::dom::tests::Rng;
 use crate::decompile::eval::{self, HirError};
 use crate::decompile::{listing, profile};
-use crate::ir::{EffectiveAddressParts, X86BitCountOp, X86BitUpdate};
+use crate::ir::{
+    EffectiveAddressParts, X86BitCountOp, X86BitUpdate, X86Flag, X86RotateCarrySemantics,
+};
 use crate::ssa::{self, DefinitionId, DefinitionOrigin, FunctionSsa};
 
 pub(crate) fn instruction(address: u64, status: LiftStatus, effects: Vec<Effect>) -> InstructionIr {
@@ -23,6 +25,143 @@ pub(crate) fn instruction(address: u64, status: LiftStatus, effects: Vec<Effect>
         effects,
         pe_import: None,
     }
+}
+
+#[test]
+fn dos_string_segment_dependencies_and_render_signatures_are_versioned() {
+    use crate::ir::{X86Repeat, X86StringOp};
+    let segment = |name: &str| Variable::SegmentBase {
+        segment: name.into(),
+    };
+    for (op, source, ds, es, legacy_args, current_args) in [
+        (X86StringOp::Move, None, true, true, 4, 6),
+        (X86StringOp::Compare, None, true, true, 5, 7),
+        (X86StringOp::Load, None, true, false, 4, 5),
+        (X86StringOp::Store, None, false, true, 4, 5),
+        (X86StringOp::Scan, None, false, true, 5, 6),
+        (X86StringOp::Move, Some("cs"), false, true, 4, 6),
+    ] {
+        let effect = Effect::X86StringReal {
+            op,
+            element_bits: 8,
+            repeat: X86Repeat::None,
+            source_segment: source.map(str::to_owned),
+        };
+        let legacy = crate::ir::X86_16_FAR_POINTER_IR_SCHEMA_VERSION;
+        let current = crate::ir::X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION;
+        for schema in [legacy, current] {
+            if schema == legacy && source.is_some() {
+                assert!(effect_access(&effect, schema).is_err());
+                continue;
+            }
+            let (reads, writes) = effect_access(&effect, schema).unwrap();
+            assert_eq!(
+                reads.contains(&segment("ds")),
+                schema == current && ds,
+                "{op:?}/{schema}"
+            );
+            assert_eq!(
+                reads.contains(&segment("es")),
+                schema == current && es,
+                "{op:?}/{schema}"
+            );
+            assert_eq!(
+                reads.contains(&segment("cs")),
+                source.is_some(),
+                "{op:?}/{schema}"
+            );
+            assert!(!writes.contains(&segment("ds")) && !writes.contains(&segment("es")));
+            let mut ir = function(vec![block(
+                0,
+                &[],
+                vec![effect.clone(), Effect::Return { stack_pop_bytes: 0 }],
+            )]);
+            ir.schema_version = schema;
+            let ssa = ssa::build_ssa(&ir);
+            assert_eq!(ssa.status, ssa::SsaStatus::Complete, "{:?}", ssa.issues);
+            let rendered = crate::decompile::render(&ir, &ssa);
+            let needle = format!("x86_{}8(", op.name());
+            let line = rendered
+                .lines
+                .iter()
+                .find(|line| line.text.contains(&needle))
+                .unwrap();
+            let args = line
+                .text
+                .split_once(&needle)
+                .unwrap()
+                .1
+                .split(')')
+                .next()
+                .unwrap();
+            assert_eq!(
+                args.split(", ").count(),
+                if schema == legacy {
+                    legacy_args
+                } else {
+                    current_args
+                },
+                "{op:?}/{schema}: {}",
+                line.text
+            );
+        }
+    }
+}
+
+#[test]
+fn memory_exchange_renders_one_two_output_locked_intrinsic() {
+    let address = EffectiveAddress::from(EffectiveAddressParts {
+        segment: Some("ds".into()),
+        linear_bits: Some(32),
+        base: None,
+        index: None,
+        index_signed: false,
+        scale: 1,
+        displacement: 0,
+        address_bits: 16,
+        absolute: Some(0x1234),
+    });
+    let mut ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            Effect::X86Exchange {
+                address,
+                register: slice("eax", 0, 16),
+                bits: 16,
+            },
+            Effect::Return { stack_pop_bytes: 0 },
+        ],
+    )]);
+    ir.schema_version = crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION;
+    ir.source_schema_version = ir.schema_version;
+    let ssa = ssa::build_ssa(&ir);
+    assert_eq!(ssa.status, ssa::SsaStatus::Complete, "{:?}", ssa.issues);
+    let rendered = crate::decompile::render(&ir, &ssa);
+    let line = rendered
+        .lines
+        .iter()
+        .find(|line| line.text.contains("x86_xchg16("))
+        .unwrap_or_else(|| panic!("no exchange intrinsic: {:?}", rendered.lines));
+    let (outputs, _) = line.text.split_once(") = x86_xchg16(").unwrap();
+    assert_eq!(
+        outputs.trim_start_matches('(').split(", ").count(),
+        2,
+        "{}",
+        line.text
+    );
+    assert!(!line.text.contains("unknown"), "{}", line.text);
+    let lowered = build(&ir, &BuildOptions::default()).unwrap().function;
+    // Atomicity must survive HIR lowering; value equivalence alone cannot
+    // distinguish an exchange from an ordinary load/store pair.
+    assert!(
+        lowered
+            .intrinsics
+            .iter()
+            .any(|intrinsic| matches!(intrinsic,
+        crate::decompile::hir::IntrinsicDef::Effect { effect, side_effect: true, .. }
+            if matches!(effect.as_ref(), Effect::X86Exchange { bits: 16, .. })))
+    );
 }
 
 /// One exact single-effect instruction per effect, at consecutive addresses.
@@ -549,6 +688,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     count: Value::Constant { value: 1, bits: 8 },
                     left: true,
                     bits: 32,
+                    semantics: X86RotateCarrySemantics::Masked,
                 },
                 Effect::X86DoubleShift {
                     destination: memory(absolute(0x2000), 64),
@@ -2551,7 +2691,9 @@ fn bit_test_updates_and_system_calls_agree_with_the_evaluator() {
 
 #[test]
 fn system_calls_define_what_their_kernel_conventions_leave_undetermined() {
-    let access = |op| effect_access(&Effect::X86System { op }).expect("modeled");
+    let access = |op| {
+        effect_access(&Effect::X86System { op }, crate::ir::IR_SCHEMA_VERSION).expect("modeled")
+    };
     let reg = |root: &str| Variable::Register { root: root.into() };
     // Windows x64 system service: the volatile registers of the Microsoft
     // x64 convention, the flags and memory.

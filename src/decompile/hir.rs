@@ -1074,6 +1074,11 @@ impl Function {
             Some(Variable::Nzcv) => "nzcv".to_owned(),
             Some(Variable::Memory) => "memory".to_owned(),
             Some(Variable::DirectionFlag) => "df".to_owned(),
+            Some(Variable::X86ControlFlag { flag }) => match flag {
+                crate::ir::X86ControlFlag::Interrupt => "if_flag".to_owned(),
+                crate::ir::X86ControlFlag::Trap => "tf_flag".to_owned(),
+                crate::ir::X86ControlFlag::NestedTask => "nt_flag".to_owned(),
+            },
             None => format!("var{var}"),
         }
     }

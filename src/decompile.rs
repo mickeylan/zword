@@ -8,7 +8,8 @@ use crate::ir::{
     Aarch64BtiTarget, Aarch64Condition, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
     CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr,
     IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value,
-    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, supports_schema,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86PortOp, X86Repeat, X86StringOp, X86SystemOp,
+    supports_schema,
 };
 use crate::pe_metadata::{PeImportTable, PeImportTarget};
 use crate::ssa::{
@@ -761,6 +762,13 @@ fn render_instructions(
                                 expression.address(address)
                             )
                         }
+                        // `MOV Sreg,Rmr16` (ia.sinc): the base the segment
+                        // register holds in this tree. The write defines the
+                        // whole base, so there is no pre-state to name; the
+                        // call names the segment instead of reading it.
+                        Location::SegmentBase { segment } => {
+                            format!("segment_base_{segment}({value})")
+                        }
                     };
                     assignment(binding, rhs)
                 }
@@ -898,6 +906,7 @@ fn render_instructions(
                         FlagRule::X86Shift => "x86_shift_flags",
                         FlagRule::X86SignedMultiply => "x86_imul_flags",
                         FlagRule::X86Rotate => "x86_rotate_flags",
+                        FlagRule::X86RotatePreserveOf => "x86_rotate_keep_of_flags",
                         FlagRule::X86Andn => "x86_andn_flags",
                         FlagRule::X86Blsi => "x86_blsi_flags",
                         FlagRule::X86Blsr => "x86_blsr_flags",
@@ -930,6 +939,28 @@ fn render_instructions(
                         assignment(binding, computed)
                     }
                 }
+                Effect::X86DivideSlices {
+                    divisor,
+                    bits,
+                    signed,
+                    accumulator,
+                    high,
+                } => match expression.x86_divide_slices(
+                    divisor,
+                    *bits,
+                    *signed,
+                    accumulator,
+                    high.as_ref(),
+                ) {
+                    Some(text) => text,
+                    None => {
+                        output.result.unknown(
+                            Some(instruction.address),
+                            "divide result lacks SSA bindings or has an unsupported width",
+                        );
+                        "unknown_effects();".to_owned()
+                    }
+                },
                 Effect::X86Divide {
                     divisor,
                     bits,
@@ -968,6 +999,19 @@ fn render_instructions(
                     bits,
                     signed,
                 } => expression.x86_multiply(multiplier, *bits, *signed),
+                Effect::X86WideMultiplySlices {
+                    multiplier,
+                    bits,
+                    signed,
+                    accumulator,
+                    high,
+                } => expression.x86_multiply_slices(
+                    multiplier,
+                    *bits,
+                    *signed,
+                    accumulator,
+                    high.as_ref(),
+                ),
                 Effect::X86Endbranch => "x86_endbranch64();".to_owned(),
                 Effect::Aarch64Float {
                     op,
@@ -1261,12 +1305,62 @@ fn render_instructions(
                         X86BitUpdate::Reset => "clear",
                         X86BitUpdate::Complement => "complement",
                     };
-                    let (flag, variable) = match flag {
-                        X86Flag::Carry => ("carry", Variable::Flags),
-                        X86Flag::Direction => ("direction", Variable::DirectionFlag),
+                    let name = match flag {
+                        X86Flag::Carry => "carry",
+                        X86Flag::Direction => "direction",
+                        X86Flag::Interrupt => "interrupt",
+                        X86Flag::Trap => "trap",
+                        X86Flag::NestedTask => "nested_task",
                     };
-                    let prior = expression.read(&variable);
-                    assignment(binding, format!("x86_{update}_{flag}({prior})"))
+                    let prior = expression.read(&crate::ssa::x86_flag_variable(*flag));
+                    assignment(binding, format!("x86_{update}_{name}({prior})"))
+                }
+                // `ia.sinc:3406`/`:3412`/`:3447`: one sequential stack effect.
+                // Outputs are the resulting memory, BP and SP; the helper
+                // derives the flat/one-level/generic shape from `frames`.
+                Effect::X86EnterFrame {
+                    allocation,
+                    frames,
+                    source_segment,
+                } => {
+                    let memory = expression.read(&Variable::Memory);
+                    let sp = expression.read(&Variable::Register { root: "esp".into() });
+                    let bp = expression.read(&Variable::Register { root: "ebp".into() });
+                    let ss = expression.read(&Variable::SegmentBase {
+                        segment: "ss".into(),
+                    });
+                    let source = if crate::ir::x86_enter_shape(*frames).0 > 0 {
+                        expression.read(&Variable::SegmentBase {
+                            segment: source_segment.as_deref().unwrap_or("ds").into(),
+                        })
+                    } else {
+                        "unused".into()
+                    };
+                    expression.x86_outputs(
+                        3,
+                        format!(
+                            "x86_enter16({memory}, {sp}, {bp}, 0x{allocation:x}, 0x{frames:02x}, {ss}, {source})"
+                        ),
+                    )
+                }
+                // `ia.sinc:4446` `:PUSHF { packflags(flags); push22(flags); }`.
+                // The arguments are every state bit `packflags` reads.
+                Effect::X86PushFlags { address } => {
+                    let address = expression.address(address);
+                    let mut arguments = vec![
+                        address,
+                        expression.read(&Variable::Flags),
+                        expression.read(&Variable::DirectionFlag),
+                    ];
+                    for flag in crate::ir::X86ControlFlag::ALL {
+                        arguments.push(expression.read(&Variable::X86ControlFlag { flag }));
+                    }
+                    assignment(binding, format!("x86_pushf16({})", arguments.join(", ")))
+                }
+                // `ia.sinc:4357` `:POPF { pop22(flags); unpackflags(flags); }`.
+                Effect::X86PopFlags { address } => {
+                    let address = expression.address(address);
+                    assignment(binding, format!("x86_popf16({address})"))
                 }
                 Effect::X86LoadAh => {
                     let rax = expression.read(&Variable::Register { root: "rax".into() });
@@ -1276,19 +1370,49 @@ fn render_instructions(
                         format!("insert_bits({rax}, 8, 8, x86_lahf({flags}))"),
                     )
                 }
+                // `ia.sinc:3798` in real mode: the same packing into the
+                // tracked `AH` byte of the accumulator.
+                Effect::X86LoadAhReal { destination } => {
+                    let old = expression.register(destination);
+                    let flags = expression.read(&Variable::Flags);
+                    assignment(
+                        binding,
+                        format!(
+                            "insert_bits({old}, {}, {}, x86_lahf({flags}))",
+                            destination.low_bit, destination.bits
+                        ),
+                    )
+                }
+                // `ia.sinc:2495`/`:2498`/`:2496`/`:2497`/`:3239`/`:3250`:
+                // the decimal-adjust family updates the real-mode `AX` word
+                // and the flags the intrinsic names.
+                Effect::X86DecimalAdjust { op, immediate } => {
+                    let rax = expression.read(&Variable::Register { root: "eax".into() });
+                    let flags = expression.read(&Variable::Flags);
+                    let arguments = match immediate {
+                        Some(immediate) => format!("{rax}, {flags}, u8(0x{immediate:x})"),
+                        None => format!("{rax}, {flags}"),
+                    };
+                    expression.x86_outputs(2, format!("x86_{}({arguments})", op.name()))
+                }
                 Effect::X86RotateCarry {
                     destination,
                     count,
                     left,
                     bits,
+                    semantics,
                 } => {
                     let name = if *left { "rcl" } else { "rcr" };
+                    let suffix = match semantics {
+                        crate::ir::X86RotateCarrySemantics::Masked => "",
+                        crate::ir::X86RotateCarrySemantics::Ghidra => "_ghidra",
+                    };
                     let count = expression.value(count);
                     let flags = expression.read(&Variable::Flags);
                     let (kind, target) = expression.x86_target(destination);
                     expression.x86_outputs(
                         2,
-                        format!("x86_{name}{kind}{bits}({target}, {count}, {flags})"),
+                        format!("x86_{name}{kind}{bits}{suffix}({target}, {count}, {flags})"),
                     )
                 }
                 Effect::X86DoubleShift {
@@ -1329,6 +1453,22 @@ fn render_instructions(
                         format!("x86_cmpxchg{kind}{bits}({target}, {rax}, {source})"),
                     )
                 }
+                // `lockable.sinc:1228-1249`: every memory `XCHG` builds
+                // `alwaysLock` and `UNLOCK`, so this one intrinsic is the
+                // locked exchange. Outputs are memory then the register.
+                Effect::X86Exchange {
+                    address,
+                    register: slice,
+                    bits,
+                } => {
+                    let memory = expression.read(&Variable::Memory);
+                    let address = expression.address(address);
+                    let register = expression.register(slice);
+                    expression.x86_outputs(
+                        2,
+                        format!("x86_xchg{bits}({memory}, {address}, {register})"),
+                    )
+                }
                 Effect::X86CountBranch {
                     target,
                     counter,
@@ -1360,6 +1500,49 @@ fn render_instructions(
                     element_bits,
                     repeat,
                 } => expression.x86_string(*op, *element_bits, *repeat),
+                Effect::X86StringReal {
+                    op,
+                    element_bits,
+                    repeat,
+                    source_segment,
+                } => expression.x86_string_real(
+                    *op,
+                    *element_bits,
+                    *repeat,
+                    source_segment.as_deref(),
+                ),
+                // `ia.sinc:3672` `:IN AL, imm8 { tmp:1 = imm8; AL = in(tmp); }`:
+                // the port read replaces the accumulator's low byte or word and
+                // leaves the rest of the root as it was, as the `Effect::Write`
+                // path does for a partial register.
+                Effect::X86PortIn {
+                    port,
+                    destination,
+                    bits,
+                } => {
+                    let port = expression.value(port);
+                    let value = format!("x86_in{bits}({port})");
+                    let old = expression.register(destination);
+                    assignment(
+                        binding,
+                        format!(
+                            "insert_bits({old}, {}, {}, {value})",
+                            destination.low_bit, destination.bits
+                        ),
+                    )
+                }
+                // `ia.sinc:4291` `:OUT imm8,AL { tmp:1 = imm8; out(tmp,AL); }`.
+                Effect::X86PortOut { port, source, bits } => {
+                    let port = expression.value(port);
+                    let source = expression.slice(source);
+                    format!("x86_out{bits}({port}, {source});")
+                }
+                // `ia.sinc:3696`/`4298`, the `INS`/`OUTS` string forms.
+                Effect::X86PortString {
+                    op,
+                    element_bits,
+                    repeat,
+                } => expression.x86_port_string(*op, *element_bits, *repeat),
                 Effect::X86System { op } => match op {
                     X86SystemOp::Syscall => {
                         output.result.unknown(
@@ -1733,6 +1916,12 @@ impl Expression<'_> {
                 let root = self.register(slice);
                 format!("x86_{name}{bits}({root}, {index}, {prior_flags})")
             }
+            Location::SegmentBase { segment } => {
+                let base = self.read(&Variable::SegmentBase {
+                    segment: segment.clone(),
+                });
+                format!("x86_{name}{bits}({base}, {index}, {prior_flags})")
+            }
             Location::Memory { address, .. } => {
                 let memory = self.read(&Variable::Memory);
                 let address = self.address(address);
@@ -1808,6 +1997,12 @@ impl Expression<'_> {
             Location::Register { slice } => {
                 ("", format!("{}, {}", self.register(slice), slice.low_bit))
             }
+            Location::SegmentBase { segment } => {
+                let base = self.read(&Variable::SegmentBase {
+                    segment: segment.clone(),
+                });
+                ("", format!("{base}, 0"))
+            }
             Location::Memory { address, .. } => {
                 let memory = self.read(&Variable::Memory);
                 ("_mem", format!("{memory}, {}", self.address(address)))
@@ -1871,6 +2066,188 @@ impl Expression<'_> {
                 arguments.join(", ")
             ),
         )
+    }
+
+    /// [`Effect::X86StringReal`]: the same operation as `x86_string`, with
+    /// the 16-bit `SI`, `DI`, `CX` and `AX` slices the effect names. From
+    /// schema 101 each used segment base precedes its index: seg16 (default
+    /// DS) for SI, fixed ES for DI (ia.sinc:1452-1461). Older signatures
+    /// remain frozen for replay.
+    fn x86_string_real(
+        &mut self,
+        op: X86StringOp,
+        bits: u16,
+        repeat: X86Repeat,
+        source_segment: Option<&str>,
+    ) -> String {
+        let [source, destination, count, accumulator] =
+            crate::decompile::ssa_build::real_mode_string_slices();
+        let mut arguments = vec![self.read(&Variable::Memory)];
+        let [source_base, destination_base] =
+            crate::decompile::ssa_build::real_mode_string_segments(
+                op,
+                source_segment,
+                self.ssa.source_schema_version,
+            );
+        let mut outputs = 0;
+        if op.reads_source_index() {
+            if let Some(segment) = source_base {
+                arguments.push(self.read(&Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                }));
+            }
+            arguments.push(self.read(&Variable::Register {
+                root: source.root.as_str().to_owned(),
+            }));
+            outputs += 1;
+        }
+        if op.reads_destination_index() {
+            if let Some(segment) = destination_base {
+                arguments.push(self.read(&Variable::SegmentBase {
+                    segment: segment.to_owned(),
+                }));
+            }
+            arguments.push(self.read(&Variable::Register {
+                root: destination.root.as_str().to_owned(),
+            }));
+            outputs += 1;
+        }
+        if repeat != X86Repeat::None {
+            arguments.push(self.read(&Variable::Register {
+                root: count.root.as_str().to_owned(),
+            }));
+            outputs += 1;
+        }
+        if op == X86StringOp::Load {
+            arguments.push(self.read(&Variable::Register {
+                root: accumulator.root.as_str().to_owned(),
+            }));
+            outputs += 1;
+        } else if op.reads_accumulator() {
+            arguments.push(self.read(&Variable::Register {
+                root: accumulator.root.as_str().to_owned(),
+            }));
+        }
+        arguments.push(self.read(&Variable::DirectionFlag));
+        if op.compares() {
+            arguments.push(self.read(&Variable::Flags));
+        }
+        outputs += usize::from(op.writes_memory()) + usize::from(op.compares());
+        self.x86_outputs(
+            outputs,
+            format!(
+                "x86_{}{}{bits}({})",
+                repeat.prefix(),
+                op.name(),
+                arguments.join(", ")
+            ),
+        )
+    }
+
+    /// [`Effect::X86PortString`]: `INS`/`OUTS` over `ES:DI`/`DS:SI`, with the
+    /// same argument and output order as [`Self::x86_string_real`]: memory,
+    /// the index, the count when repeated, then the direction flag.
+    fn x86_port_string(&mut self, op: X86PortOp, bits: u16, repeat: X86Repeat) -> String {
+        let (index, _) = crate::decompile::ssa_build::real_mode_port_slices(op);
+        let [_, _, count, _] = crate::decompile::ssa_build::real_mode_string_slices();
+        let mut arguments = vec![self.read(&Variable::Memory)];
+        arguments.push(self.read(&Variable::Register {
+            root: index.root.as_str().to_owned(),
+        }));
+        if repeat != X86Repeat::None {
+            arguments.push(self.read(&Variable::Register {
+                root: count.root.as_str().to_owned(),
+            }));
+        }
+        arguments.push(self.read(&Variable::DirectionFlag));
+        let outputs = 1 + usize::from(repeat != X86Repeat::None) + usize::from(op.writes_memory());
+        self.x86_outputs(
+            outputs,
+            format!(
+                "x86_{}{}{bits}({})",
+                repeat.prefix(),
+                op.name(),
+                arguments.join(", ")
+            ),
+        )
+    }
+
+    /// [`Effect::X86WideMultiplySlices`]: the same operation and wording as
+    /// `x86_multiply`, with the accumulator and high half the effect names.
+    fn x86_multiply_slices(
+        &mut self,
+        multiplier: &Value,
+        bits: u16,
+        signed: bool,
+        accumulator: &RegisterSlice,
+        high: Option<&RegisterSlice>,
+    ) -> String {
+        let low = self.register(accumulator);
+        let (results, arguments, semantics) = match (bits, high) {
+            (8, None) => (
+                format!(
+                    "d{low}, d{flags}",
+                    flags = self.binding.writes.last().map_or(0, |id| *id)
+                ),
+                format!("{low}, {}", self.value(multiplier)),
+                "AL times the operand into AX. CF and OF report that AH is nonzero and SF, ZF, AF and PF are undefined",
+            ),
+            (16, Some(high)) => {
+                let high = self.register(high);
+                let flags = self.binding.writes.last().map_or(0, |id| *id);
+                (
+                    format!("d{low}, d{high}, d{flags}"),
+                    format!("{low}, {high}, {}", self.value(multiplier)),
+                    "AX times the operand into DX:AX. CF and OF report that DX is nonzero for MUL and that the product exceeds the signed width for IMUL; SF, ZF, AF and PF are undefined",
+                )
+            }
+            _ => return self.unknown_outputs(),
+        };
+        let sign = if signed { 'S' } else { 'U' };
+        format!("({results}) = x86_multiply{sign}{bits}({arguments}); /* {semantics}. */")
+    }
+
+    /// [`Effect::X86DivideSlices`]: the same operation and wording as
+    /// `x86_divide`, with the dividend pair and the two results the effect
+    /// names.
+    fn x86_divide_slices(
+        &mut self,
+        divisor: &Value,
+        bits: u16,
+        signed: bool,
+        accumulator: &RegisterSlice,
+        high: Option<&RegisterSlice>,
+    ) -> Option<String> {
+        let flags = self.binding.writes.last().map_or(0, |id| *id);
+        let quotient = self.register(accumulator);
+        let (results, arguments, semantics) = match (bits, high) {
+            (8, None) => (
+                format!("d{quotient}, d{flags}"),
+                vec![quotient.clone(), self.value(divisor)],
+                "AX dividend. Quotient in AL and remainder in AH, preserving the rest of EAX",
+            ),
+            (16, Some(high)) => {
+                let remainder = self.register(high);
+                (
+                    format!("d{quotient}, d{remainder}, d{flags}"),
+                    vec![quotient.clone(), remainder, self.value(divisor)],
+                    "DX:AX dividend. Quotient in AX and remainder in DX, preserving the rest of EAX/EDX",
+                )
+            }
+            _ => return None,
+        };
+        let (sign, rounding) = if signed {
+            (
+                "S",
+                ". Quotient truncates toward zero and remainder follows the dividend sign",
+            )
+        } else {
+            ("U", "")
+        };
+        Some(format!(
+            "({results}) = x86_divide{sign}{bits}({}); /* {semantics}{rounding}. Zero divisor or quotient overflow raises #DE before any writes. CF, OF, SF, ZF, AF and PF are undefined on success. */",
+            arguments.join(", ")
+        ))
     }
 
     fn unknown_outputs(&mut self) -> String {
@@ -1987,6 +2364,9 @@ impl Expression<'_> {
         match value {
             Value::Read { location } => match location.as_ref() {
                 Location::Register { slice } => self.slice(slice),
+                Location::SegmentBase { segment } => self.read(&Variable::SegmentBase {
+                    segment: segment.clone(),
+                }),
                 Location::Memory { address, bits } => {
                     let memory = self.read(&Variable::Memory);
                     format!("load{bits}({memory}, {})", self.address(address))

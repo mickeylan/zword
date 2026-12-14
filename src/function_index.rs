@@ -1449,6 +1449,9 @@ fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
                 None
             }
         }
+        // MS-DOS code has no import slots: it reaches DOS services through
+        // `int 21h` and far calls.
+        InstructionSet::X86_16 => None,
         InstructionSet::Aarch64 => {
             let word = |index: usize| {
                 bytes

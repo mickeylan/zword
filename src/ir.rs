@@ -31,6 +31,8 @@ pub use aarch64_intrinsic::{
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
 mod mips_delay;
+#[path = "x86_16_ir.rs"]
+mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
 #[path = "x86_byte_order.rs"]
@@ -141,8 +143,201 @@ pub(crate) const ARM32_FPSCR_NZCV: &str = "arm_fpscr_nzcv";
 /// The ARM32 pseudo-register holding FPSCR's QC bit and cumulative
 /// exception flags.
 pub(crate) const ARM32_FPSCR_STATUS: &str = "arm_fpscr_status";
+// Prior local-only DOS identities were remapped to avoid published upstream collisions;
+// the premerge stash preserves their legacy source.
+/// Conservative real-mode register, MOV and direct-transfer effects.
+pub(crate) const X86_16_IR_SCHEMA_VERSION: u32 = 62;
+/// Ghidra push22/pop22 word stack transfers, retaining schema 61 for replay.
+pub(crate) const X86_16_STACK_IR_SCHEMA_VERSION: u32 = 63;
+/// Real-mode scalar arithmetic, retaining the MOV/stack schemas for replay.
+pub(crate) const X86_16_ALU_IR_SCHEMA_VERSION: u32 = 64;
+/// Real-mode register exchange (XCHG) and accumulator sign extension (CBW,
+/// CWD), retaining the ALU schema for replay.
+pub(crate) const X86_16_EXCHANGE_IR_SCHEMA_VERSION: u32 = 65;
+/// Real-mode `LEAVE` word frame teardown, retaining the exchange schema for
+/// replay.
+pub(crate) const X86_16_LEAVE_IR_SCHEMA_VERSION: u32 = 66;
+/// Ghidra near word returns with explicit SS:SP reads and target values.
+pub(crate) const X86_16_RETURN_IR_SCHEMA_VERSION: u32 = 67;
+/// Real-mode `MOVZX`/`MOVSX` scalar extension from a register or Mem16 source
+/// into a 16-bit destination, or a 32-bit one under `0x66`, retaining the
+/// return schema for replay.
+pub(crate) const X86_16_EXTEND_IR_SCHEMA_VERSION: u32 = 68;
+/// Real-mode `LEA` of a Mem16 operand, publishing only the effective offset
+/// (the segment base is not read), retaining the extension schema for replay.
+pub(crate) const X86_16_LEA_IR_SCHEMA_VERSION: u32 = 69;
+/// Schema 69 adds the real-mode segment-base write of `MOV Sreg,Rmr16`
+/// (`ia.sinc`), which is what makes `mov ds, ax` exact instead of opaque.
+pub(crate) const X86_16_SEGMENT_IR_SCHEMA_VERSION: u32 = 70;
+/// Schema 70 adds the read of a segment register back into a word register
+/// (`MOV Rmr16,Sreg`), the inverse of schema 69's write.
+pub(crate) const X86_16_SEGMENT_READ_IR_SCHEMA_VERSION: u32 = 71;
+/// Schema 71 adds `PUSH Sreg`/`POP Sreg`, which move the selector through
+/// the same `push22`/`pop22` word the register forms use.
+pub(crate) const X86_16_SEGMENT_STACK_IR_SCHEMA_VERSION: u32 = 72;
+/// Schema 72 adds `MOV Sreg,m16`, the word-in-memory form of schema 69.
+pub(crate) const X86_16_SEGMENT_MEMORY_IR_SCHEMA_VERSION: u32 = 73;
+/// Schema 73 adds `push22(&:2 inst_next)` to a real-mode near call.
+pub(crate) const X86_16_CALL_IR_SCHEMA_VERSION: u32 = 74;
+/// Schema 74 adds `PUSHA`/`POPA`, eight words through `push22`/`pop22`.
+pub(crate) const X86_16_PUSH_ALL_IR_SCHEMA_VERSION: u32 = 75;
+/// Schema 75 adds `ENTER imm16,0`, the zero-nesting frame allocation.
+pub(crate) const X86_16_ENTER_IR_SCHEMA_VERSION: u32 = 76;
+/// Schema 76 adds CS-relative memory operands.
+pub(crate) const X86_16_CS_MEMORY_IR_SCHEMA_VERSION: u32 = 77;
+/// Schema 77 adds `SHL`/`SHR`/`SAR` with the shared x86 shift flag rule.
+pub(crate) const X86_16_SHIFT_IR_SCHEMA_VERSION: u32 = 78;
+/// Schema 78 adds `INT imm8` as an indirect call through the vector table.
+pub(crate) const X86_16_INTERRUPT_IR_SCHEMA_VERSION: u32 = 79;
+/// Schema 79 adds the real-mode counter branches through `X86CountBranch`.
+pub(crate) const X86_16_COUNT_BRANCH_IR_SCHEMA_VERSION: u32 = 80;
+/// Schema 80 adds `IMUL` with an explicit destination (`ia.sinc:3639`).
+pub(crate) const X86_16_IMUL_IR_SCHEMA_VERSION: u32 = 81;
+/// Schema 81 adds one-operand `MUL`/`IMUL` through
+/// [`Effect::X86WideMultiplySlices`].
+pub(crate) const X86_16_MUL_IR_SCHEMA_VERSION: u32 = 82;
+/// Schema 82 adds one-operand `DIV`/`IDIV` through
+/// [`Effect::X86DivideSlices`].
+pub(crate) const X86_16_DIVIDE_IR_SCHEMA_VERSION: u32 = 83;
+/// Schema 83 adds the real-mode string instructions through
+/// [`Effect::X86StringReal`], and the `CLD`/`STD` writes to the direction
+/// flag they depend on.
+pub(crate) const X86_16_STRING_IR_SCHEMA_VERSION: u32 = 84;
+/// Schema 84 adds `PUSHF`/`POPF` through [`Effect::X86PushFlags`] and
+/// [`Effect::X86PopFlags`], and the `CLI`/`STI` writes to the interrupt flag
+/// they share.
+pub(crate) const X86_16_FLAGS_IR_SCHEMA_VERSION: u32 = 85;
+/// Schema 85 adds `RETF` and `RETF imm16`, whose popped selector becomes the
+/// tracked `CS` base.
+pub(crate) const X86_16_FAR_RETURN_IR_SCHEMA_VERSION: u32 = 86;
+/// Schema 86 adds `MOV m16,Sreg`, the segment store into memory.
+pub(crate) const X86_16_SEGMENT_WRITE_IR_SCHEMA_VERSION: u32 = 87;
+/// Schema 87 adds the indirect near call `CALL rm16`.
+pub(crate) const X86_16_INDIRECT_CALL_IR_SCHEMA_VERSION: u32 = 88;
+/// Schema 88 adds CS-relative arithmetic destinations.
+pub(crate) const X86_16_CS_DESTINATION_IR_SCHEMA_VERSION: u32 = 89;
+/// Schema 89 adds `CALLF Mem`, the far indirect call.
+pub(crate) const X86_16_FAR_CALL_IR_SCHEMA_VERSION: u32 = 90;
+/// Schema 90 adds `LDS`/`LES`/`LSS`, the far pointer loads.
+pub(crate) const X86_16_FAR_LOAD_IR_SCHEMA_VERSION: u32 = 91;
+/// Schema 91 adds port I/O: `IN`/`OUT` and the `INS`/`OUTS` string forms.
+pub(crate) const X86_16_PORT_IO_IR_SCHEMA_VERSION: u32 = 92;
+/// Schema 92 adds `LAHF`/`SAHF`, the `AH` half of the flag word.
+pub(crate) const X86_16_AH_FLAGS_IR_SCHEMA_VERSION: u32 = 93;
+/// Schema 93 adds the nested `ENTER imm16, imm8` frame chain.
+pub(crate) const X86_16_ENTER_FRAMES_IR_SCHEMA_VERSION: u32 = 94;
+/// Schema 94 adds the real-mode rotates `ROL`/`ROR`/`RCL`/`RCR` and `XLAT`,
+/// retaining the nested-`ENTER` schema for replay.
+pub(crate) const X86_16_ROTATE_IR_SCHEMA_VERSION: u32 = 95;
+/// Schema 95 adds exact multi-bit `ROL`/`ROR` (a `CL` or immediate count)
+/// through [`FlagRule::X86RotatePreserveOf`], whose OF is preserved above a
+/// count of one as Ghidra's `rolflags`/`rorflags` do. It retains the schema 94
+/// rotate and `XLAT` lift for replay.
+pub(crate) const X86_16_ROTATE_MULTI_IR_SCHEMA_VERSION: u32 = 96;
+/// Schema 96 adds the decimal-adjust family `DAA`, `DAS`, `AAA`, `AAS`,
+/// `AAM imm8` and `AAD imm8` through [`Effect::X86DecimalAdjust`], with the
+/// exact flag and accumulator updates of Ghidra's `ia.sinc` rules. It keeps
+/// the schema 95 multi-bit rotate lift for replay.
+pub(crate) const X86_16_DECIMAL_IR_SCHEMA_VERSION: u32 = 97;
+/// Schema 97 adds `IRET` and the near/far indirect jumps through the existing
+/// real-mode stack, flag, selector and indirect-target vocabulary. It keeps
+/// the schema 96 decimal lift for replay.
+pub(crate) const X86_16_IRET_JUMP_IR_SCHEMA_VERSION: u32 = 98;
+/// Schema 98 adds `WAIT` (ia.sinc:5165, empty) and `HLT` (:3589, self-loop).
+/// INT1/INT3 remain opaque because Ghidra's swi userop is not modeled;
+/// INTO also requires a conditional call. The schema 97 lift is frozen.
+pub(crate) const X86_16_SYSTEM_IR_SCHEMA_VERSION: u32 = 99;
+/// Schema 99 adds multi-bit `RCL`/`RCR` with a `CL` or immediate count,
+/// following Ghidra's `rcl8`/`rcl16`/`rcr8`/`rcr16` macros: the ring count is
+/// `(count & 0x1f) % 9` or `% 17`, CF is preserved at a reduced count of
+/// zero, and OF is written only at a reduced count of one and preserved
+/// otherwise. The schema 98 lift is frozen for replay.
+pub(crate) const X86_16_ROTATE_CARRY_IR_SCHEMA_VERSION: u32 = 100;
+/// Schema 100 completes the real-mode far control and pointer family: the
+/// contiguous 32-bit far-pointer read of `CALLF Mem` and `LDS`/`LES`/`LSS`
+/// (one flat dword at the effective offset, so a pointer at `FFFF` crosses the
+/// segment boundary instead of wrapping its second word), and the `CS` state
+/// of the direct `JMPF ptr1616` constructor (`CS = j16`, target
+/// `j16*0x10 + imm16`). The schema 99 lift is frozen for replay.
+pub(crate) const X86_16_FAR_POINTER_IR_SCHEMA_VERSION: u32 = 101;
+/// Schema 101 adds the source-segment override of the real-mode string forms
+/// `MOVS`, `CMPS` and `LODS`, in 8- and 16-bit element widths with a 16-bit
+/// address size. `ia.sinc:1119-1125` gives `seg16` the prefix's segment
+/// (`CS`, `SS`, `DS` or `ES`; no prefix is `DS`) and `dseSI1`/`dseSI2`
+/// (`:1452`/`:1454`) read `segment(seg16,SI)`. The destination of `MOVS` and
+/// `CMPS`, and the sole index of `STOS`/`SCAS`, remain `ES:DI`
+/// (`ia.sinc:1458-1461`), so an override never moves the destination. `FS`/
+/// `GS` and a `0x67` address-size prefix remain opaque, as this model does
+/// not introduce those real-mode registers or 32-bit indices. The schema 100
+/// lift is frozen for replay.
+pub(crate) const X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION: u32 = 102;
+/// Schema 102 audits the 16-bit-address `ENTER` family. `ia.sinc:3406` and
+/// `:3412` select the flat (`low5=0x00`) and one-level (`low5=0x01`) forms,
+/// which `push22` the frame pointer and (for one level) the frame temp. The
+/// flat form remains exact; the two-store one-level form stays Opaque until
+/// one grouped memory output can express both wrapped stack writes. The
+/// generic rule at `:3447` sources its
+/// frame-chain copy from `seg16` (`DS` with no prefix, overridable by
+/// `CS`/`SS`/`ES`) and writes each word to `SS:SPt`, decrementing `BPt` and
+/// `SPt` before every copy. Ghidra executes those copies sequentially, so a
+/// source word that aliases the word just pushed or an earlier destination
+/// observes the earlier store. That happens whenever the entry `BP` lies in
+/// `SP..=SP+2*(enterFrames-1)` (including `BP=SP`, where the first source is
+/// the saved `BP` itself), and the distance is dynamic. The IR makes every
+/// read from the pre-instruction state and commits the writes together, so
+/// the generic forms become Opaque instead of a simultaneous-write Exact.
+/// A `0x67` address-size prefix selects Ghidra's 32-bit stack constructors
+/// and stays opaque. The specialized low5=0/1 constructors do not constrain
+/// opsize, so even `0x66` uses their word pushes; generic `0x66` forms stay
+/// opaque. The schema 101 lift is frozen for replay.
+pub(crate) const X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION: u32 = 103;
+/// Schema 103 completes the 16-bit-address `ENTER` family with
+/// [`Effect::X86EnterFrame`]: the flat, one-level and generic frame-copy
+/// forms all commit their stack stores as one sequential effect, so a frame
+/// copy whose source aliases the saved `BP` or an earlier destination
+/// observes that earlier store exactly as Ghidra's `ia.sinc:3447` loop does.
+/// CS-relative ALU and segment-load sources reuse the existing Mem16
+/// translation. Memory `XCHG` remains Opaque: lockable.sinc requires lock
+/// and unlock userops absent from this representation. `INT1`/`INT3` (`swi`) and
+/// `INTO` stay explicit Opaque, and a `0x67` `ENTER` remains opaque because
+/// its 32-bit stack constructors are not this model. The schema 102 lift is
+/// frozen for replay.
+pub(crate) const X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION: u32 = 104;
+/// Schema 104 adds the memory `XCHG` forms through
+/// [`Effect::X86Exchange`]. Ghidra's `lockable.sinc:1228-1249` `:XCHG`
+/// constructors build `alwaysLock` around every memory exchange, so the
+/// instruction asserts LOCK whether or not an `F0` prefix is present
+/// (`ia.sinc:1581-1582`), swaps the memory word and the register from the
+/// pre-instruction state, and pairs the lock with `UNLOCK()`. That pair is
+/// one indivisible effect, not two ordinary writes. Register-only `XCHG`
+/// keeps the schema 64 lifts. The schema 103 lift is frozen for replay.
+pub(crate) const X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION: u32 = 105;
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
+
+/// The shape of a real-mode `ENTER imm16, imm8`, from Ghidra's rule order:
+/// the flat form (`low5 == 0`) copies nothing and pushes no frame word; the
+/// one-level form (`low5 == 1`) pushes the frame word without copying; every
+/// other value runs the generic loop and pushes a frame word. The byte
+/// counter starts at `frames - 1`, decrements after each copy, and repeats
+/// only while signed-positive (independent of the unsigned SP adjustment).
+pub(crate) const fn x86_enter_shape(frames: u8) -> (u8, bool) {
+    match frames & 0x1f {
+        0 => (0, false),
+        1 => (0, true),
+        // ii is a byte and tested signed AFTER the first copy/decrement.
+        _ => (if frames >= 0x82 { 1 } else { frames - 1 }, true),
+    }
+}
+
+/// Generic SP movement uses the unsigned full byte even when the signed
+/// loop stopped after one copy (ia.sinc:3463).
+pub(crate) const fn x86_enter_frame_words(frames: u8) -> u8 {
+    match frames & 0x1f {
+        0 | 1 => 0,
+        _ => frames - 1,
+    }
+}
 
 pub(crate) const fn supports_schema(version: u32) -> bool {
     matches!(
@@ -192,6 +387,50 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | I386_ABI_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
+            | X86_16_IR_SCHEMA_VERSION
+            | X86_16_STACK_IR_SCHEMA_VERSION
+            | X86_16_ALU_IR_SCHEMA_VERSION
+            | X86_16_EXCHANGE_IR_SCHEMA_VERSION
+            | X86_16_LEAVE_IR_SCHEMA_VERSION
+            | X86_16_RETURN_IR_SCHEMA_VERSION
+            | X86_16_EXTEND_IR_SCHEMA_VERSION
+            | X86_16_LEA_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_READ_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_STACK_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_MEMORY_IR_SCHEMA_VERSION
+            | X86_16_CALL_IR_SCHEMA_VERSION
+            | X86_16_PUSH_ALL_IR_SCHEMA_VERSION
+            | X86_16_ENTER_IR_SCHEMA_VERSION
+            | X86_16_CS_MEMORY_IR_SCHEMA_VERSION
+            | X86_16_SHIFT_IR_SCHEMA_VERSION
+            | X86_16_INTERRUPT_IR_SCHEMA_VERSION
+            | X86_16_COUNT_BRANCH_IR_SCHEMA_VERSION
+            | X86_16_IMUL_IR_SCHEMA_VERSION
+            | X86_16_MUL_IR_SCHEMA_VERSION
+            | X86_16_DIVIDE_IR_SCHEMA_VERSION
+            | X86_16_STRING_IR_SCHEMA_VERSION
+            | X86_16_FLAGS_IR_SCHEMA_VERSION
+            | X86_16_FAR_RETURN_IR_SCHEMA_VERSION
+            | X86_16_SEGMENT_WRITE_IR_SCHEMA_VERSION
+            | X86_16_INDIRECT_CALL_IR_SCHEMA_VERSION
+            | X86_16_CS_DESTINATION_IR_SCHEMA_VERSION
+            | X86_16_FAR_CALL_IR_SCHEMA_VERSION
+            | X86_16_FAR_LOAD_IR_SCHEMA_VERSION
+            | X86_16_PORT_IO_IR_SCHEMA_VERSION
+            | X86_16_AH_FLAGS_IR_SCHEMA_VERSION
+            | X86_16_ENTER_FRAMES_IR_SCHEMA_VERSION
+            | X86_16_ROTATE_IR_SCHEMA_VERSION
+            | X86_16_ROTATE_MULTI_IR_SCHEMA_VERSION
+            | X86_16_DECIMAL_IR_SCHEMA_VERSION
+            | X86_16_IRET_JUMP_IR_SCHEMA_VERSION
+            | X86_16_SYSTEM_IR_SCHEMA_VERSION
+            | X86_16_ROTATE_CARRY_IR_SCHEMA_VERSION
+            | X86_16_FAR_POINTER_IR_SCHEMA_VERSION
+            | X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION
+            | X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION
+            | X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION
+            | X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
     )
 }
 
@@ -740,6 +979,14 @@ pub enum Location {
         address: EffectiveAddress,
         bits: u16,
     },
+    /// A segment base register, held as the flat base `selector << 4` that
+    /// `x86-16-real.pspec` computes in `segmentop`, which is how
+    /// `Variable::SegmentBase` already reads it. Ghidra's `MOV Sreg,Rmr16`
+    /// writes the raw selector; writing `selector << 4` here is this tree's
+    /// flat-base representation of the same state, not a different rule.
+    SegmentBase {
+        segment: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1059,6 +1306,12 @@ pub enum FlagRule {
     /// the xor of the result's two most significant bits for ROR; at higher
     /// counts OF is undefined. SF, ZF, AF and PF are always preserved.
     X86Rotate,
+    /// Ghidra's `rolflags`/`rorflags` (`ia.sinc:2192`/`:2197`): CF follows
+    /// [`FlagRule::X86Rotate`] and is written at every nonzero masked count,
+    /// and OF is written at a masked count of one. At every other nonzero
+    /// masked count OF is preserved rather than undefined. SF, ZF, AF and PF
+    /// are always preserved.
+    X86RotatePreserveOf,
     /// ANDN result `!left & right`: SF and ZF derive from the result, CF and
     /// OF clear, AF and PF become undefined.
     X86Andn,
@@ -1116,6 +1369,7 @@ impl FlagRule {
                 | Self::X86AddCarry
                 | Self::X86SubtractBorrow
                 | Self::X86Rotate
+                | Self::X86RotatePreserveOf
                 | Self::X86StoreAh
                 | Self::Aarch64AddCarry
                 | Self::Aarch64SubtractCarry
@@ -1131,6 +1385,7 @@ impl FlagRule {
         matches!(
             self,
             Self::X86Rotate
+                | Self::X86RotatePreserveOf
                 | Self::X86Andn
                 | Self::X86Blsi
                 | Self::X86Blsr
@@ -1878,6 +2133,38 @@ impl X86FloatOp {
 pub enum X86Flag {
     Carry,
     Direction,
+    /// `IF`, packed into bit 9 by `ia.sinc:2104` `packflags`. Real-mode
+    /// `CLI`/`STI` are its only writers besides `POPF`.
+    Interrupt,
+    /// `TF`, packed into bit 8 by `ia.sinc:2104`. Only `POPF` writes it.
+    Trap,
+    /// `NT`, packed into bit 14 by `ia.sinc:2101`. Only `POPF` writes it.
+    NestedTask,
+}
+
+/// An x86 status flag the IR tracks on its own, apart from the arithmetic
+/// flag tuple: the flags `ia.sinc`'s `packflags`/`unpackflags` (`2100`/`2078`)
+/// move through the word `PUSHF` and `POPF` exchange with the stack.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum X86ControlFlag {
+    Interrupt,
+    Trap,
+    NestedTask,
+}
+
+impl X86ControlFlag {
+    /// Every status flag `packflags` packs, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Interrupt, Self::Trap, Self::NestedTask];
+
+    /// The bit `packflags` gives this flag in the 16-bit flag word.
+    pub const fn mask(self) -> u16 {
+        match self {
+            Self::Interrupt => 0x0200,
+            Self::Trap => 0x0100,
+            Self::NestedTask => 0x4000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1924,6 +2211,77 @@ impl X86StringOp {
 
     pub(crate) fn compares(self) -> bool {
         matches!(self, Self::Compare | Self::Scan)
+    }
+}
+
+/// `ia.sinc:765` `define pcodeop in;` and `:766` `define pcodeop out;`: port
+/// I/O is an opaque userop in Ghidra, not an address space, so the port is an
+/// operand of the effect and the tree keeps no I/O space of its own.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86PortOp {
+    /// `in(port)`: the value the port returns.
+    In,
+    /// `out(port, value)`: the value written to the port.
+    Out,
+}
+
+/// The 8086 decimal-adjust instructions, whose exact accumulator and flag
+/// updates are given by Ghidra `ia.sinc`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86DecimalOp {
+    /// `ia.sinc:3239` `:DAA`.
+    Daa,
+    /// `ia.sinc:3247` `:DAS`.
+    Das,
+    /// `ia.sinc:2495` `:AAA`.
+    Aaa,
+    /// `ia.sinc:2503` `:AAS`.
+    Aas,
+    /// `ia.sinc:2491` `:AAM imm8`.
+    Aam,
+    /// `ia.sinc:2487` `:AAD imm8`.
+    Aad,
+}
+
+impl X86DecimalOp {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Daa => "daa",
+            Self::Das => "das",
+            Self::Aaa => "aaa",
+            Self::Aas => "aas",
+            Self::Aam => "aam",
+            Self::Aad => "aad",
+        }
+    }
+
+    /// `AAM` and `AAD` carry an immediate divisor/base byte.
+    pub(crate) fn has_immediate(self) -> bool {
+        matches!(self, Self::Aam | Self::Aad)
+    }
+}
+
+impl X86PortOp {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+
+    /// `INS` stores what `in(DX)` returned at `ES:DI`; `OUTS` reads the word
+    /// at `DS:SI` and writes it to the port. Only the store side is a memory
+    /// write.
+    pub(crate) fn writes_memory(self) -> bool {
+        self == Self::In
+    }
+
+    /// `reptail` only ever uses `rep` with these forms; `repe`/`repne` belong
+    /// to the comparing string instructions.
+    pub(crate) fn valid_repeat(self, repeat: X86Repeat) -> bool {
+        matches!(repeat, X86Repeat::None | X86Repeat::Count)
     }
 }
 
@@ -2398,6 +2756,26 @@ pub(crate) fn arm32_float_valid(
     fixed_valid && operands_valid && destination_valid && in_place
 }
 
+/// Which flag and count rules an [`Effect::X86RotateCarry`] follows.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86RotateCarrySemantics {
+    /// The schema 94 to 98 semantics: the count is masked and OF is written
+    /// only at a masked count of one, undefined at every other nonzero
+    /// masked count.
+    #[default]
+    Masked,
+    /// Ghidra's `rcl8`/`rcl16`/`rcr8`/`rcr16`: the ring count is
+    /// `(count & 0x1f) % 9` for an 8-bit operand and `% 17` for a 16-bit
+    /// operand. A reduced count of zero preserves CF and OF; a reduced
+    /// count of one writes OF; every other reduced count preserves OF.
+    Ghidra,
+}
+
+fn is_masked_rotate(value: &X86RotateCarrySemantics) -> bool {
+    *value == X86RotateCarrySemantics::Masked
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Aarch64BtiTarget {
@@ -2505,6 +2883,55 @@ pub enum Effect {
         multiplier: Value,
         bits: u16,
         signed: bool,
+    },
+    /// [`Effect::X86WideMultiply`] with the implicit accumulator and high
+    /// half named (IR schema 81). The rule is the same one; only the
+    /// registers differ, because a real-mode `AX`/`DX` is a 16-bit slice of
+    /// `eax`/`edx` and `X86WideMultiply` names the 64-bit `rax`/`rdx`.
+    ///
+    /// Ghidra `ia.sinc:4224` `:MUL rm8 { AX=zext(AL)*zext(rm8);
+    /// multflags(AH); }` and `:MUL rm16 { tmp:4=zext(AX)*zext(rm16);
+    /// DX=tmp(2); AX=tmp(0); multflags(DX); }`; `:IMUL rm8`/`:IMUL rm16`
+    /// (`ia.sinc:3629`/`3630`) use `sext` and `imultflags(AX,tmp)`, which
+    /// rejects a product that does not fit the signed operand width. Both
+    /// flag rules set CF and OF and leave SF, ZF, AF and PF undefined, which
+    /// is what `X86WideMultiply` documents.
+    ///
+    /// `accumulator` is the slice the multiplicand is read from and the low
+    /// half written to: the 16-bit `AX` for an 8-bit operand, which is where
+    /// Ghidra's `AL:AH` pair lands, and the operand-width slice otherwise.
+    /// `high` is the 16-bit high half of a 16-bit operand and is `None` for
+    /// an 8-bit one.
+    X86WideMultiplySlices {
+        multiplier: Value,
+        bits: u16,
+        signed: bool,
+        accumulator: RegisterSlice,
+        high: Option<RegisterSlice>,
+    },
+    /// [`Effect::X86Divide`] with the implicit dividend pair and the two
+    /// results named (IR schema 82). The rule is the same one; only the
+    /// registers differ, because a real-mode `AX`/`DX` is a 16-bit slice of
+    /// `eax`/`edx` and `X86Divide` names the 64-bit `rax`/`rdx`.
+    ///
+    /// Ghidra `ia.sinc:3273` `:DIV rm8 { rm8ext:2 = zext(rm8); local
+    /// quotient = AX / rm8ext; local rem = AX % rm8ext; AL = quotient:1;
+    /// AH = rem:1; }` and `:DIV rm16` (`ia.sinc:3278`) `tmp:4 = (zext(DX) <<
+    /// 16) | zext(AX); … AX = quotient:2; … DX = rem:2;`. `:IDIV rm8`/
+    /// `:IDIV rm16` (`ia.sinc:3601`/`3606`) are the same with `sext`,
+    /// `s/` and `s%`.
+    ///
+    /// `accumulator` is the slice the dividend is built from and the
+    /// quotient written to: the 16-bit `AX` for an 8-bit divisor, which is
+    /// where Ghidra's `AL`/`AH` pair lands, and the 16-bit `AX` otherwise.
+    /// `high` is the `DX` high half of a 16-bit dividend and is `None` for
+    /// an 8-bit one.
+    X86DivideSlices {
+        divisor: Value,
+        bits: u16,
+        signed: bool,
+        accumulator: RegisterSlice,
+        high: Option<RegisterSlice>,
     },
     /// An x86 SSE scalar floating-point operation on the successful path
     /// (IR schema 33). `bits` is the width of the floating-point value the
@@ -2715,6 +3142,32 @@ pub enum Effect {
     /// LAHF: AH receives SF:ZF:0:AF:0:PF:1:CF. Other RAX bits and all
     /// flags are preserved.
     X86LoadAh,
+    /// `LAHF` in real mode: the named 8-bit slice (the `AH` byte of a 16-bit
+    /// accumulator) receives SF:ZF:0:AF:0:PF:1:CF, the other root bits and
+    /// every flag are preserved. `ia.sinc:3798` gives the same packing for
+    /// the 64-bit `rax`; real mode tracks the accumulator as the low 16 bits
+    /// of `eax`, so the destination is a slice instead of a fixed register.
+    X86LoadAhReal {
+        destination: RegisterSlice,
+    },
+    /// `ia.sinc:2495` `:AAA`, `:2498` `:AAS`, `:2496` `:AAD imm8`,
+    /// `:2497` `:AAM imm8`, `:3239` `:DAA` and `:3250` `:DAS`.
+    ///
+    /// The effect updates the low byte (`DAA`/`DAS`) or the low
+    /// word (`AAA`/`AAS`/`AAM`/`AAD`) of the real-mode `AX` accumulator at the low half of
+    /// `eax`, preserving the rest of the root. `immediate` is present exactly
+    /// for `AAM`/`AAD`.
+    ///
+    /// `DAA`/`DAS` write CF, AF, SF, ZF and PF and preserve OF. `AAA`/`AAS`
+    /// write CF and AF and preserve SF, ZF, PF and OF. `AAM`/`AAD` write SF,
+    /// ZF and PF from the new `AL` and preserve CF, AF and OF. Ghidra's
+    /// `resultflags` (`ia.sinc:2145`) leaves AF unimplemented but each rule
+    /// assigns AF explicitly where it matters.
+    X86DecimalAdjust {
+        op: X86DecimalOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        immediate: Option<u8>,
+    },
     /// RCL (`left`) or RCR: rotate the destination through CF. The count
     /// is masked to 6 bits for a 64-bit operand and 5 bits otherwise, then
     /// reduced modulo 9 or 17 for 8- and 16-bit operands. The value and CF
@@ -2724,11 +3177,18 @@ pub enum Effect {
     /// original CF for RCR; at other nonzero masked counts OF is undefined.
     /// SF, ZF, AF and PF are preserved. A 32-bit register destination
     /// clears the upper half of its root.
+    ///
+    /// [`X86RotateCarrySemantics::Ghidra`] instead reduces the ring count
+    /// modulo 9 or 17 (8- and 16-bit operands only), preserves CF and OF at
+    /// a reduced count of zero, writes OF at a reduced count of one, and
+    /// preserves OF at every other reduced count.
     X86RotateCarry {
         destination: Location,
         count: Value,
         left: bool,
         bits: u16,
+        #[serde(default, skip_serializing_if = "is_masked_rotate")]
+        semantics: X86RotateCarrySemantics,
     },
     /// SHLD (`left`) or SHRD: shift the destination, filling vacated bits
     /// from the source. The count is taken modulo 64 for 64-bit operands
@@ -2758,6 +3218,28 @@ pub enum Effect {
         source: Value,
         bits: u16,
     },
+    /// `lockable.sinc:1228-1249`: the memory forms of `XCHG`, as one
+    /// indivisible exchange (IR schema 104).
+    ///
+    /// Every memory `XCHG` asserts LOCK whether or not an `F0` prefix is
+    /// present: the `alwaysLock` constructor at `ia.sinc:1581-1582` builds
+    /// `LOCK()` for both `lockprefx=1` and the epsilon case, and the
+    /// `:XCHG` rules end with `UNLOCK()`. This effect is that locked
+    /// transaction. It reads the memory word and the register from the
+    /// pre-instruction state and commits both results together: memory
+    /// receives the register's old value and the register receives the
+    /// memory's old value. Two ordinary `Write` effects would not say that
+    /// the pair is atomic, which is why the memory forms do not use them.
+    ///
+    /// `bits` is the operand width, 8 or 16 in real mode, and `register` is
+    /// the general-register operand the memory word swaps with. `address`
+    /// is the Mem16 effective address (`ia.sinc:1119-1135`): the prefix's
+    /// segment, `SS` for the `BP` forms, and a 16-bit offset that wraps.
+    X86Exchange {
+        address: EffectiveAddress,
+        register: RegisterSlice,
+        bits: u16,
+    },
     /// JRCXZ, JECXZ, LOOP, LOOPE or LOOPNE. Without `decrement` the branch
     /// is taken when the pre-instruction counter is zero. With `decrement`
     /// it is taken when the counter minus one is nonzero and, if
@@ -2783,6 +3265,118 @@ pub enum Effect {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
+    },
+    /// [`Effect::X86String`] over the real-mode index registers (IR schema
+    /// 83): the 16-bit `SI`, `DI`, `CX` and `AX` slices of `esi`, `edi`,
+    /// `ecx` and `eax`, with the destination addressed through `ES:DI` and
+    /// the source read through `DS:SI` unless `source_segment` overrides it
+    /// (IR schema 101).
+    ///
+    /// Ghidra `ia.sinc:1454` `dseSI2: seg16^SI is addrsize=0 & seg16 & SI
+    /// { tmp:4 = segment(seg16,SI); SI = SI + 2-4*zext(DF); export *:2
+    /// tmp; }` and `ia.sinc:1460` `eseDI2: ES:DI is addrsize=0 & ES & DI
+    /// { tmp:4 = segment(ES,DI); DI = DI + 2-4*zext(DF); export *:2 tmp; }`:
+    /// the index advances by the element width in 16-bit arithmetic, so it
+    /// wraps at 16 bits, and the effective address is the segment base plus
+    /// the zero-extended index.
+    ///
+    /// The operations are `:MOVSB/:MOVSW` (`ia.sinc:4190`/`4191`), `:STOSB`/
+    /// `:STOSW` (`4912`/`4913`), `:LODSB`/`:LODSW` (`3914`/`3915`),
+    /// `:CMPSB`/`:CMPSW` (`3054`/`3055`) and `:SCASB`/`:SCASW`
+    /// (`4741`/`4742`). The `rep` and `repe` macros (`ia.sinc:1540`) test
+    /// the count before each iteration and decrement it, and `reptail`
+    /// returns to `inst_start` while it is nonzero.
+    X86StringReal {
+        op: X86StringOp,
+        element_bits: u16,
+        repeat: X86Repeat,
+        /// The segment `ia.sinc:1119-1125`'s `seg16` selects for the source
+        /// operand of `MOVS`, `CMPS` and `LODS`: `cs`, `ss` or `es` for the
+        /// corresponding prefix (IR schema 101). `None` is the default `ds`,
+        /// and an explicit `ds:` prefix is normalized to it, so a schema
+        /// 83-100 effect serializes byte for byte as before. `STOS` and
+        /// `SCAS` have no source operand and leave it `None`. The
+        /// destination index of `MOVS`/`CMPS` and the one index of
+        /// `STOS`/`SCAS` are always `ES:DI`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_segment: Option<String>,
+    },
+    /// `ia.sinc:3672` `:IN AL, imm8 { tmp:1 = imm8; AL = in(tmp); }` and its
+    /// `AX`, `DX` and 32-bit siblings: the port operand is the immediate byte
+    /// or `DX`, and the destination is the accumulator. The value the port
+    /// returns is not IR state, so the destination becomes unknown.
+    X86PortIn {
+        /// `imm8` as a one-byte constant, or the `DX` slice.
+        port: Value,
+        destination: RegisterSlice,
+        bits: u16,
+    },
+    /// `ia.sinc:4291` `:OUT imm8,AL { tmp:1 = imm8; out(tmp,AL); }` and its
+    /// siblings: the port is written with the accumulator and no tracked
+    /// state changes.
+    X86PortOut {
+        port: Value,
+        source: RegisterSlice,
+        bits: u16,
+    },
+    /// `ia.sinc:3696` `:INSB^rep^reptail eseDI1,DX { … eseDI1 = in(DX); … }`
+    /// and `ia.sinc:4298` `:OUTSB^rep^reptail DX,dseSI1 { … out(dseSI1,DX);
+    /// … }`: `INS` stores the word the port returns at `ES:DI`, `OUTS` reads
+    /// the word at `DS:SI` and writes it to `DX`. Both advance the index in
+    /// 16-bit arithmetic and repeat on `rep`, exactly as the other string
+    /// forms do.
+    X86PortString {
+        op: X86PortOp,
+        element_bits: u16,
+        repeat: X86Repeat,
+    },
+    /// `ia.sinc:4446` `:PUSHF { packflags(flags); push22(flags); }`: the
+    /// flag word goes to `address` and `SP` is decremented by a separate
+    /// write, exactly as `push22` does.
+    ///
+    /// The packed word follows `ia.sinc:2100` `packflags` bit for bit: NT
+    /// `0x4000`, OF `0x0800`, DF `0x0400`, IF `0x0200`, TF `0x0100`, SF
+    /// `0x0080`, ZF `0x0040`, AF `0x0010`, PF `0x0004`, CF `0x0001`. Two
+    /// bits are deliberately left zero because the IR does not track them,
+    /// and `packflags` itself leaves the first zero: IOPL `0x3000`, which
+    /// Ghidra comments out, and the reserved bit 1, which the manual says
+    /// reads as one. Neither is guessed here.
+    X86PushFlags {
+        address: EffectiveAddress,
+    },
+    /// `ia.sinc:4357` `:POPF { pop22(flags); unpackflags(flags); }`: the
+    /// word at `address` is read and `ia.sinc:2078` `unpackflags` writes
+    /// every flag it names that the IR tracks, then `SP` is incremented by
+    /// a separate write.
+    X86PopFlags {
+        address: EffectiveAddress,
+    },
+    /// `ia.sinc:3363`, `:3369` and `:3447` real-mode `ENTER imm16, imm8`,
+    /// as one sequential stack transaction (IR schema 103).
+    ///
+    /// Ghidra executes `push22(BP); BP = SP;` and then, when
+    /// `frames & 0x1f` is nonzero, `frameTemp = SP; push22(frameTemp);`.
+    /// The generic `:3447` loop uses a byte counter initialized to
+    /// `frames - 1`: copy once, decrement, repeat while signed-positive.
+    /// Its copy count can differ from the unsigned stack adjustment.
+    /// It copies words, in order, from
+    /// `segment(seg16, BP - 2*k)` to `SS:(post-push SP - 2*k)`. Because the
+    /// loop is sequential, a source word that aliases the saved `BP` or an
+    /// earlier destination reads the word already stored there; that is why
+    /// this is one effect instead of independent pre-state writes.
+    ///
+    /// After the loop `SP -= 2*(frames - 1)`, the frame word is pushed and
+    /// `BP = frameTemp`; the final `SP -= allocation`. `frames` is the whole
+    /// immediate byte: Ghidra selects the flat form on its low five bits
+    /// being zero, the one-level form on one, and otherwise uses the
+    /// signed-counter loop above. `source_segment` is `seg16`'s segment (`None`
+    /// for the default `DS`, otherwise `cs`, `ss` or `es`); the destination
+    /// is always `SS`. All addresses and the stack pointer wrap at 16 bits.
+    X86EnterFrame {
+        allocation: u16,
+        frames: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_segment: Option<String>,
     },
     X86System {
         op: X86SystemOp,
@@ -3929,6 +4523,99 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                             lifted.effects = vec![Effect::X86System { op }];
                         }
                         lifted
+                    } else if graph.architecture == crate::dos::ARCHITECTURE
+                        && crate::dos::is_format(&graph.format)
+                        && schema_version >= X86_16_IR_SCHEMA_VERSION
+                    {
+                        if schema_version >= X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_memory_exchange(record)
+                        } else if schema_version >= X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_enter_grouped(record)
+                        } else if schema_version >= X86_16_ENTER_FRAMES_OVERLAP_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_enter_frames_overlap(record)
+                        } else if schema_version >= X86_16_STRING_SEGMENT_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_string_segment(record)
+                        } else if schema_version >= X86_16_FAR_POINTER_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_far_pointer(record)
+                        } else if schema_version >= X86_16_ROTATE_CARRY_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_rotate_carry_multi(record)
+                        } else if schema_version >= X86_16_SYSTEM_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_system(record)
+                        } else if schema_version >= X86_16_IRET_JUMP_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_iret_jump(record)
+                        } else if schema_version >= X86_16_DECIMAL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_decimal(record)
+                        } else if schema_version >= X86_16_ROTATE_MULTI_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_rotate_multi(record)
+                        } else if schema_version >= X86_16_ROTATE_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_rotate(record)
+                        } else if schema_version >= X86_16_ENTER_FRAMES_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_enter_frames(record)
+                        } else if schema_version >= X86_16_AH_FLAGS_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_ah_flags(record)
+                        } else if schema_version >= X86_16_PORT_IO_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_port_io(record)
+                        } else if schema_version >= X86_16_FAR_LOAD_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_far_load(record)
+                        } else if schema_version >= X86_16_FAR_CALL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_far_call(record)
+                        } else if schema_version >= X86_16_CS_DESTINATION_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_cs_destination(record)
+                        } else if schema_version >= X86_16_INDIRECT_CALL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_indirect_call(record)
+                        } else if schema_version >= X86_16_SEGMENT_WRITE_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_segment_write(record)
+                        } else if schema_version >= X86_16_FAR_RETURN_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_far_return(record)
+                        } else if schema_version >= X86_16_FLAGS_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_flags(record)
+                        } else if schema_version >= X86_16_STRING_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_string(record)
+                        } else if schema_version >= X86_16_DIVIDE_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_divide(record)
+                        } else if schema_version >= X86_16_MUL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_multiply_pair(record)
+                        } else if schema_version >= X86_16_IMUL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_multiply(record)
+                        } else if schema_version >= X86_16_COUNT_BRANCH_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_count_branch(record)
+                        } else if schema_version >= X86_16_INTERRUPT_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_interrupt(record)
+                        } else if schema_version >= X86_16_SHIFT_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_shift(record)
+                        } else if schema_version >= X86_16_CS_MEMORY_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_cs_memory(record)
+                        } else if schema_version >= X86_16_ENTER_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_enter(record)
+                        } else if schema_version >= X86_16_PUSH_ALL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_push_all(record)
+                        } else if schema_version >= X86_16_CALL_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_call(record)
+                        } else if schema_version >= X86_16_SEGMENT_MEMORY_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_segment_memory(record)
+                        } else if schema_version >= X86_16_SEGMENT_STACK_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_segment_stack(record)
+                        } else if schema_version >= X86_16_SEGMENT_READ_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_segment_read(record)
+                        } else if schema_version >= X86_16_SEGMENT_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_segment(record)
+                        } else if schema_version >= X86_16_LEA_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_lea(record)
+                        } else if schema_version >= X86_16_EXTEND_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_extension(record)
+                        } else if schema_version >= X86_16_RETURN_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_return(record)
+                        } else if schema_version >= X86_16_LEAVE_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_leave(record)
+                        } else if schema_version >= X86_16_EXCHANGE_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_exchange(record)
+                        } else if schema_version >= X86_16_ALU_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_arithmetic(record)
+                        } else if schema_version >= X86_16_STACK_IR_SCHEMA_VERSION {
+                            x86_16_ir::lift_with_stack(record, true)
+                        } else {
+                            x86_16_ir::lift_record(record)
+                        }
                     } else if graph.architecture == "i386"
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
@@ -4740,6 +5427,8 @@ fn lift_pop(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             }
             // The loaded value replaces the whole incremented stack pointer.
         }
+        // A 64-bit pop operand never names a segment base.
+        Location::SegmentBase { .. } => return unsupported("pop operand is not modeled"),
         Location::Memory { address, .. } => {
             // A stack-pointer base uses the incremented pointer; the load
             // still reads the old top of the stack.
@@ -5318,6 +6007,8 @@ fn location_bits(location: &Location) -> u16 {
     match location {
         Location::Register { slice } => u16::from(slice.bits),
         Location::Memory { bits, .. } => *bits,
+        // Tracked as a 64-bit variable, like the SSA `Variable::SegmentBase`.
+        Location::SegmentBase { .. } => 64,
     }
 }
 
@@ -5472,7 +6163,11 @@ mod tests {
         let sizes = [
             ("EffectiveAddress", size_of::<EffectiveAddress>(), 8),
             ("RegisterSlice", size_of::<RegisterSlice>(), 24),
-            ("Location", size_of::<Location>(), 24),
+            // `Location::SegmentBase { segment: String }` (schema 69) holds
+            // the segment name inline, so a `Location` is 32 bytes rather
+            // than 24. Stated here rather than silently raised: boxing the
+            // name would bring it back under the old bound.
+            ("Location", size_of::<Location>(), 32),
             ("Value", size_of::<Value>(), 48),
             ("Effect", size_of::<Effect>(), 104),
             ("InstructionIr", size_of::<InstructionIr>(), 72),
@@ -5517,6 +6212,33 @@ mod tests {
         // Text that ends inside the space held in place does not read the
         // rest of it.
         assert_ne!(InstructionBytes::from("90"), InstructionBytes::from("90\0"));
+    }
+
+    #[test]
+    fn a_real_mode_string_source_segment_serializes_only_when_present() {
+        // IR schema 101 adds `source_segment` to the schema-83 effect with a
+        // serialized default of "absent", so every document of schema 100 and
+        // below reads and replays through the same text.
+        let default = Effect::X86StringReal {
+            op: X86StringOp::Move,
+            element_bits: 16,
+            repeat: X86Repeat::Count,
+            source_segment: None,
+        };
+        let stored = serde_json::to_string(&default).unwrap();
+        assert!(!stored.contains("source_segment"), "{stored}");
+        assert_eq!(stored, serde_json::to_string(&default).unwrap());
+        assert_eq!(serde_json::from_str::<Effect>(&stored).unwrap(), default);
+        // An override names only the source: the destination stays `ES:DI`.
+        let overridden = Effect::X86StringReal {
+            op: X86StringOp::Compare,
+            element_bits: 8,
+            repeat: X86Repeat::None,
+            source_segment: Some("cs".to_owned()),
+        };
+        let stored = serde_json::to_string(&overridden).unwrap();
+        assert!(stored.contains("\"source_segment\":\"cs\""), "{stored}");
+        assert_eq!(serde_json::from_str::<Effect>(&stored).unwrap(), overridden);
     }
 
     #[test]
