@@ -1,0 +1,87 @@
+[package]
+name = "zword-gui"
+version = "0.2.2"
+edition = "2024"
+publish = false
+description = "Desktop client for zword-mcp over stdio and same-user sessions."
+license = "Apache-2.0"
+
+# A standalone project: its own workspace root and Cargo.lock, not a member of
+# the root zword package, so the engine's builds, tests and releases are
+# unaffected by anything here.
+[workspace]
+
+[[bin]]
+name = "zword-gui"
+path = "src/main.rs"
+
+[[example]]
+name = "notices"
+path = "scripts/notices.rs"
+
+[features]
+# The scripted-input hook for native QA runs (`ZWORD_GUI_QA_SCRIPT`). Off by
+# default, so release builds cannot be driven by a script file; QA builds
+# and their tests use `--features qa`.
+qa = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+
+[dependencies]
+# Paste from the Edit menu (already used by eframe for the clipboard).
+arboard = { version = "3.7", default-features = false }
+base64 = "0.23"
+# Display names in the function list: Itanium C++ and Rust symbols
+# (MIT OR Apache-2.0).
+cpp_demangle = "0.6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+egui = "0.38"
+egui_extras = "0.38"
+png = "0.18"
+# The function list's regex filter (MIT OR Apache-2.0).
+regex-lite = "0.1"
+rfd = "0.18"
+rustc-demangle = "0.1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3.27"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+socket2 = "0.6"
+
+# The native menu bar on macOS (Windows and Linux draw the same menus inside
+# the window, so no GTK). MIT OR Apache-2.0.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+# Read the menu bar back from AppKit for QA dumps (feature `qa`; already in
+# the tree through muda; MIT).
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSEvent", "NSCell"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSString", "NSThread"] }
+
+# Title bars on Wayland desktops without server-side decorations (GNOME):
+# winit draws the Adwaita-style frame with the window title instead of its
+# bare fallback frame. Pure Rust (tiny-skia, ab_glyph); already eframe's
+# winit. Apache-2.0 / MIT.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+
+# Parents the file dialogs to the main window (already in the tree through
+# eframe and rfd; MIT OR Apache-2.0 OR Zlib).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3

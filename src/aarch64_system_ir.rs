@@ -63,9 +63,78 @@ pub(super) fn lift(word: u32, format: &str) -> Option<(LiftStatus, Vec<Effect>)>
     Some((LiftStatus::Exact, vec![effect]))
 }
 
+/// TCHANGEF and TCHANGEB (FEAT_S1POE2, `aarch64_ext::decode_tindex_change`;
+/// Arm A64 ISA, doc 111108 2026-09), lifted under semantic profile bit 65.
+/// The operation, on success:
+///
+/// ```text
+/// tindex = GetTIndex(PSTATE.EL); SetTIndex(PSTATE.EL, target);
+/// X[d] = ZeroExtend(tindex, 64);
+/// ```
+///
+/// as an MRS of the TIndex of the current Exception level (`tindex`) into
+/// Xd, and an MSR of it, both of the state before the instruction: Xd
+/// receives the previous index, and TIndex the immediate or bits 6 to 0 of
+/// Xn. TIndex is 7 bits wide, so the value Xd receives has bits 63 to 7
+/// clear. Rd 31 discards the value, so there is no read; Rn 31 reads zero.
+/// NZCV and every other register are unchanged, and execution continues at
+/// the next instruction. What the forward and backward forms check, the
+/// not-balanced hint and the optional speculation barrier decide only
+/// whether the instruction faults or how fast it runs: a fault (an Illegal
+/// TIndex Change exception, or Undefined without FEAT_S1POE2, or a register
+/// whose bits 31 to 7 are not clear) is outside this IR, as for any other
+/// instruction.
+pub(super) fn tindex_change(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    use crate::aarch64_ext::{Ext, TindexSource};
+    use crate::ir::BinaryOp;
+
+    let Ext::TindexChange { rd, source, .. } = crate::aarch64_ext::decode_tindex_change(word)?
+    else {
+        return None;
+    };
+    let target = match source {
+        TindexSource::Immediate(value) => Value::Constant {
+            value: u64::from(value),
+            bits: 64,
+        },
+        TindexSource::Register(31) => Value::Constant { value: 0, bits: 64 },
+        TindexSource::Register(rn) => Value::Binary {
+            op: BinaryOp::And,
+            left: Box::new(x_value(u32::from(rn))),
+            right: Box::new(Value::Constant {
+                value: 0x7f,
+                bits: 64,
+            }),
+            bits: 64,
+        },
+    };
+    let mut effects = Vec::with_capacity(2);
+    if let Some(destination) = x_slice(u32::from(rd)) {
+        effects.push(effect(
+            Aarch64SystemOp::ReadRegister,
+            TINDEX.to_owned(),
+            None,
+            None,
+            Some(destination),
+        ));
+    }
+    effects.push(effect(
+        Aarch64SystemOp::WriteRegister,
+        TINDEX.to_owned(),
+        None,
+        Some(target),
+        None,
+    ));
+    Some((LiftStatus::Exact, effects))
+}
+
+/// The name of the TIndex of the current Exception level in the effects of
+/// [`tindex_change`].
+pub(crate) const TINDEX: &str = "tindex";
+
 fn x_slice(number: u32) -> Option<RegisterSlice> {
     (number < 31).then(|| RegisterSlice {
-        root: format!("x{number}").into(),
+        root: crate::ir::aarch64_x(number),
         low_bit: 0,
         bits: 64,
     })
@@ -481,6 +550,80 @@ mod tests {
             source.is_some(),
             destination.as_ref().map(|slice| &*slice.root),
         )
+    }
+
+    /// The words of LLVM's `arm-poe2.s` and dyld: Xd receives the previous
+    /// TIndex and TIndex the immediate or bits 6 to 0 of Xn, both read
+    /// before the instruction; Rd 31 has no read, Rn 31 is zero.
+    #[test]
+    fn tindex_changes_read_the_previous_index_and_write_the_new_one() {
+        let read = |rd: u32| {
+            effect(
+                Aarch64SystemOp::ReadRegister,
+                TINDEX.to_owned(),
+                None,
+                None,
+                x_slice(rd),
+            )
+        };
+        let write = |target: Value| {
+            effect(
+                Aarch64SystemOp::WriteRegister,
+                TINDEX.to_owned(),
+                None,
+                Some(target),
+                None,
+            )
+        };
+        let constant = |value| Value::Constant { value, bits: 64 };
+        let low_bits = |rn| Value::Binary {
+            op: crate::ir::BinaryOp::And,
+            left: Box::new(x_value(rn)),
+            right: Box::new(constant(0x7f)),
+            bits: 64,
+        };
+        for (word, effects) in [
+            // tchangef x0, #0x2 and tchangeb x0, #0x0 (dyld)
+            (0xd590_0040, vec![read(0), write(constant(2))]),
+            (0xd594_0000, vec![read(0), write(constant(0))]),
+            // tchangef x1, #0x3, nb; tchangeb x1, #0x9, nb; #0x7f
+            (0xd592_0061, vec![read(1), write(constant(3))]),
+            (0xd596_0121, vec![read(1), write(constant(9))]),
+            (0xd590_0fe1, vec![read(1), write(constant(0x7f))]),
+            // tchangef x0, x1; tchangeb x0, x1, nb; tchangef x2, x2
+            (0xd580_0020, vec![read(0), write(low_bits(1))]),
+            (0xd586_0020, vec![read(0), write(low_bits(1))]),
+            (0xd580_0042, vec![read(2), write(low_bits(2))]),
+            // tchangef xzr, #0x2: the value is discarded.
+            (0xd590_005f, vec![write(constant(2))]),
+            // tchangeb x3, xzr: the new index is zero.
+            (0xd584_03e3, vec![read(3), write(constant(0))]),
+        ] {
+            assert_eq!(
+                tindex_change(word),
+                Some((LiftStatus::Exact, effects)),
+                "{word:08x}"
+            );
+        }
+        for effect in tindex_change(0xd580_0020).unwrap().1 {
+            let Effect::Aarch64System {
+                op,
+                name,
+                immediate,
+                source,
+                destination,
+            } = &effect
+            else {
+                unreachable!()
+            };
+            assert!(op.valid(name, *immediate, source.as_ref(), destination.as_ref()));
+        }
+        // Should-be-zero bits set, and the system instruction class: not
+        // TCHANGE, and the schema 47 lift does not take them either.
+        for word in [0xd580_0420_u32, 0xd591_0040, 0xd588_0020, 0xd53b_4068] {
+            assert_eq!(tindex_change(word), None, "{word:08x}");
+        }
+        assert_eq!(lift(0xd590_0040, "macho"), None);
     }
 
     #[test]

@@ -32,7 +32,7 @@ mod sparse_tests;
 
 pub(crate) use fh3::Fh3Data;
 pub(crate) use kinds::{GsRoutine, KindIndex, OwnerEvidence, WINDOW_BUDGET_REFUSAL, Windows};
-pub(crate) use rows::exception_directory_rows;
+pub(crate) use rows::{exception_directory_reads_alike, exception_directory_rows};
 
 /// Rows of an exception directory that every reader up to sweep v124
 /// indexes. A larger directory is "not indexed" for them, which leaves every

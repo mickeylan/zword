@@ -62,7 +62,7 @@ fn read_vector(number: u32, bits: u8) -> Value {
     Value::Read {
         location: Box::new(Location::Register {
             slice: RegisterSlice {
-                root: format!("v{number}").into(),
+                root: crate::ir::aarch64_v(number),
                 low_bit: 0,
                 bits,
             },

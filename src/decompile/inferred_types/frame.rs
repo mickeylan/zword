@@ -78,6 +78,10 @@ pub struct FrameInputs<'a> {
     /// Whether the entry value of a register prints as a plain integer of
     /// its width: no library type or name of a parameter replaces it.
     pub plain_entry: &'a dyn Fn(VarId) -> bool,
+    /// The entry-spill-types layer: whether a load of a spill slot of the
+    /// entry value of a parameter register has the parameter's library
+    /// type (`library_types::Rendered::spill_joined`).
+    pub joined_spill: &'a dyn Fn(VarId, ValueId) -> bool,
     /// The use-types layer: the bytes of the aggregate that a prototype's
     /// structure pointer parameter says the frame address at an entry
     /// offset points to (a layout's size, or a documented one), the
@@ -1255,9 +1259,15 @@ impl Pass<'_> {
             let Op::LiveIn(register) = function.value(entry).op else {
                 continue;
             };
+            // The entry-spill-types layer: a parameter typed by the reloads
+            // of its spill slot, every one of which has the parameter's
+            // type, prints those reloads as itself too.
             if function.value(entry).class != Class::Int
                 || inferred.params.contains_key(&register)
-                || !(frame.plain_entry)(register)
+                || !((frame.plain_entry)(register)
+                    || loads
+                        .iter()
+                        .all(|&load| (frame.joined_spill)(register, load)))
             {
                 continue;
             }
@@ -1305,30 +1315,34 @@ impl Pass<'_> {
         let blocks = &function.blocks;
         let mut out: Vec<Option<Vec<u16>>> = vec![None; blocks.len()];
         let mut bad = vec![false; places.len()];
+        // The state at the current block, one list for every block.
+        let mut current: Vec<u16> = Vec::with_capacity(places.len());
         for round in 0..=blocks.len() + 1 {
             let mut changed = false;
             for (index, block) in blocks.iter().enumerate() {
-                let mut current = if index == 0 {
-                    vec![NONE; places.len()]
+                current.clear();
+                if index == 0 {
+                    current.resize(places.len(), NONE);
                 } else {
-                    let mut meet: Option<Vec<u16>> = None;
+                    let mut met = false;
                     for &pred in &block.preds {
                         if let Some(Some(set)) = out.get(pred as usize) {
-                            meet = Some(match meet {
-                                None => set.clone(),
-                                Some(known) => known
-                                    .iter()
-                                    .zip(set)
-                                    .map(|(a, b)| if a == b { *a } else { CONFLICT })
-                                    .collect(),
-                            });
+                            if met {
+                                for (known, incoming) in current.iter_mut().zip(set) {
+                                    if *known != *incoming {
+                                        *known = CONFLICT;
+                                    }
+                                }
+                            } else {
+                                current.extend_from_slice(set);
+                                met = true;
+                            }
                         }
                     }
-                    match meet {
-                        Some(meet) => meet,
-                        None => continue,
+                    if !met {
+                        continue;
                     }
-                };
+                }
                 for &id in &block.body {
                     let value = function.value(id);
                     match value.op {
@@ -1350,7 +1364,10 @@ impl Pass<'_> {
                     }
                 }
                 if out[index].as_ref() != Some(&current) {
-                    out[index] = Some(current);
+                    match &mut out[index] {
+                        Some(stored) => stored.clone_from(&current),
+                        None => out[index] = Some(current.clone()),
+                    }
                     changed = true;
                 }
             }
@@ -1468,28 +1485,32 @@ impl Pass<'_> {
         let blocks = &function.blocks;
         let mut out: Vec<Option<Vec<bool>>> = vec![None; blocks.len()];
         let mut bad = vec![false; slots.len()];
+        // The state at the current block, one list for every block.
+        let mut current: Vec<bool> = Vec::with_capacity(slots.len());
         for round in 0..=blocks.len() + 1 {
             let mut changed = false;
             for (index, block) in blocks.iter().enumerate() {
-                let mut current = if index == 0 {
-                    vec![false; slots.len()]
+                current.clear();
+                if index == 0 {
+                    current.resize(slots.len(), false);
                 } else {
-                    let mut meet: Option<Vec<bool>> = None;
+                    let mut met = false;
                     for &pred in &block.preds {
                         if let Some(Some(set)) = out.get(pred as usize) {
-                            meet = Some(match meet {
-                                None => set.clone(),
-                                Some(known) => {
-                                    known.iter().zip(set).map(|(a, b)| *a && *b).collect()
+                            if met {
+                                for (known, incoming) in current.iter_mut().zip(set) {
+                                    *known = *known && *incoming;
                                 }
-                            });
+                            } else {
+                                current.extend_from_slice(set);
+                                met = true;
+                            }
                         }
                     }
-                    match meet {
-                        Some(meet) => meet,
-                        None => continue,
+                    if !met {
+                        continue;
                     }
-                };
+                }
                 for &id in &block.body {
                     let value = function.value(id);
                     match value.op {
@@ -1510,7 +1531,10 @@ impl Pass<'_> {
                     }
                 }
                 if out[index].as_ref() != Some(&current) {
-                    out[index] = Some(current);
+                    match &mut out[index] {
+                        Some(stored) => stored.clone_from(&current),
+                        None => out[index] = Some(current.clone()),
+                    }
                     changed = true;
                 }
             }

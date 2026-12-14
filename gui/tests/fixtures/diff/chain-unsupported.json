@@ -1,0 +1,4 @@
+{
+ "message": "the two builds differ in format or architecture: old is elf x86_64, new is elf aarch64",
+ "status": "unsupported"
+}

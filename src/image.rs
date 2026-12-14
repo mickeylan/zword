@@ -45,6 +45,7 @@ pub(crate) use pe_eh::{
     GsRoutine, LEGACY_DIRECTORY_ROWS as PE_X64_LEGACY_EXCEPTION_ROWS,
     OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
     ScopeTable as PeScopeTable, UnwindRule as PeUnwindRule,
+    exception_directory_reads_alike as pe_x64_exception_directory_reads_alike,
     exception_directory_rows as pe_x64_exception_directory_rows,
 };
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
@@ -199,14 +200,20 @@ struct ImageTables {
     unwind_fragments: OnceLock<crate::unwind_fragments::UnwindFacts>,
     /// See [`Image::unwind_cover`].
     unwind_cover: OnceLock<Option<crate::unwind_fragments::UnwindCover>>,
-    /// See [`Image::noreturn_closure_proof`].
-    noreturn_closure: Mutex<NoReturnClosure>,
+    /// See [`Image::pe_x64_handler_cover`].
+    pe_x64_handler_cover: OnceLock<Option<crate::unwind_fragments::PeHandlerCover>>,
+    /// See [`Image::noreturn_closure_proof`]. Each image has at most two
+    /// settings for proof traversals.
+    noreturn_closure: Mutex<[NoReturnClosure; 2]>,
     /// See [`Image::elf_slot_definitions`].
     elf_slot_definitions: OnceLock<BTreeMap<u64, ElfSlotDefinition>>,
     /// The Go function table and the PE import index, parsed by the first
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
     pe_imports: PeImportCache,
+    /// Full loader fixups for the standalone Mach-O at offset zero of this
+    /// capture. The first handle that asks decodes them for all its readers.
+    macho_fixups: OnceLock<Option<Arc<crate::macho_fixups::FixupTable>>>,
     /// Callee summaries computed from this image's bytes, shared by every
     /// handle that reads the same capture.
     callee_summaries: std::sync::Mutex<crate::callee_effects::Cache>,
@@ -230,6 +237,9 @@ struct FunctionEvidence {
     /// other functions were analyzed first.
     proofs: Mutex<std::collections::HashMap<(u64, u32), Option<crate::analysis::NoReturnProof>>>,
     strict_preview_stack_failure: bool,
+    /// The image's key in the callee summary cache
+    /// (`callee_effects::image_key`), worked out once per handle.
+    callee_summary_key: OnceLock<u64>,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
     macho_preview_fixups: OnceLock<Option<crate::macho_fixups::FixupTable>>,
@@ -237,11 +247,12 @@ struct FunctionEvidence {
     pe_guard_dispatch: OnceLock<Option<(u64, u64, u64)>>,
     /// ARM64X, ARM64EC or x86 CHPE metadata, read once (`pe_hybrid`).
     pe_hybrid: OnceLock<Result<Option<pe_hybrid::PeHybrid>, String>>,
-    /// The loader fixups of a standalone Mach-O image, decoded once (see
-    /// [`crate::macho_fixups`]).
-    macho_fixups: OnceLock<Option<Arc<crate::macho_fixups::FixupTable>>>,
-    /// Untyped and current compact-unwind indexes preserve historical row budgets.
-    macho_cleanup: [OnceLock<Result<Option<MachoCleanupIndex>, String>>; 2],
+    /// A selected slice has its own bounds and cannot use the full-image cache.
+    macho_slice_fixups: OnceLock<Option<Arc<crate::macho_fixups::FixupTable>>>,
+    /// Untyped and current compact-unwind indexes preserve historical row
+    /// budgets; each is read under both row orders
+    /// (`macho_unwind::RowOrder`), at `typed + 2 * libunwind`.
+    macho_cleanup: [OnceLock<Result<Option<MachoCleanupIndex>, String>>; 4],
 }
 
 impl std::ops::Deref for FunctionEvidence {
@@ -318,8 +329,9 @@ pub(crate) struct ElfSlotDefinition {
 /// What the no-return closure has settled for an image
 /// (`analysis::noreturn_closure`): for each function, whether every path of
 /// it ends in a call that does not return. An answer is a function of the
-/// image and the address alone, whatever was asked first, so every handle
-/// on the image shares them.
+/// image, the address and the format's proof setting alone,
+/// whatever was asked first, so every handle on the image shares them;
+/// the image keeps one closure for each setting.
 #[derive(Default)]
 struct NoReturnClosure {
     proofs: std::collections::HashMap<u64, Option<crate::analysis::NoReturnProof>>,
@@ -432,6 +444,11 @@ struct ElfMetadata {
     /// (see `Image::arm32_elf_core_mode`), read on first use.
     arm32_elf_thumb_only: OnceLock<bool>,
     r5900_elf_flags: Option<u32>,
+    /// The ELF header's `EI_OSABI` byte.
+    os_abi: u8,
+    /// A program header of OpenBSD's own range (`PT_OPENBSD_*`), whose
+    /// images keep `EI_OSABI` 0.
+    openbsd_program_header: bool,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
     cell_isa: Option<CellIsa>,
     cell_code_ranges: Option<Vec<Range<u64>>>,
@@ -766,6 +783,19 @@ struct ElfMetadataRegion {
 }
 
 impl Image {
+    /// Whether the system call numbers of this ELF AArch64 image are read as
+    /// Linux's (the generic table, `include/uapi/asm-generic/unistd.h`):
+    /// its `EI_OSABI` byte is `ELFOSABI_NONE` (System V, which Linux and
+    /// Android images carry) or `ELFOSABI_GNU`, and no program header is of
+    /// OpenBSD's range. A FreeBSD image (`ELFOSABI_FREEBSD`) numbers its
+    /// calls otherwise. Observed metadata; the kernel itself is inferred.
+    pub(crate) fn elf_linux_syscall_numbers(&self) -> bool {
+        self.info.format == "elf"
+            && self.info.architecture == "aarch64"
+            && matches!(self.elf_metadata.os_abi, 0 | 3)
+            && !self.elf_metadata.openbsd_program_header
+    }
+
     /// A PE image with no executable section, entry point or CLI header but
     /// with resources (such as a `.mui` file): there is no code to analyse.
     pub fn resource_only(&self) -> bool {
@@ -827,6 +857,19 @@ impl Image {
     /// here after the work and before recording: the mark is set before a
     /// failed read returns, so a result finished while it is unset was
     /// computed from verified bytes alone. It is never cleared.
+    /// A reader of the paged verified capture this image's own bytes
+    /// (source 0) are read from; `None` for any other input. File offsets
+    /// of [`Self::read_code_evidence`] from source 0 are offsets in it.
+    pub(crate) fn code_capture(&self) -> Option<input::CaptureReader> {
+        if self.macho_slice.is_some() {
+            return None;
+        }
+        self.file
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .capture_reader()
+    }
+
     pub(crate) fn capture_failure(&self) -> Option<String> {
         // Kept with the capture's tables, not behind the input lock: a panic
         // that poisons the lock must not hide the mark.
@@ -835,6 +878,15 @@ impl Image {
 
     /// The callee summaries computed from this image's bytes. Handles that
     /// read one verified capture share them.
+    /// The image's key in the callee summary cache, worked out by `compute`
+    /// the first time this handle is asked.
+    pub(crate) fn callee_summary_key(&self, compute: impl FnOnce() -> u64) -> u64 {
+        *self
+            .function_evidence
+            .callee_summary_key
+            .get_or_init(compute)
+    }
+
     pub(crate) fn callee_summaries(&self) -> &std::sync::Mutex<crate::callee_effects::Cache> {
         &self.function_evidence.tables.callee_summaries
     }
@@ -1205,6 +1257,16 @@ impl Image {
         let file_len = file.len()?;
         let header = xbe::parse(&mut *file, file_len)?;
         xbe::parse_exports(&mut *file, &header).map(Some)
+    }
+
+    /// Whether this is an arm64e.x1 Mach-O image, whose code is decoded with
+    /// the FEAT_CSSC, FEAT_CPA, FEAT_PAuth_LR and FEAT_CMPBR forms of
+    /// `crate::aarch64_ext`. No earlier build analyzed such an image, so every
+    /// graph, plan and text made from one is made under these rules.
+    pub fn is_arm64e_x1(&self) -> bool {
+        self.info
+            .architecture_variant
+            .is_some_and(|variant| variant.is_arm64e_x1())
     }
 
     /// Open one thin Mach-O slice using the parent file as backing storage.
@@ -1727,6 +1789,12 @@ impl Image {
         Ok(())
     }
 
+    /// True for one image of a dyld shared cache, whose direct calls often
+    /// go to code of other images in the cache.
+    pub(crate) fn is_dyld_cache_image(&self) -> bool {
+        self.dyld.is_some()
+    }
+
     /// The cache-aware analysis of a `ZWDYV002` dyld view, when this is one.
     pub(crate) fn dyld_cache_view(&self) -> Option<&Arc<crate::dyld_analysis::CacheAware>> {
         self.dyld.as_ref()?.cache.as_ref()
@@ -1969,7 +2037,9 @@ impl Image {
 
     /// A remembered answer to "does the function at `target` have a return
     /// path, looking `depth` calls deep": `Some(Some(proof))` when a
-    /// traversal found none.
+    /// traversal found none. `depth` is the key of `analysis::proof_key`:
+    /// the depth, with bits above it for every scope of the analysing
+    /// thread that changes the proof graph.
     pub(crate) fn noreturn_proof(
         &self,
         target: u64,
@@ -1983,7 +2053,7 @@ impl Image {
     }
 
     /// Remember an answer. It must be a function of the image, the target
-    /// and the depth alone, so that forgetting it changes nothing.
+    /// and the key alone, so that forgetting it changes nothing.
     pub(crate) fn record_noreturn_proof(
         &self,
         target: u64,
@@ -2000,32 +2070,38 @@ impl Image {
 
     /// A settled answer of the no-return closure for the function at
     /// `target`: `Some(Some(proof))` when it was proved not to return.
+    /// Each slot has its own answers. For Mach-O arm64 the setting is
+    /// whether to examine truncated traversals. For ELF AArch64 it is
+    /// whether system calls can continue.
     pub(crate) fn noreturn_closure_proof(
         &self,
         target: u64,
+        slot: bool,
     ) -> Option<Option<crate::analysis::NoReturnProof>> {
         self.function_evidence
             .noreturn_closure
             .lock()
             .ok()
-            .and_then(|closure| closure.proofs.get(&target).copied())
+            .and_then(|closure| closure[usize::from(slot)].proofs.get(&target).copied())
     }
 
     /// Remember the settled answers of one component of the no-return
     /// closure, and say whether they were taken. Each must be a function of
-    /// the image and its target alone. They are taken together, so that
-    /// another handle sees all the answers of a component or none. A
+    /// the image, its target and `slot` alone. They are taken together, so
+    /// that another handle sees all the answers of a component or none. A
     /// closure that would hold more than its bound of answers closes, and a
     /// closed one takes no more: an answer settled after a search stopped
     /// looking is not such a function.
     pub(crate) fn record_noreturn_closure_proofs(
         &self,
         proofs: &[(u64, Option<crate::analysis::NoReturnProof>)],
+        slot: bool,
     ) -> bool {
         const MAX_PROOFS: usize = 1 << 20;
-        let Ok(mut closure) = self.function_evidence.noreturn_closure.lock() else {
+        let Ok(mut closures) = self.function_evidence.noreturn_closure.lock() else {
             return false;
         };
+        let closure = &mut closures[usize::from(slot)];
         if closure.closed {
             return false;
         }
@@ -2041,21 +2117,20 @@ impl Image {
         true
     }
 
-    /// Stop settling answers of the no-return closure for this image: a
-    /// search reached its bound.
-    pub(crate) fn close_noreturn_closure(&self) {
-        if let Ok(mut closure) = self.function_evidence.noreturn_closure.lock() {
-            closure.closed = true;
+    /// A search reached its bound. Stop settling answers in its slot.
+    pub(crate) fn close_noreturn_closure(&self, slot: bool) {
+        if let Ok(mut closures) = self.function_evidence.noreturn_closure.lock() {
+            closures[usize::from(slot)].closed = true;
         }
     }
 
-    /// Whether the no-return closure of this image settles no more answers.
-    /// A lock that cannot be taken counts as closed.
-    pub(crate) fn noreturn_closure_closed(&self) -> bool {
+    /// Whether this slot settles no more answers. A lock that cannot be
+    /// taken counts as closed.
+    pub(crate) fn noreturn_closure_closed(&self, slot: bool) -> bool {
         self.function_evidence
             .noreturn_closure
             .lock()
-            .map_or(true, |closure| closure.closed)
+            .map_or(true, |closures| closures[usize::from(slot)].closed)
     }
 
     /// Address ranges that hold the image's own linking tables rather than
@@ -2644,6 +2719,62 @@ impl Image {
     /// can seed traversal.
     pub(crate) fn function_symbols(&self, limit: usize) -> Result<FunctionSymbols> {
         self.elf_function_symbols(limit, None)
+    }
+
+    /// The executable addresses a table the loader reads exports to other
+    /// modules, sorted: an ELF image's defined dynamic symbols of global or
+    /// weak binding and default or protected visibility, and a PE image's
+    /// export directory rows that are not forwarders. Other modules may call
+    /// a function at such an address, so the image's own call sites are not
+    /// all of its callers. At most `limit` are read; `None` when the tables
+    /// cannot be read whole within it (no answer is better than one that
+    /// missed an export). Any other format has none.
+    pub(crate) fn exported_entries(&self, limit: usize) -> Option<Vec<u64>> {
+        let mut found = match self.info.format.as_str() {
+            "elf" => self.elf_exported_entries(limit)?,
+            "pe" => {
+                let (image_base, page) = self.pe_discovery_exports(limit).ok()?;
+                if page.status != "complete" || page.next_offset.is_some() {
+                    return None;
+                }
+                page.records
+                    .iter()
+                    .filter_map(|export| image_base.checked_add(u64::from(export.target_rva)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        found.retain(|&address| self.is_executable_address(address));
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
+    }
+
+    fn elf_exported_entries(&self, limit: usize) -> Option<Vec<u64>> {
+        let file = self.file.lock().ok()?;
+        let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded).ok()?;
+        let mut found = Vec::new();
+        for symbol in object.dynamic_symbols() {
+            if !symbol.is_definition()
+                || symbol.is_local()
+                || symbol.scope() != object::SymbolScope::Dynamic
+                || symbol.address() == 0
+            {
+                continue;
+            }
+            if found.len() == limit {
+                return None;
+            }
+            let address = if self.elf_metadata.arm32 {
+                symbol.address() & !1
+            } else {
+                symbol.address()
+            };
+            found.push(address);
+        }
+        (!bounded.budget_refused()).then_some(found)
     }
 
     pub(crate) fn elf_entry_symbol(&self, entry: u64) -> Result<Option<FunctionSymbol>> {
@@ -3383,6 +3514,7 @@ impl Image {
         &self,
         entry: u64,
         typed: bool,
+        order: crate::macho_unwind::RowOrder,
     ) -> std::result::Result<Option<MachoCleanup<'_>>, &str> {
         if self.info.format != "macho"
             || self.info.architecture != "aarch64"
@@ -3392,9 +3524,11 @@ impl Image {
         {
             return Ok(None);
         }
-        let Some(index) = self.function_evidence.macho_cleanup[usize::from(typed)]
+        let slot =
+            usize::from(typed) + 2 * usize::from(order == crate::macho_unwind::RowOrder::Libunwind);
+        let Some(index) = self.function_evidence.macho_cleanup[slot]
             .get_or_init(|| {
-                self.read_macho_cleanup(typed)
+                self.read_macho_cleanup(typed, order)
                     .map_err(|error| format!("{error:#}"))
             })
             .as_ref()
@@ -3412,7 +3546,11 @@ impl Image {
         }))
     }
 
-    fn read_macho_cleanup(&self, typed: bool) -> Result<Option<MachoCleanupIndex>> {
+    fn read_macho_cleanup(
+        &self,
+        typed: bool,
+        order: crate::macho_unwind::RowOrder,
+    ) -> Result<Option<MachoCleanupIndex>> {
         use crate::macho_unwind::{Section, parse};
         let file = self
             .file
@@ -3440,7 +3578,7 @@ impl Image {
                 file_offset: 0,
                 bytes: &[],
             });
-        let owners = parse(base, compact, lsda, typed).map_err(|reason| anyhow!(reason))?;
+        let owners = parse(base, compact, lsda, typed, order).map_err(|reason| anyhow!(reason))?;
         if owners.is_empty() {
             return Ok(None);
         }
@@ -3498,7 +3636,32 @@ impl Image {
 
     /// Original compact-unwind entries that conflict with reclassifying a
     /// discovered ARM64 Mach-O address as inline data.
-    pub(crate) fn macho_unwind_starts_for_inline_data(&self) -> Result<BTreeSet<u64>> {
+    pub(crate) fn macho_unwind_starts_for_inline_data(
+        &self,
+        order: crate::macho_unwind::RowOrder,
+    ) -> Result<BTreeSet<u64>> {
+        self.macho_compact_unwind_starts(|base, compact| {
+            crate::macho_unwind::function_starts(base, compact, order)
+        })
+    }
+
+    /// Function-entry rows of the compact-unwind index of an ARM64 Mach-O
+    /// image, for discovery. The rows are read without the LSDA descriptor
+    /// checks that [`Self::macho_unwind_starts_for_inline_data`] keeps: a
+    /// row starts a function whether or not its descriptor can be matched.
+    pub(crate) fn macho_unwind_function_starts(
+        &self,
+        order: crate::macho_unwind::RowOrder,
+    ) -> Result<BTreeSet<u64>> {
+        self.macho_compact_unwind_starts(|base, compact| {
+            crate::macho_unwind::function_row_starts(base, compact, order)
+        })
+    }
+
+    fn macho_compact_unwind_starts(
+        &self,
+        read: impl FnOnce(u64, crate::macho_unwind::Section<'_>) -> Result<BTreeSet<u64>, &'static str>,
+    ) -> Result<BTreeSet<u64>> {
         if self.info.format != "macho"
             || self.info.architecture != "aarch64"
             || self.fileset_header.is_some()
@@ -3527,8 +3690,7 @@ impl Image {
             &metadata.sections,
             compact.map_err(|reason| anyhow!(reason))?,
         )?;
-        let mut starts = crate::macho_unwind::function_starts(base, compact)
-            .map_err(|reason| anyhow!(reason))?;
+        let mut starts = read(base, compact).map_err(|reason| anyhow!(reason))?;
         let mut code: Vec<_> = metadata
             .sections
             .into_values()
@@ -3617,6 +3779,35 @@ impl Image {
     /// Only rows whose address maps executable file bytes are returned. An
     /// image without the table returns no rows.
     pub(crate) fn pe_guard_cf_functions(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
+        self.read_pe_guard_cf_functions(limit, false)
+    }
+
+    /// [`Self::pe_guard_cf_functions`] reading only the fields of the load
+    /// configuration it needs (sweep v139, PR #54): the first 0x94 bytes of
+    /// the structure, up to the end of `GuardFlags`, and none past the
+    /// structure's own `Size` field (the field reads below check that, as
+    /// they do for the reader above). The reader above takes the section
+    /// data from the structure to the end of its section in one metadata
+    /// read, which a large `.rdata` exceeds (chrome.dll: the table is
+    /// skipped). The data directory's `Size` does not bound the read: the
+    /// loader reads the structure by its own `Size`, and the reader above
+    /// does too. The table itself is read in at most one metadata read of
+    /// rows, the rest counted as truncated, and must lie inside its
+    /// section's file data.
+    pub(crate) fn pe_guard_cf_functions_bounded(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<(u64, u64)>, bool)> {
+        self.read_pe_guard_cf_functions(limit, true)
+    }
+
+    fn read_pe_guard_cf_functions(
+        &self,
+        limit: usize,
+        bounded_fields: bool,
+    ) -> Result<(Vec<(u64, u64)>, bool)> {
+        /// The end of `GuardFlags` in IMAGE_LOAD_CONFIG_DIRECTORY64.
+        const GUARD_FIELDS_END: u32 = 0x94;
         const IMAGE_GUARD_CF_INSTRUMENTED: u32 = 0x100;
         const IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT: u32 = 0x400;
         if self.info.format != "pe" {
@@ -3641,9 +3832,22 @@ impl Image {
         else {
             return Ok((Vec::new(), false));
         };
-        let bytes = sections
-            .pe_data_at(&bounded, config.virtual_address.get(endian))
-            .context("PE load configuration outside section data")?;
+        let config_rva = config.virtual_address.get(endian);
+        let bytes = if bounded_fields {
+            let (offset, available) = sections
+                .pe_file_range_at(config_rva)
+                .context("PE load configuration outside section data")?;
+            bounded
+                .read_bytes_at(
+                    u64::from(offset),
+                    u64::from(available.min(GUARD_FIELDS_END)),
+                )
+                .map_err(|_| anyhow!("PE load configuration outside the file"))?
+        } else {
+            sections
+                .pe_data_at(&bounded, config_rva)
+                .context("PE load configuration outside section data")?
+        };
         let field = |offset: usize, width: usize| -> Option<u64> {
             let declared = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
             if offset + width > declared.min(bytes.len()) {
@@ -3670,18 +3874,26 @@ impl Image {
         }
         let stride = 4 + u64::from(flags >> 28);
         let rows = count.min(limit as u64);
+        let rows = if bounded_fields {
+            rows.min(BoundedObjectRead::MAX_SINGLE_READ / stride)
+        } else {
+            rows
+        };
         let rva = u32::try_from(
             table
                 .checked_sub(image_base)
                 .context("PE guard table precedes the image base")?,
         )?;
-        let (offset, _) = sections
+        let (offset, available) = sections
             .pe_file_range_at(rva)
             .context("PE guard table outside section data")?;
         let length = rows
             .checked_mul(stride)
             .filter(|length| *length <= 64 << 20)
             .context("PE guard table exceeds discovery limits")?;
+        if bounded_fields && length > u64::from(available) {
+            bail!("PE guard table crosses its section's data");
+        }
         let data = bounded
             .read_bytes_at(u64::from(offset), length)
             .map_err(|_| anyhow!("PE guard table outside the file"))?;
@@ -3899,6 +4111,21 @@ impl Image {
         limit: usize,
     ) -> Result<Option<RuntimeStarts>> {
         if !self.pe_x64_large_exception_directory() {
+            return self.runtime_function_starts(limit);
+        }
+        self.runtime_function_rows(limit, RuntimeUnwindRead::FragmentsAnySize)
+    }
+
+    /// [`Self::runtime_function_starts_any_size`] for every PE32+ x64 image,
+    /// whatever its row count (sweep v139, PR #54): a row whose end is not
+    /// after its start, or that starts where such a row does, is left out
+    /// and counted instead of the whole table. Any other image reads its
+    /// rows as `runtime_function_starts` does.
+    pub(crate) fn runtime_function_starts_tolerant(
+        &self,
+        limit: usize,
+    ) -> Result<Option<RuntimeStarts>> {
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
             return self.runtime_function_starts(limit);
         }
         self.runtime_function_rows(limit, RuntimeUnwindRead::FragmentsAnySize)
@@ -4246,8 +4473,8 @@ impl Image {
         })?))
     }
 
-    /// Reads addresses declared by an ELF unwind index. The index does not
-    /// independently verify function boundaries or instruction bytes.
+    /// Reads distinct addresses declared by an ELF unwind index. The index
+    /// does not independently verify function boundaries or instruction bytes.
     pub(crate) fn unwind_function_starts(&self) -> Result<Vec<u64>> {
         let mut addresses: Vec<u64> = self
             .unwind_index_rows()?
@@ -4305,8 +4532,9 @@ impl Image {
         })
     }
 
-    /// The rows of an ELF unwind index: each function start with the address
-    /// of its frame description entry, in address order.
+    /// The rows of an ELF unwind index in nondecreasing start order.
+    /// Identical code folding can give distinct FDEs the same start.
+    /// Keep every row for the handler and overlap checks in unwind_cover.
     pub(crate) fn unwind_index_rows(&self) -> Result<Vec<(u64, u64)>> {
         let header = match self.elf_metadata.unwind_headers.as_slice() {
             [] => return Ok(Vec::new()),
@@ -4422,6 +4650,79 @@ impl Image {
                 }))
             })
             .as_ref()
+    }
+
+    /// What the exception directory of a PE32+ x64 image says about the
+    /// handlers that cover its code: each row's range, and whether its
+    /// `UNWIND_INFO` declares a handler or a chain (see
+    /// [`crate::unwind_fragments::pe_cover`]). Code no row covers is a leaf
+    /// function's, which no handler covers either. `None` for any other
+    /// image, and for a directory that is absent or could not be read in
+    /// full (at most `pe_eh::MAX_DIRECTORY_ROWS` rows). A row whose end is
+    /// not after its start is left out. Read once; only the no-return
+    /// closure of `analysis::settles_pe_noreturn_closure` asks.
+    pub(crate) fn pe_x64_handler_cover(&self) -> Option<&crate::unwind_fragments::PeHandlerCover> {
+        self.function_evidence
+            .pe_x64_handler_cover
+            .get_or_init(|| self.read_pe_x64_handler_cover())
+            .as_ref()
+    }
+
+    fn read_pe_x64_handler_cover(&self) -> Option<crate::unwind_fragments::PeHandlerCover> {
+        const ROW: u64 = 12;
+        if self.info.format != "pe" || self.info.architecture != "x86_64" {
+            return None;
+        }
+        let layout = self.pe64_layout()?;
+        let directory = layout.exception_directory?;
+        let count = directory.end.checked_sub(directory.start)? / ROW;
+        if count == 0 || count > pe_eh::MAX_DIRECTORY_ROWS as u64 {
+            return None;
+        }
+        let length = count * ROW;
+        // The bytes grow with what is read, never with what the headers
+        // claim: a directory that runs past its mapping fails at its end.
+        let mut bytes = Vec::new();
+        while (bytes.len() as u64) < length {
+            let at = directory.start.checked_add(bytes.len() as u64)?;
+            let want = usize::try_from(length - bytes.len() as u64)
+                .ok()?
+                .min(MAX_MAPPED_BYTE_READ);
+            let read = self.read_mapped_prefix(at, want).ok()?;
+            if read.bytes.is_empty() {
+                return None;
+            }
+            bytes.extend_from_slice(&read.bytes);
+        }
+        let base = layout.image_base;
+        let mut rows = Vec::new();
+        // Rows may share their unwind information (an alias or a leaf
+        // template): each header is read once.
+        let mut headers = std::collections::HashMap::new();
+        for row in bytes.chunks_exact(ROW as usize) {
+            let field =
+                |at: usize| u32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
+            let (begin, end, unwind) = (field(0), field(4), field(8));
+            if end <= begin {
+                continue;
+            }
+            let header = (unwind != 0 && unwind % 2 == 0)
+                .then(|| {
+                    *headers.entry(unwind).or_insert_with(|| {
+                        let address = base.checked_add(u64::from(unwind))?;
+                        self.read_mapped_prefix(address, 1)
+                            .ok()
+                            .and_then(|read| read.bytes.first().copied())
+                    })
+                })
+                .flatten();
+            rows.push((
+                base.checked_add(u64::from(begin))?,
+                base.checked_add(u64::from(end))?,
+                header,
+            ));
+        }
+        Some(crate::unwind_fragments::pe_cover(&rows))
     }
 
     /// Returns DT_PLTGOT when an ELF64 dynamic table also describes a valid
@@ -4976,6 +5277,7 @@ impl Image {
             start..stop,
             Some(&fixups),
             true,
+            false,
         )?;
         let bytes = bounded
             .read_bytes_at(start, size)
@@ -5054,6 +5356,12 @@ impl Image {
         let logical_offset = offset
             .checked_sub(file_base)
             .context("Mach-O table precedes slice")?;
+        // Only the dispatch reads of a Mach-O arm64 analysis under
+        // `AnalysisProfile::Current` itself (sweeps from v178,
+        // one-function commands) accept dyld's own image.
+        let dylinker = use_fixups
+            && crate::analysis::callee_keeps::setting()
+                .is_some_and(|setting| setting.dylinker_tables);
         verify_macho_static_table(
             &bounded,
             segment,
@@ -5061,6 +5369,7 @@ impl Image {
             logical_offset..file_end - file_base,
             fixups.as_deref(),
             false,
+            dylinker,
         )?;
         let bytes = bounded
             .read_bytes_at(logical_offset, size)
@@ -5081,9 +5390,20 @@ impl Image {
         if self.info.format != "macho" || self.fileset_header.is_some() || self.dyld.is_some() {
             return None;
         }
-        self.function_evidence
-            .macho_fixups
+        let cache = if self.macho_slice.is_some() {
+            &self.function_evidence.macho_slice_fixups
+        } else {
+            &self.function_evidence.macho_fixups
+        };
+        cache
             .get_or_init(|| {
+                if let Some(capture) = self.code_capture() {
+                    let read = |offset, bytes: &mut [u8]| -> Result<()> {
+                        capture.read_exact_at(offset, bytes)?;
+                        Ok(())
+                    };
+                    return Some(Arc::new(crate::macho_fixups::decode(&read, capture.len())));
+                }
                 let (base, len) = match &self.macho_slice {
                     Some(slice) => (slice.start, slice.end - slice.start),
                     None => (0, self.source_size(0).ok()?),
@@ -5630,6 +5950,18 @@ impl Image {
         })
     }
 
+    /// Buffer positional reads while analyzing a stored Mach-O.
+    /// Fixups and names scan many adjacent slots in the same backing file.
+    pub(crate) fn buffer_stored_macho_reads(&mut self) {
+        if self.info.format == "macho"
+            && self.dyld.is_none()
+            && self.fileset_header.is_none()
+            && let Ok(file) = self.file.get_mut()
+        {
+            file.buffer_positional_reads(self.macho_slice.as_ref());
+        }
+    }
+
     fn read_source(&self, source_index: u32, offset: u64, bytes: &mut [u8]) -> Result<()> {
         if let Some(slice) = &self.macho_slice
             && (offset < slice.start
@@ -6100,6 +6432,7 @@ fn verify_macho_static_table(
     file_table: Range<u64>,
     fixups: Option<&crate::macho_fixups::FixupTable>,
     read_only_after_fixups: bool,
+    dylinker: bool,
 ) -> Result<()> {
     use macho::*;
     let endian = object::LittleEndian;
@@ -6110,7 +6443,14 @@ fn verify_macho_static_table(
     let header = MachHeader64::parse(data, 0)?;
     if header.endian()? != endian
         || header.cputype(endian) != CPU_TYPE_ARM64
-        || !matches!(header.filetype(endian), MH_EXECUTE | MH_DYLIB)
+        || !(matches!(header.filetype(endian), MH_EXECUTE | MH_DYLIB)
+            // A dynamic linker's dispatch read (`dylinker`): its table
+            // lies in a segment without write protection whose bytes the
+            // decoded fixups prove dyld does not write, as for any image.
+            || (dylinker
+                && header.filetype(endian) == MH_DYLINKER
+                && fixups.is_some()
+                && !read_only_after_fixups))
         || header.flags(endian).contains(MH_DYLIB_IN_CACHE)
     {
         bail!("static table reads require a linked little-endian AArch64 Mach-O image");
@@ -9079,24 +9419,33 @@ impl std::error::Error for UnsupportedMachoArchitecture {}
 /// The CPU subtype ID (the low 24 bits of `cpusubtype`) of the arm64e.x1
 /// slices of macOS 27 universal binaries, whose full `cpusubtype` is
 /// 0x8000000c (the versioned pointer-authentication ABI flag and ID 12).
-pub const CPU_SUBTYPE_ARM64E_X1_ID: u32 = 12;
+pub const CPU_SUBTYPE_ARM64E_X1_ID: u32 = crate::macho_fixups::CPU_SUBTYPE_ARM64E_X1;
+
+/// Whether a Mach-O CPU type and subtype name an arm64e.x1 slice.
+pub fn is_arm64e_x1_subtype(cpu_type: u32, cpu_subtype: u32) -> bool {
+    cpu_type == macho::CPU_TYPE_ARM64.0 && cpu_subtype & 0x00ff_ffff == CPU_SUBTYPE_ARM64E_X1_ID
+}
 
 /// Why a Mach-O CPU type and subtype is not analyzed, or `None` when it
-/// may be. arm64e.x1 is refused: <mach/machine.h> as zword models it
-/// defines arm64e as subtype ID 2 and nothing for ID 12, and no x1 header,
-/// load command, chained-fixup or pointer-authentication format has been
-/// checked against a sample, so analyzing it with the arm64 or arm64e
-/// rules would claim more than is verified.
-pub fn unsupported_macho_subtype(cpu_type: u32, cpu_subtype: u32) -> Option<String> {
-    (cpu_type == macho::CPU_TYPE_ARM64.0 && cpu_subtype & 0x00ff_ffff == CPU_SUBTYPE_ARM64E_X1_ID)
-        .then(|| {
-            format!(
-                "arm64e.x1 (cpu_subtype {cpu_subtype:#x}, the macOS 27 / iOS 27 \
-                 pointer-authentication ABI) is not supported yet: its fixup and \
-                 pointer-authentication formats have not been checked against arm64e, so its \
-                 code is not analyzed"
-            )
-        })
+/// may be. Every subtype zword recognizes is analyzed: arm64e.x1 is read
+/// with the arm64e rules, since its header, load commands, chained-fixup
+/// formats and pointer-authentication data match the arm64e slice of the
+/// same binary (`macho_fixups::CPU_SUBTYPE_ARM64E_X1`), and its code with
+/// the instructions of `crate::aarch64_ext` decoded.
+pub fn unsupported_macho_subtype(_cpu_type: u32, _cpu_subtype: u32) -> Option<String> {
+    None
+}
+
+/// The refusal sweep profiles before v147 seal for an arm64e.x1 input, word
+/// for word as the builds that refused every x1 slice wrote it, so a plan
+/// made under such a profile keeps its unsupported state.
+pub fn legacy_arm64e_x1_refusal(cpu_subtype: u32) -> String {
+    format!(
+        "arm64e.x1 (cpu_subtype {cpu_subtype:#x}, the macOS 27 / iOS 27 \
+         pointer-authentication ABI) is not supported yet: its fixup and \
+         pointer-authentication formats have not been checked against arm64e, so its \
+         code is not analyzed"
+    )
 }
 
 /// The message of an [`UnsupportedObject`] error.
@@ -10199,6 +10548,7 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             && section_offset == 0,
         arm32,
         r5900_elf_flags: r5900.then(|| u32::from_le_bytes(header[36..40].try_into().unwrap())),
+        os_abi: header[7],
         cell_isa,
         ..ElfMetadata::default()
     };
@@ -10231,6 +10581,8 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
             _ => None,
         };
         elf_metadata.has_interpreter |= type_ == elf::PT_INTERP.0;
+        // PT_OPENBSD_MUTABLE (0x65a3dbe5) to PT_OPENBSD_BOOTDATA (0x65a41be6).
+        elf_metadata.openbsd_program_header |= (0x65a3_dbe5..=0x65a4_1be6).contains(&type_);
         if let Some(regions) = regions {
             regions.push(ElfMetadataRegion {
                 address,
@@ -10548,6 +10900,72 @@ fn u64_at(data: &[u8], offset: usize, endian: u8) -> Result<u64> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A PE32+ x64 image whose `.rdata` holds a load configuration with a
+    /// one-row control-flow guard table, `.rdata` being `rdata_size` bytes
+    /// of file data; the data directory gives `directory_size` and the
+    /// structure's own `Size` field `structure_size` (PR #54's fixture).
+    fn guard_image(rdata_size: u32, directory_size: u32, structure_size: u32) -> Result<Image> {
+        let mut bytes = crate::strings::fixtures::pe64();
+        bytes.resize(0x400 + rdata_size as usize, 0);
+        for (offset, value) in [
+            (0x98 + 56, 0x2000 + rdata_size), // SizeOfImage
+            (0x188 + 40 + 8, rdata_size),     // .rdata VirtualSize
+            (0x188 + 40 + 16, rdata_size),    // .rdata SizeOfRawData
+            (0x98 + 112 + 10 * 8, 0x2000),    // load configuration RVA
+            (0x98 + 112 + 10 * 8 + 4, directory_size),
+            (0x400, structure_size), // the structure's Size
+            (0x400 + 0x90, 0x500),   // GuardFlags: instrumented, table present
+            (0x500, 0x1000),         // the one CFG target: .text
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        // GuardCFFunctionTable (RVA 0x2100, file 0x500) and its count.
+        bytes[0x480..0x488].copy_from_slice(&0x1_4000_2100_u64.to_le_bytes());
+        bytes[0x488..0x490].copy_from_slice(&1_u64.to_le_bytes());
+        Image::open_snapshot_bytes(Path::new("guard.dll"), bytes.into())
+    }
+
+    /// PR #54: in a `.rdata` larger than one metadata read the reader
+    /// before refuses the load configuration, which it reads to the end of
+    /// the section; the bounded reader reads its first 0x94 bytes only.
+    #[test]
+    fn pe_guard_table_in_a_large_section_reads_only_the_fields_it_needs() -> Result<()> {
+        let image = guard_image(0x80_1000, 0x94, 0x94)?;
+        assert!(image.pe_guard_cf_functions(1).is_err());
+        assert_eq!(
+            image.pe_guard_cf_functions_bounded(1)?,
+            (vec![(0x1_4000_1000, 0x500)], false)
+        );
+        Ok(())
+    }
+
+    /// The bounded read goes by the structure's own `Size`, as the reader
+    /// before it and the loader do, not by the data directory's: a directory
+    /// that gives fewer bytes than `GuardFlags` needs still finds the table,
+    /// and a structure whose `Size` ends before `GuardFlags` has none.
+    #[test]
+    fn the_bounded_guard_read_goes_by_the_structures_own_size() -> Result<()> {
+        for rdata in [0x1000, 0x80_1000] {
+            let image = guard_image(rdata, 0x40, 0x94)?;
+            assert_eq!(
+                image.pe_guard_cf_functions_bounded(1)?,
+                (vec![(0x1_4000_1000, 0x500)], false),
+                "{rdata:#x}"
+            );
+            let image = guard_image(rdata, 0x94, 0x90)?;
+            assert_eq!(image.pe_guard_cf_functions_bounded(1)?, (Vec::new(), false));
+        }
+        // In a small section both readers agree.
+        for (directory, structure) in [(0x40, 0x94), (0x94, 0x94), (0x94, 0x90)] {
+            let image = guard_image(0x1000, directory, structure)?;
+            assert_eq!(
+                image.pe_guard_cf_functions(1)?,
+                image.pe_guard_cf_functions_bounded(1)?
+            );
+        }
+        Ok(())
+    }
 
     const CORTEX_M: &[u8] = include_bytes!("../tests/fixtures/arm32_modes/cortex-m.elf");
     const CORTEX_A: &[u8] = include_bytes!("../tests/fixtures/arm32_modes/cortex-a.elf");
@@ -10935,6 +11353,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn macho_fixups_are_shared_by_readers_of_one_verified_capture() -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/macho_fixups/lld-arm64-chained.dylib");
+        let bytes = std::fs::read(&path)?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let capture =
+            || input::PagedSnapshot::capture(File::open(&path)?, bytes.len() as u64, &digest, 4);
+        let first = Image::open_paged_snapshot(&path, capture()?)?;
+        let reopened = first.owned_snapshot().context("missing capture")?.open()?;
+        let other = Image::open_paged_snapshot(&path, capture()?)?;
+        let fixups = first.macho_fixups().context("missing fixups")?;
+
+        assert!(!fixups.fixups.is_empty());
+        assert!(Arc::ptr_eq(&fixups, &reopened.macho_fixups().unwrap()));
+        assert!(!Arc::ptr_eq(&fixups, &other.macho_fixups().unwrap()));
+        Ok(())
     }
 
     #[test]

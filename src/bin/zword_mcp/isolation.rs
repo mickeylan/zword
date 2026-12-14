@@ -290,7 +290,13 @@ pub(crate) fn start_pool(cli: &Cli, state: &Arc<State>, bootstrap: bool) -> Resu
     Ok(())
 }
 
-const IN_PROCESS: &[&str] = &["list_store", "discover_tools"];
+const IN_PROCESS: &[&str] = &[
+    "list_store",
+    "discover_tools",
+    "session_info",
+    "show_in_gui",
+    "set_session_focus",
+];
 const ATTACHED: &[&str] = &["sweep_job_status", "cancel_sweep", "dex_sweep_progress"];
 const STICKY: &[&str] = &["start_sweep", "run_dex_sweep_slice"];
 const LONG: &[&str] = &[
@@ -395,16 +401,21 @@ fn routing(
 pub(crate) async fn forward(
     request: &CallToolRequestParams,
     context: &RequestContext<RoleServer>,
+    local_client_id: Option<u64>,
+    use_compact_gateway: bool,
 ) -> Option<CallToolResponse> {
     let (pool, hooks) = POOL.get()?;
     let (class, route) = routing(&request.name, request.arguments.as_ref(), *hooks)?;
-    // HTTP sessions are separate clients; stdio has one.
-    let client = context
-        .extensions
-        .get::<axum::http::request::Parts>()
-        .and_then(|parts| parts.headers.get("mcp-session-id"))
-        .and_then(|value| value.to_str().ok())
-        .map_or_else(|| "stdio".to_owned(), |session| format!("http:{session}"));
+    let client = if let Some(id) = local_client_id {
+        format!("local:{id}")
+    } else {
+        context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.headers.get("mcp-session-id"))
+            .and_then(|value| value.to_str().ok())
+            .map_or_else(|| "stdio".to_owned(), |session| format!("http:{session}"))
+    };
     // A compact session's invoke_tool names the tool that runs, and its
     // arguments name the input.
     let subject = matches!(request.name.as_ref(), "invoke_tool" | "invoke_read_tool")
@@ -418,16 +429,20 @@ pub(crate) async fn forward(
             Some((name, inner))
         })
         .flatten();
-    let outcome = pool
-        .call(Call {
-            client,
-            tool: request.name.to_string(),
-            arguments: request.arguments.clone(),
-            subject,
-            class,
-            route,
-        })
-        .await;
+    let call = Call {
+        client,
+        tool: request.name.to_string(),
+        arguments: request.arguments.clone(),
+        subject,
+        class,
+        route,
+    };
+    let call = if use_compact_gateway && call.subject.is_none() {
+        via_compact_gateway(call, "invoke_tool")
+    } else {
+        call
+    };
+    let outcome = pool.call(call).await;
     Some(CallToolResponse::Complete(match outcome {
         Outcome::Reply(value) => serde_json::from_value(value).unwrap_or_else(|error| {
             CallToolResult::structured_error(json!({
@@ -440,6 +455,48 @@ pub(crate) async fn forward(
         Outcome::Failed(value) => CallToolResult::structured_error(value),
         Outcome::Busy => busy(),
     }))
+}
+
+fn via_compact_gateway(mut call: Call, gateway: &str) -> Call {
+    let tool = std::mem::replace(&mut call.tool, gateway.to_owned());
+    let arguments = call.arguments.take();
+    let inner = json!({
+        "name": tool,
+        "arguments": arguments.as_ref().cloned().unwrap_or_default(),
+    });
+    call.arguments = inner.as_object().cloned();
+    call.subject = Some((tool, arguments));
+    call
+}
+
+/// Snapshot a sweep owned by an isolated worker. The binary ID selects
+/// the existing sticky worker, just as sweep_job_status does for a client.
+pub(super) async fn local_sweep_status(
+    binary_id: &str,
+    sweep_id: &str,
+    compact_worker: bool,
+) -> Option<CallToolResult> {
+    let (pool, _) = POOL.get()?;
+    let arguments = json!({"binary_id": binary_id, "sweep_id": sweep_id});
+    let call = Call {
+        client: "local-session-progress".to_owned(),
+        tool: "sweep_job_status".to_owned(),
+        arguments: arguments.as_object().cloned(),
+        subject: None,
+        class: Class::Read,
+        route: Route::Attached,
+    };
+    let call = if compact_worker {
+        via_compact_gateway(call, "invoke_read_tool")
+    } else {
+        call
+    };
+    let outcome = pool.call(call).await;
+    match outcome {
+        Outcome::Reply(value) => serde_json::from_value(value).ok(),
+        Outcome::Failed(value) => Some(CallToolResult::structured_error(value)),
+        Outcome::Busy => None,
+    }
 }
 
 /// Worker mode: serve the parent's calls with this process's tools.

@@ -126,3 +126,44 @@ fn write_seed_corpus() {
         eprintln!("{name}: {written} seed(s)");
     }
 }
+
+/// The whole-file IDA seeds reach function, name and type decoding, stored
+/// and zlib-compressed, so the fuzzer starts past the header checks.
+#[test]
+fn i64_file_seeds_decode_functions_names_and_types() {
+    let family = zword_fuzz::common::checks::family_named("i64_file");
+    let scratch = zword_fuzz::common::Scratch::new("i64-file-seeds");
+    for seed in (family.seeds)() {
+        let path = scratch.file(&seed.name, &seed.bytes);
+        let query = |section| zword::i64::query(&path, section, 0, 256).unwrap();
+        assert_eq!(query("flags")["total"], 16, "{}", seed.name);
+        if seed.name == "no_til" {
+            assert_eq!(query("types")["availability"], "no_til_section");
+            continue;
+        }
+        let functions = query("functions");
+        assert_eq!(functions["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(functions["rows"][0]["name"], "entry");
+        assert_eq!(functions["rows"][0]["end"], "0x1008");
+        assert!(functions.get("partial").is_none(), "{functions}");
+        let names = query("names");
+        assert_eq!(names["rows"][1]["name"], "label");
+        let types = query("types");
+        let declarations: Vec<_> = types["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["declaration"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            declarations,
+            [
+                "typedef uint64_t Word;",
+                "struct Pair {\n    int a;\n    Word b;\n};",
+                "typedef struct Pair *PairPtr;",
+            ],
+            "{}",
+            seed.name
+        );
+    }
+}

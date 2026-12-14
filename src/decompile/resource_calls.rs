@@ -1053,6 +1053,11 @@ fn hidden(ch: char) -> bool {
         )
 }
 
+/// [`hidden`] for other renderers of untrusted names and literals.
+pub(crate) fn is_hidden_or_control(ch: char) -> bool {
+    hidden(ch)
+}
+
 /// Resource text as a quoted, escaped literal inside a C comment: quotes,
 /// backslashes, controls and invisible characters escaped, `*/` and `/*`
 /// broken so the comment cannot end or nest early, at most

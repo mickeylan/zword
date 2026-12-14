@@ -28,7 +28,7 @@ const CALL: &[u8] = &[0xe8, 0x00, 0x10, 0x00, 0x00];
 /// A graph of `format` and `architecture`: blocks of instruction bytes laid
 /// out one after another from `entry`, each with the indexes of its
 /// successor blocks.
-fn graph(
+pub(super) fn graph(
     format: &str,
     architecture: &str,
     entry: u64,

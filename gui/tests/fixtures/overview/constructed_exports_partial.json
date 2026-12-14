@@ -1,0 +1,131 @@
+{
+  "address_kind": "virtual_address",
+  "architecture": "aarch64",
+  "binary_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "file_offset_base": "binary",
+  "format": "macho",
+  "next_offset": null,
+  "not_read": [],
+  "offset": 0,
+  "status": "partial",
+  "symbols": [
+    {
+      "address": null,
+      "binding": "global",
+      "flags": [
+        "reexport"
+      ],
+      "index": 0,
+      "kind": "reexport",
+      "name": "_strlen",
+      "reexport": {
+        "imported_name": "_platform_strlen",
+        "library": "/usr/lib/libSystem.B.dylib",
+        "library_ordinal": 1
+      },
+      "role": "export",
+      "sources": [
+        {
+          "entry_file_offset": 16210,
+          "export_flags": 8,
+          "index": 0,
+          "library": "/usr/lib/libSystem.B.dylib",
+          "library_ordinal": 1,
+          "table": "export_trie"
+        }
+      ],
+      "table": "export_trie"
+    },
+    {
+      "address": "0x4000",
+      "binding": "global",
+      "flags": [
+        "stub_and_resolver",
+        "weak_definition"
+      ],
+      "index": 1,
+      "kind": "stub_and_resolver",
+      "name": "_fast_copy",
+      "resolver_address": "0x4100",
+      "role": "export",
+      "sources": [
+        {
+          "address": "0x4000",
+          "entry_file_offset": 16220,
+          "export_flags": 20,
+          "index": 1,
+          "table": "export_trie",
+          "weak": true
+        }
+      ],
+      "table": "export_trie"
+    },
+    {
+      "absolute_value": 7,
+      "address": null,
+      "binding": "global",
+      "flags": [
+        "absolute"
+      ],
+      "index": 2,
+      "kind": "absolute",
+      "name": "_version",
+      "role": "export",
+      "sources": [
+        {
+          "entry_file_offset": 16230,
+          "export_flags": 2,
+          "index": 2,
+          "table": "export_trie"
+        }
+      ],
+      "table": "export_trie"
+    },
+    {
+      "address": "0x4200",
+      "binding": "global",
+      "entry_file_offset": 16400,
+      "index": 4,
+      "issues": [
+        "not_in_export_trie"
+      ],
+      "kind": "section_defined",
+      "name": "_old",
+      "role": "export",
+      "section": "__TEXT,__text",
+      "sources": [
+        {
+          "entry_file_offset": 16400,
+          "index": 4,
+          "table": "symtab"
+        }
+      ],
+      "table": "symtab"
+    }
+  ],
+  "tables": [
+    {
+      "entries": 6,
+      "entry_size": 16,
+      "file_offset": 16384,
+      "state": "present",
+      "table": "symtab"
+    },
+    {
+      "entries": 5,
+      "state": "present",
+      "table": "dysymtab"
+    },
+    {
+      "entries": 3,
+      "file_offset": 16200,
+      "state": "partial",
+      "table": "export_trie"
+    }
+  ],
+  "total": 4,
+  "view": "exports",
+  "warnings": [
+    "export trie: node at 0x3f48 runs past the trie (truncated)"
+  ]
+}

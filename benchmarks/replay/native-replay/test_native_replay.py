@@ -853,6 +853,28 @@ class DialectFairness(unittest.TestCase):
         unit = T.zword_unit(marked, L.ABI_MS, lambda n: "fn:0x2000", set())
         self.assertIn("sub_2000(rcx, rsp - 0x18, 7)", unit.source)
 
+    def test_system_v_xmm_arguments_are_not_passed_to_the_recorder(self):
+        # zword shows a System V call's XMM arguments after its integer ones
+        # (`/*double*/ v`, `/*xmm0*/ v`, uncertain or not). The recorder sees
+        # the integer argument registers only, so they are not passed: the
+        # call compares its integer arguments, as it did before they were
+        # shown. A return's `/*double*/` and a Microsoft x64 XMM argument,
+        # which takes its position's place, are left as they were.
+        text = ["uint64_t sub_1000(uint64_t rdi, uint128_t xmm0) {",
+                "    sub_2000(rdi, /*double*/ *(uint64_t*)0x2c8, /*?*/ /*xmm0*/ xmm0);",
+                "    return /*double*/ (uint64_t)rdi;",
+                "}"]
+        unit = T.zword_unit(text, L.ABI_SYSV, lambda n: "fn:0x2000", set())
+        self.assertIn("sub_2000(rdi)", unit.source)
+        self.assertNotIn(T.VECTOR, unit.source)
+        self.assertNotIn("0x2c8", unit.source)
+        self.assertTrue(any("XMM arguments" in note for note in unit.notes))
+        ms = ["uint64_t sub_1000(uint64_t rcx) {",
+              "    sub_2000(rcx, /*xmm1*/ rcx);",
+              "}"]
+        unit = T.zword_unit(ms, L.ABI_MS, lambda n: "fn:0x2000", set())
+        self.assertIn("sub_2000(rcx, rcx)", unit.source)
+
     def test_a_further_call_result_is_what_the_recorder_left_for_either_tool(self):
         # A recorded callee sets only the first result register; every other
         # register keeps what the caller put there. zword's `&x1=v4` (Go's
@@ -1196,6 +1218,123 @@ int main(int argc, char **argv) {
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+@unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+class ZwordHeaderWideOperands(unittest.TestCase):
+    """The x86 one-operand multiplies and divides (MUL, IMUL, DIV, IDIV) as
+    zword prints them from the explicit-operands layer (issue #15):
+    `__x86_wide_multiply_bits<N>[_signed](rax=<value>, src=<operand>)` and
+    `__x86_divide_bits<N>[_signed](rax=<value>, rdx=<value>, src=<operand>)`.
+    The operand is `src` even where it is RAX or RDX itself, which the text
+    before named only as one of the registers the instruction reads. Every
+    expected value is worked by hand from the Intel SDM (MUL, IMUL, DIV,
+    IDIV: Operation)."""
+
+    PROGRAM = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\n", reason); exit(3); }
+#define MUL(name, a, m) zw_effect(name, (zw_state){.rax = (zr_u64)(a), .src = (zr_u64)(m), \
+                                                  .set = ZW_HAS(rax) | ZW_HAS(src)})
+#define DIV(name, a, d, v) zw_effect(name, (zw_state){.rax = (zr_u64)(a), .rdx = (zr_u64)(d), \
+                                                     .src = (zr_u64)(v), \
+                                                     .set = ZW_HAS(rax) | ZW_HAS(rdx) | ZW_HAS(src)})
+static void show(zw_state o) { printf("%llx/%llx ", (unsigned long long)o.rax, (unsigned long long)o.rdx); }
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        /* The text before the layer: every register the instruction reads. */
+        if (argv[1][0] == 'r')   /* mul rdx, or mul qword ptr [rdx]: the same text */
+            show(zw_effect("x86_wide_multiply_bits64", (zw_state){.rax = 0, .rdx = 0x204081022000000ULL,
+                                                                  .set = ZW_HAS(rax) | ZW_HAS(rdx)}));
+        else if (argv[1][0] == 'c')   /* mul rcx */
+            show(zw_effect("x86_wide_multiply_bits64", (zw_state){.rax = 3, .rcx = 5,
+                                                                  .set = ZW_HAS(rax) | ZW_HAS(rcx)}));
+        else   /* a divide without its dividend's high half */
+            show(zw_effect("x86_divide_bits64", (zw_state){.rax = 10, .src = 2,
+                                                           .set = ZW_HAS(rax) | ZW_HAS(src)}));
+        printf("\n");
+        return 0;
+    }
+    /* mov eax, edx; mov rdx, 0x204081022000000; mul rdx (the report's case, y = 0 and y = 0x100) */
+    show(MUL("x86_wide_multiply_bits64", 0, 0x204081022000000ULL));
+    show(MUL("x86_wide_multiply_bits64", 0x100, 0x204081022000000ULL));
+    /* mul rax: RAX squared */
+    show(MUL("x86_wide_multiply_bits64", 0xffffffffffffffffULL, 0xffffffffffffffffULL));
+    /* imul rdx with RAX = -3 and RDX = 5 */
+    show(MUL("x86_wide_multiply_bits64_signed", -3LL, 5));
+    /* mul edx: 32-bit halves, EAX = 0xffffffff, EDX = 2 */
+    show(MUL("x86_wide_multiply_bits32", 0xffffffffULL, 2));
+    /* div rax with RDX = 0: RAX / RAX */
+    show(DIV("x86_divide_bits64", 10, 0, 10));
+    /* idiv rdx with RDX = -1 and RAX = -16: RDX:RAX = -16, divided by -1 */
+    show(DIV("x86_divide_bits64_signed", -16LL, -1LL, -1LL));
+    /* div ecx: EDX:EAX = 0x1_00000005 by 3 */
+    show(DIV("x86_divide_bits32", 5, 1, 3));
+    printf("\n");
+    return 0;
+}
+"""
+
+    def test_the_operand_is_src_whatever_register_it_is(self):
+        tmp = Path(tempfile.mkdtemp(prefix="zword-wide-operand-test-"))
+        try:
+            (tmp / "t.c").write_text(self.PROGRAM)
+            repo = HERE.parents[2]
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-I", str(repo / "include"), "-I", str(HERE / "harness"),
+                            str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+            out = subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(out.stdout.split(), [
+                "0/0",                                    # 0 * m: the report's high half, 0
+                "408102200000000/2",                      # 0x100 * 0x204081022000000 = 0x2_0408102200000000
+                "1/fffffffffffffffe",                     # (2^64 - 1)^2 = 2^128 - 2^65 + 1
+                "fffffffffffffff1/ffffffffffffffff",      # -3 * 5 = -15
+                "fffffffe/1",                             # 0xffffffff * 2 = 0x1_fffffffe
+                "1/0",                                    # 10 / 10
+                "10/0",                                   # -16 / -1 = 16, remainder 0
+                "55555557/0",                             # 0x100000005 / 3 = 0x55555557, remainder 0
+            ])
+            # The text before the layer is read as it was: the one register
+            # besides RAX and RDX (`mul rcx`); `rax=..., rdx=...` is `mul rdx`
+            # or `mul qword ptr [rdx]`, which it does not tell apart, and
+            # stops. A divide needs RDX, the high half of its dividend.
+            for arg, expected in (("c", ["f/0"]), ):
+                out = subprocess.run([str(tmp / "t"), arg], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.split(), expected)
+            for arg, reason in (("r", "stop effect operand is not one register"),
+                                ("d", "stop effect input is not in the text")):
+                out = subprocess.run([str(tmp / "t"), arg], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 3, arg + out.stdout)
+                self.assertIn(reason, out.stdout, arg)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ZwordWideOperandTranslation(unittest.TestCase):
+    """The operand of a wide multiply or divide reaches the helper as `src`,
+    a memory operand as the memory read the text prints (issue #15)."""
+
+    def test_src_is_passed_as_the_state_field(self):
+        lines = ["uint64_t sub_1000(uint64_t rcx, uint64_t rdx) {",
+                 "    uint64_t v1, v2;",
+                 "    __x86_wide_multiply_bits64__rax__rdx(rax=(uint64_t)rdx, src=0x204081022000000, &v1, &v2);",
+                 "    uint64_t v3 = __x86_divide_bits64(rax=rcx, rdx=0, src=*(uint64_t*)(rdx + 8)).rax;",
+                 "    return v1 + v2 + v3;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_MS, lambda n: "unresolved:" + n, set())
+        spaced = " ".join(unit.source.split())
+        self.assertIn('zw_effect("x86_wide_multiply_bits64", (zw_state){.rax = (zr_u64)((uint64_t)rdx),'
+                      ' .src = (zr_u64)(0x204081022000000), .set = ZW_HAS(rax) | ZW_HAS(src)})', spaced)
+        self.assertIn("v1 = zw_o_.rax; v2 = zw_o_.rdx;", spaced)
+        self.assertIn('zw_effect("x86_divide_bits64", (zw_state){.rax = (zr_u64)(rcx), .rdx = (zr_u64)(0),'
+                      ' .src = (zr_u64)(*(uint64_t*)(rdx + 8)), .set = ZW_HAS(rax) | ZW_HAS(rdx) | ZW_HAS(src)})',
+                      spaced)
+        self.assertEqual(unit.callees, {})
+
+
 class ZwordBitCountTranslation(unittest.TestCase):
     """The source of a bit count reaches the helper as `src`, a memory
     source as the memory read the text prints."""
@@ -1213,6 +1352,70 @@ class ZwordBitCountTranslation(unittest.TestCase):
         self.assertIn('zw_effect("x86_bit_count_trailing_zeros_bits16", (zw_state){.src = (zr_u64)((uint16_t)rdx),'
                       ' .rdx = (zr_u64)(rdx), .set = ZW_HAS(src) | ZW_HAS(rdx)}).rdx', spaced)
         self.assertEqual(unit.callees, {})
+
+
+class ZwordVectorSaveTranslation(unittest.TestCase):
+    """The System V x86-64 variadic prologue's save of xmm0..xmm7 under its
+    `al` test, one statement from the source-expressions layer on, reaches
+    the header's helper with its area and condition; it calls nothing."""
+
+    def test_the_save_is_the_header_helper(self):
+        lines = ["void sub_1000(uint64_t rdi) {",
+                 "    uint8_t buf_b8[0xb0];",
+                 "    __x86_save_vector_arguments(buf_b8 + 0x30, (uint8_t)rax != 0);",
+                 "    *(uint64_t*)0x2000 = rdi;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set())
+        self.assertIn("#define __x86_save_vector_arguments(a, c) "
+                      "zw_save_vector_arguments((zw_u128)(uintptr_t)(a), (c))", unit.source)
+        self.assertIn("__x86_save_vector_arguments(buf_b8 + 0x30, (uint8_t)rax != 0);", unit.source)
+        self.assertEqual(unit.callees, {})
+
+
+@unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+class ZwordHeaderVectorSave(unittest.TestCase):
+    """zw_save_vector_arguments stores xmm0..xmm7 as they were at entry, 16
+    bytes each and in order, exactly when its condition holds."""
+
+    PROGRAM = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\n", reason); exit(3); }
+int main(void) {
+    unsigned char area[0x90];
+    uint128_t *xmm[8] = {&xmm0, &xmm1, &xmm2, &xmm3, &xmm4, &xmm5, &xmm6, &xmm7};
+    for (int i = 0; i < 8; i++) *xmm[i] = ((uint128_t)(0x1111111111111111ULL * (i + 1)) << 64) | (unsigned)i;
+    for (int i = 0; i < 0x90; i++) area[i] = 0xee;
+    zw_save_vector_arguments((zw_u128)(uintptr_t)(area + 8), 0);
+    int untouched = 1;
+    for (int i = 0; i < 0x90; i++) untouched &= area[i] == 0xee;
+    zw_save_vector_arguments((zw_u128)(uintptr_t)(area + 8), 1);
+    int saved = area[7] == 0xee && area[0x88] == 0xee;
+    for (int i = 0; i < 8; i++) {
+        uint128_t v;
+        __builtin_memcpy(&v, area + 8 + 16 * i, 16);
+        saved &= v == *xmm[i];
+    }
+    printf("%d %d\n", untouched, saved);
+    return 0;
+}
+"""
+
+    def test_the_registers_are_stored_only_when_the_condition_holds(self):
+        tmp = Path(tempfile.mkdtemp(prefix="zword-vector-save-test-"))
+        try:
+            (tmp / "t.c").write_text(self.PROGRAM)
+            repo = HERE.parents[2]
+            subprocess.run(["clang", "-O0", "-w", "-std=gnu11", "-I", str(repo / "include"), "-I", str(HERE / "harness"),
+                            str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+            out = subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(out.stdout.split(), ["1", "1"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class GhidraDialect(unittest.TestCase):
@@ -2068,6 +2271,37 @@ class ZwordTypeShim(unittest.TestCase):
             # converted to a pointer parameter.
             r = self.compile(unit.source, "-w", "-Wno-error=int-conversion")
             self.assertEqual(r.returncode, 0, f"{lines[0]}: {r.stderr[:2000]}\n{unit.source}")
+
+    def test_landing_pad_definitions_compile_alongside_the_sampled_body(self):
+        # The recorder still sees every call, including an identically named
+        # external function. Only the sampled entry gets an invocation.
+        body = ["uint64_t sub_1000(uint64_t x0) {",
+                "    uint64_t v1 = landing_pad_1040(x0);",
+                "    return v1;",
+                "}"]
+        pads = ["// landing pad 0x1040: cleanup code",
+                "void landing_pad_1040(uint64_t x0) {",
+                "    *(uint64_t*)x19 = 0;",
+                "    Store::~Store(x21, x20);",
+                "    _Unwind_Resume(x0);",
+                "    __trap();",
+                "}",
+                "// landing pad 0x105c: cleanup code",
+                "void landing_pad_105c(uint64_t x0) {",
+                "    uint64_t v1 = x0;",
+                "    _Unwind_Resume(v1);",
+                "}"]
+        unit = T.zword_unit(body + pads, L.ABI_A64, lambda n: n, {"_Unwind_Resume"})
+        result = self.compile(unit.source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(unit.callees, {0: "landing_pad_1040", 1: "Store::~Store", 2: "_Unwind_Resume"})
+        self.assertIn("#define _Unwind_Resume(...) zr_call_exit(2,", unit.source)
+        self.assertIn("\n".join(body), unit.source)
+        cleanup = "\n".join(line for line in pads if not line.startswith("//"))
+        self.assertIn(cleanup.replace("Store::~Store", "Store___Store").replace(
+            "void landing_pad_", "void zw_landing_pad_"), unit.source)
+        self.assertTrue(unit.source.endswith(T.return_bits_line("uint64_t") +
+                                             T.wrapper("sub_1000", [("x0", "zr_u64")], "uint64_t", L.ABI_A64)))
 
     def test_llp64_long_rewrite_keeps_long_long_and_strings(self):
         text = 'long a; unsigned long b; long long c; unsigned long long d; long double e; f("long");'

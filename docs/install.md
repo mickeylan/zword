@@ -12,7 +12,9 @@ zword --version
 
 Then connect your agent: see [the agent quickstart](quickstart-agents.md). The rest of this page covers prebuilt archives, each platform's linker, smaller builds and tests.
 
-zword is two executables:
+Keep your store when upgrading from 0.2.1. You must [prepare sweeps again](release-0.2.2.md#upgrading-a-store) to use them with 0.2.2.
+
+The engine includes two executables. The optional [desktop preview](#desktop-preview) is a separate download on Windows and builds from source on macOS and Linux.
 
 - `zword`, the command-line tool. Every command prints one JSON document on stdout.
 - `zword-mcp`, the MCP server for agents (stdio or Streamable HTTP on loopback).
@@ -21,7 +23,7 @@ The executables run locally and share an on-disk store (`.zword` in the current 
 
 ## Prebuilt binaries
 
-The release workflow builds the six target archives below. Use the checksum, provenance, and native qualification receipt for the exact archive you install. Historical package tests do not qualify a later source or downloadable build. [Evidence status](../benchmarks/evidence-status.md)
+The release workflow builds the six engine archives below. Use the checksum, provenance, and native qualification receipt for the exact archive you install. Historical package tests do not qualify a later source or downloadable build. [Evidence status](../benchmarks/evidence-status.md)
 
 | Target | Archive |
 | --- | --- |
@@ -108,6 +110,22 @@ receipts by using each filename in place of `ARCHIVE`. The per-file checksum
 and extraction commands work for both public and private builds.
 [Verify and extract the archive](quickstart.md#verify-and-extract-the-archive)
 
+## Desktop preview
+
+`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.2 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
+
+**Windows.** Download the separate desktop preview from the 0.2.2 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+
+**macOS and Linux.** Build from source with Rust 1.98 or newer. On macOS, install the Xcode command line tools (`xcode-select --install`). On Linux, install a C linker and check the [desktop libraries and file portal](../gui/DEVELOPMENT.md#build-and-run). From the source root, build both programs into the same directory so the GUI can find the server.
+
+```sh
+cargo build --locked --release --bin zword-mcp --target-dir gui/target
+cargo build --locked --release --manifest-path gui/Cargo.toml --target-dir gui/target
+./gui/target/release/zword-gui
+```
+
+The GUI defaults to `%LOCALAPPDATA%\zword\store` on Windows and `~/zword/store` on macOS and Linux. To share saved analysis and annotations, use the same store in other clients. [Open a file in the desktop preview](quickstart.md#desktop-preview).
+
 ## Build from source
 
 Requirements on every platform:
@@ -151,7 +169,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.1 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.2 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 
@@ -160,6 +178,18 @@ The commit comes, in this order, from the `ZWORD_BUILD_COMMIT` environment varia
 ### Linux
 
 Install a C toolchain if you do not have one (`sudo apt install build-essential` on Debian and Ubuntu, `sudo dnf install gcc` on Fedora). The release binaries link dynamically against glibc; build on the oldest distribution you need to support.
+
+For a distribution whose glibc is older than the one you build on (CentOS 7 has glibc 2.17), build static musl executables instead. They need no C library on the target system. Rust links them with its own copy of musl, and with no C code in the default build, no musl C compiler is needed:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --locked --target x86_64-unknown-linux-musl --bin zword --bin zword-mcp
+```
+
+For AArch64 use `aarch64-unknown-linux-musl` and `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld`. The executables are in `target/<target>/release/`. `rust-lld` comes with the Rust toolchain. These are not release packages: no release qualification covers them, and musl's allocator has not been measured against the glibc builds for speed or memory use. CI builds both targets this way on native Linux runners, runs the test suite on them and checks that the executables are static (no program interpreter, no shared libraries).
+
+With Rust 1.98.1 the x86-64 executables are static position-independent executables (static-pie) with full RELRO, and pass the release mitigation check (`scripts/release_hardening.py`). The AArch64 ones are static but not position-independent (`ET_EXEC`), so their own code loads at a fixed address without ASLR and without full RELRO: Rust's `aarch64-unknown-linux-musl` target does not yet enable static-pie. CI reports that check on AArch64 without failing the build until a Rust release enables it.
 
 ### macOS
 
@@ -185,6 +215,19 @@ The build script reserves an 8 MiB main-thread stack for `zword.exe` with either
 It also gives `zword.exe` and `zword-mcp.exe` the project icon (`assets/zword.ico`) and a version resource. It compiles them with the toolchain's resource compiler: `rc.exe` from the Windows SDK for MSVC, or `windres` from MinGW-w64 for GNU. Set `RC` or `WINDRES` to choose another one. If none is found, the build prints a warning and the executables are built without the icon. `python assets/make-icon.py` regenerates the icon from `docs/assets/zword-logo.png`.
 
 `scripts/pgo-build.sh` runs under Git Bash. It keeps its training stores in a new folder under `%LOCALAPPDATA%` and removes the folder when it ends, because Zword refuses a store in a folder that other accounts can write to. Set `PGO_STORE_DIR` to use another owner-only folder.
+
+### Nix
+
+The flake builds `zword` and `zword-mcp` with the Rust compiler from nixpkgs, not the version pinned in `rust-toolchain.toml`.
+
+```sh
+nix run github:sai2fast/zword -- --version
+nix profile install github:sai2fast/zword
+```
+
+On NixOS or nix-darwin, add the flake as an input and install `inputs.zword.packages.${system}.default`, or apply `inputs.zword.overlays.default` and use `pkgs.zword`.
+
+`nix develop` opens a shell with cargo, rustc, clippy, rustfmt, rust-analyzer and Python for the scripts.
 
 ## Running the tests
 
@@ -216,7 +259,8 @@ Nothing needs to be changed. On a PC that only you log on to there is no other a
 - a junction, symbolic link or other reparse point anywhere in a store or output path;
 - a store or output on a removable or network drive, or on a volume without access lists (FAT, exFAT);
 - a store folder that is not the one Zword recorded for that path. For a store with a parent that others can change, Zword records the folder's volume serial number and file ID in its state folder (`%LOCALAPPDATA%\zword`, or `ZWORD_STATE_DIR`) when it creates the store, and checks them on every run. The message is `... this is not the folder Zword recorded as its store at this path ...`. If you moved, restored or re-created the folder yourself, delete the record file the message names and run again;
-- a program for the debugger (`zword-mcp --enable-debugger`) with a parent folder that another principal can change.
+- a program for the debugger (`zword-mcp --enable-debugger`) with a parent folder that another principal can change;
+- a state folder (`%LOCALAPPDATA%\zword`, or `ZWORD_STATE_DIR`) that already holds files and whose access list lets another principal read it, for example through a read grant inherited from `%LOCALAPPDATA%` for a local group. Zword keeps its installation key there, and a key others can read authenticates nothing, so it goes on without one: stores still work, but none can be recognised as this installation's, including one it just wrote. Replies then carry `store_provenance` with `reason: "no_installation_key"`, and `zword-mcp` prints the refusal on standard error at start-up. Remove the entry from the folder and every file in it, or point `ZWORD_STATE_DIR` at a new, empty folder, which Zword makes private (a store recorded under the old key is not recognised under a new one).
 
 While `zword` or `zword-mcp` runs with such a store, it keeps the store folder open so that Windows refuses to rename or delete it, or a folder above it. Close Zword first if you want to move the store.
 
@@ -258,4 +302,4 @@ A newer build reads a store an earlier release wrote: its imports carry over, bu
 
 ## Uninstall
 
-`cargo uninstall zword`, or delete the two executables. Analysis results live in the store directories you created (`.zword` by default); delete those separately. See [the agent quickstart](quickstart-agents.md#the-store) for what is in a store.
+Run `cargo uninstall zword` or delete the two engine executables. If you installed the desktop preview, remove `zword-gui` separately. Saved analysis and annotations remain in your stores. See [the agent quickstart](quickstart-agents.md#the-store) for what is in a store and [desktop folders](../gui/DEVELOPMENT.md#per-user-folders) for the GUI settings and workspace.

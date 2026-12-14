@@ -21,7 +21,7 @@ The check reads every file `git ls-files` names (and the decompressed content of
   proprietary-listing        a code listing (5 or more lines that look like C pseudocode or
                              disassembly) of a proprietary input: in a JSON string or array of
                              lines, a Markdown code block or a text file under benchmarks/,
-                             tests/fixtures/ or docs/, tied to a proprietary input by the file
+                             tests/fixtures/, gui/tests/fixtures/ or docs/, tied to a proprietary input by the file
                              name, an enclosing JSON key or field, the block's own text or the
                              lines just before it. The rules of RIGHTS-AUDIT.md.
 
@@ -121,7 +121,7 @@ SUBJECT_PATH = re.compile(
     r"apple[-_]?tv|apple[-_]batch\d*|mac[-_]kernelcache|mac[-_]range[-_]provenance|"
     r"ps[345]|playstation|xbox|real[-_]firmware[-_]\w+"
     r")(?=$|[/._-])")
-SUBJECT_ROOTS = ("benchmarks/", "tests/", "docs/", "examples/")
+SUBJECT_ROOTS = ("benchmarks/", "tests/", "docs/", "examples/", "gui/tests/", "gui/examples/")
 # Other tools whose output is committed under benchmarks/results.
 TOOL_PATH = re.compile(
     r"(?i)(?:^|[/._-])(?:"
@@ -130,7 +130,7 @@ TOOL_PATH = re.compile(
     r")(?=$|[/._-])")
 TOOL_ROOT = "benchmarks/results/"
 # Vendor and tool text inside benchmark and fixture content.
-CONTENT_ROOTS = ("benchmarks/", "tests/fixtures/")
+CONTENT_ROOTS = ("benchmarks/", "tests/fixtures/", "gui/tests/fixtures/")
 CONTENT_MARKERS = (
     ("microsoft", re.compile(
         rb"Microsoft Corporation|Microsoft\x00? ?Windows|\(c\) Microsoft|"
@@ -162,7 +162,7 @@ PRIVATE_PATH = re.compile(r"(?i)j[a]ssimp|z[o]mboid")
 
 # Proprietary listings (RIGHTS-AUDIT.md): the inputs whose code may not be published, and the
 # lines that count as pseudocode or disassembly.
-LISTING_ROOTS = ("benchmarks/", "tests/fixtures/", "docs/")
+LISTING_ROOTS = CONTENT_ROOTS + ("docs/",)
 LISTING_SUFFIXES = (".json", ".jsonl", ".md", ".txt", ".c", ".h", ".s", ".asm", ".lst", ".out",
                     ".log", ".err", ".dis", ".pseudo", ".tsv")
 LISTING_MIN_LINES = 5

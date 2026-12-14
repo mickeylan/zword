@@ -150,6 +150,75 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         })
     }
 
+    fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        self.inner.called_start(address, mode)
+    }
+
+    fn discovered_arm32_tail_entry(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        self.inner.discovered_arm32_tail_entry(address, mode)
+    }
+
+    fn unwind_entry(&self, entry: u64) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.unwind_entry(entry)
+    }
+
+    fn unwind_entry_for(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.unwind_entry_for(entry, x64_evidence)
+    }
+
+    fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
+        self.inner.unwind_owner(address)
+    }
+
+    fn exported_entry(&self, entry: u64) -> bool {
+        self.inner.exported_entry(entry)
+    }
+
+    fn stack_argument_reads(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.inner.stack_argument_reads(address, convention)
+    }
+
+    fn stack_argument_reads_for(
+        &self,
+        address: u64,
+        convention: CallConvention,
+        cover_stores: bool,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.inner
+            .stack_argument_reads_for(address, convention, cover_stores)
+    }
+
+    fn stack_argument_widths(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::stack_arguments::StackWidths> {
+        self.inner.stack_argument_widths(address, convention)
+    }
+
+    fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        self.inner.float_argument_reads(address, convention)
+    }
+
+    fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
+        self.inner.saved_vector_registers(entry)
+    }
+
+    fn landing_pad_graph(
+        &self,
+        pad: u64,
+    ) -> Option<std::sync::Arc<crate::analysis::FunctionGraph>> {
+        self.inner.landing_pad_graph(pad)
+    }
+
     fn objc_selector(&self, slot: u64) -> Option<String> {
         self.inner.objc_selector(slot)
     }
@@ -184,8 +253,9 @@ impl CalleeSource for Pe32ImportThunks<'_> {
     fn second_result(
         &self,
         address: u64,
+        view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
-        self.inner.second_result(address)
+        self.inner.second_result(address, view)
     }
 
     fn unread_result_handed_on(

@@ -57,6 +57,8 @@ pub fn families() -> Vec<Family> {
         family("elf", corpus::elf_seeds, check_native, 1_400),
         family("go_pclntab", corpus::go_seeds, check_native, 1_000),
         family("pe", corpus::pe_seeds, check_pe, 1_000),
+        family("i64", i64_seeds, check_i64, 1_000),
+        family("i64_file", i64_file_seeds, check_i64_file, 600),
         family("managed_pe", corpus::managed_seeds, check_managed_pe, 1_000),
         family("macho", corpus::macho_seeds, check_native, 1_200),
         family("fat_macho", corpus::fat_seeds, check_fat_macho, 1_000),
@@ -113,6 +115,233 @@ pub fn family_named(name: &str) -> Family {
         .into_iter()
         .find(|family| family.name == name)
         .unwrap_or_else(|| panic!("unknown parser family {name}"))
+}
+
+fn i64_seeds() -> Vec<Seed> {
+    let mut id0 = vec![0; 128];
+    id0[4..6].copy_from_slice(&128u16.to_le_bytes());
+    id0[19..29].copy_from_slice(b"B-tree v2\0");
+    let mut id1 = vec![0; 8192];
+    id1[..4].copy_from_slice(b"VA*\0");
+    id1[4..8].copy_from_slice(&3u32.to_le_bytes());
+    id1[12..16].copy_from_slice(&2048u32.to_le_bytes());
+    id1[16..20].copy_from_slice(&1u32.to_le_bytes());
+    let mut til = b"IDATIL".to_vec();
+    til.extend(0x12u32.to_le_bytes());
+    til.extend(0x10u32.to_le_bytes());
+    til.extend([0, 0, 0, 0, 4, 1, 0, 0]);
+    til.extend([0; 8]);
+    til.extend(3u32.to_le_bytes());
+    til.extend([0; 8]);
+    vec![
+        Seed::new("id0", id0),
+        Seed::new("id1", id1),
+        Seed::new("til", til),
+    ]
+}
+
+fn check_i64(_: &Scratch, bytes: &[u8]) -> Verdict {
+    Ok(if zword::i64::fuzz_sections(bytes) {
+        Outcome::Accepted
+    } else {
+        Outcome::Rejected
+    })
+}
+
+/// A 64-bit IDA database (format 6): ID0 is one B-tree leaf of `records`,
+/// ID1 one range of 16 addresses at 0x1000, and `til` the optional TIL.
+fn i64_database(records: &[(Vec<u8>, Vec<u8>)], til: Option<&[u8]>, zlib: bool) -> Vec<u8> {
+    const PAGE: usize = 1024;
+    let mut id0 = vec![0; 2 * PAGE];
+    id0[4..6].copy_from_slice(&(PAGE as u16).to_le_bytes());
+    id0[6..10].copy_from_slice(&1u32.to_le_bytes());
+    id0[10..14].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    id0[14..18].copy_from_slice(&1u32.to_le_bytes());
+    id0[19..29].copy_from_slice(b"B-tree v2\0");
+    let leaf = &mut id0[PAGE..];
+    leaf[4..6].copy_from_slice(&(records.len() as u16).to_le_bytes());
+    let mut at = (records.len() + 2) * 6;
+    for (slot, (key, value)) in records.iter().enumerate() {
+        let entry = 6 + slot * 6;
+        leaf[entry + 4..entry + 6].copy_from_slice(&(at as u16).to_le_bytes());
+        for part in [key, value] {
+            leaf[at..at + 2].copy_from_slice(&(part.len() as u16).to_le_bytes());
+            leaf[at + 2..at + 2 + part.len()].copy_from_slice(part);
+            at += 2 + part.len();
+        }
+    }
+    assert!(at <= PAGE, "ID0 seed records exceed one page");
+    let mut id1 = vec![0; 2 * 0x2000];
+    id1[..4].copy_from_slice(b"VA*\0");
+    id1[4..8].copy_from_slice(&3u32.to_le_bytes());
+    id1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    id1[12..16].copy_from_slice(&2048u32.to_le_bytes());
+    id1[16..20].copy_from_slice(&2u32.to_le_bytes());
+    id1[20..28].copy_from_slice(&0x1000u64.to_le_bytes());
+    id1[28..36].copy_from_slice(&0x1010u64.to_le_bytes());
+    for (index, flag) in id1[0x2000..0x2040]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        *flag = (0x100 | (0x90 + index as u32)).to_le_bytes();
+    }
+    let mut data = vec![0; 96];
+    data[..4].copy_from_slice(b"IDA2");
+    data[26..30].copy_from_slice(b"\xdd\xcc\xbb\xaa");
+    data[30..32].copy_from_slice(&6u16.to_le_bytes());
+    for (field, section) in [(6, Some(&id0[..])), (14, Some(&id1[..])), (48, til)] {
+        let Some(section) = section else { continue };
+        let offset = data.len() as u64;
+        data[field..field + 8].copy_from_slice(&offset.to_le_bytes());
+        let stored = if zlib {
+            let mut writer =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            writer.write_all(section).unwrap();
+            writer.finish().unwrap()
+        } else {
+            section.to_vec()
+        };
+        data.push(if zlib { 2 } else { 0 });
+        data.extend((stored.len() as u64).to_le_bytes());
+        data.extend(stored);
+    }
+    data
+}
+
+/// A TIL with a typedef, a structure and a two-link ordinal alias to it.
+fn i64_til() -> Vec<u8> {
+    fn record(name: &[u8], ordinal: u64, ty: &[u8], fields: &[u8], storage: u8) -> Vec<u8> {
+        let mut out = u32::MAX.to_le_bytes().to_vec();
+        out.extend(name);
+        out.push(0);
+        out.extend(ordinal.to_le_bytes());
+        for part in [ty, b"", fields, b""] {
+            out.extend(part);
+            out.push(0);
+        }
+        out.push(storage);
+        out
+    }
+    let mut records = record(b"Word", 1, &[0x25], b"", 1);
+    records.extend(record(
+        b"Pair",
+        2,
+        &[0x0d, 17, 0x17, 0x3d, 3, b'#', 4],
+        b"\x02a\x02b",
+        0,
+    ));
+    records.extend(record(b"PairPtr", 5, &[0x0a, 0x0d, 1, 3, b'#', 3], b"", 1));
+    let mut til = b"IDATIL".to_vec();
+    til.extend(0x12u32.to_le_bytes());
+    til.extend(0x30u32.to_le_bytes());
+    til.extend([0, 0, 0, 0, 4, 1, 0, 0]);
+    til.extend([0; 8]);
+    til.extend(8u32.to_le_bytes());
+    for (source, destination) in [(3u32, 2u32), (4, 1)] {
+        til.extend(source.to_le_bytes());
+        til.extend(destination.to_le_bytes());
+    }
+    til.extend(u32::MAX.to_le_bytes());
+    til.extend(3u32.to_le_bytes());
+    til.extend((records.len() as u32).to_le_bytes());
+    til.extend(records);
+    til
+}
+
+fn i64_file_seeds() -> Vec<Seed> {
+    let node = 0xff00_0000_0000_0001u64;
+    let netnode = |address: u64, tag: u8, index: Option<u64>| {
+        let mut key = vec![b'.'];
+        key.extend(address.to_be_bytes());
+        key.push(tag);
+        key.extend(index.map(u64::to_be_bytes).into_iter().flatten());
+        key
+    };
+    let records = vec![
+        (b"N$ funcs".to_vec(), node.to_le_bytes().to_vec()),
+        // 0x1000 + 0x8, flags 0; 0x1008 + 0x4, a tail chunk (0x8000).
+        (netnode(node, b'S', Some(0x1000)), vec![0x90, 0, 0, 8, 0, 0]),
+        (
+            netnode(node, b'S', Some(0x1008)),
+            vec![0x90, 8, 0, 4, 0, 0xc0, 0x80, 0],
+        ),
+        (netnode(0x1000, b'N', None), b"entry\0".to_vec()),
+        (netnode(0x100c, b'N', None), b"label\0".to_vec()),
+    ];
+    vec![
+        Seed::new("database", i64_database(&records, Some(&i64_til()), false)),
+        Seed::new("zlib", i64_database(&records, Some(&i64_til()), true)),
+        Seed::new("no_til", i64_database(&records[..1], None, false)),
+    ]
+}
+
+/// Query every section of a whole database file, as the CLI's path-only
+/// form does: the header, section reads (stored and zlib), the ID0, ID1 and
+/// TIL parsers, and function, name and type decoding.
+fn check_i64_file(scratch: &Scratch, bytes: &[u8]) -> Verdict {
+    let path = scratch.file("input.i64", bytes);
+    let mut shared = zword::i64::Inventory::default();
+    let mut verdicts = Vec::new();
+    for section in ["ranges", "flags", "records", "functions", "names", "types"] {
+        for (offset, limit) in [(0, 256), (1, 1)] {
+            let alone = zword::i64::query(&path, section, offset, limit);
+            let reused = shared.query(&path, section, offset, limit);
+            match (&alone, &reused) {
+                (Ok(a), Ok(b)) if a != b => {
+                    return Err(format!("{section}: a reused inventory answers differently"));
+                }
+                (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                    return Err(format!(
+                        "{section}: a reused inventory disagrees on failure"
+                    ));
+                }
+                _ => {}
+            }
+            if let Ok(page) = &alone {
+                i64_page(page, section, limit)?;
+            }
+            verdicts.push(classify(&alone));
+        }
+    }
+    if fs::read(&path).map_err(|error| error.to_string())? != bytes {
+        return Err("the i64 reader changed its input".into());
+    }
+    merge(verdicts)
+}
+
+fn i64_page(page: &serde_json::Value, section: &str, limit: usize) -> Result<(), String> {
+    if page["source"] != "ida_database" || page["section"] != section {
+        return Err(format!("{section}: page does not say it is database data"));
+    }
+    let rows = page["rows"]
+        .as_array()
+        .ok_or_else(|| format!("{section}: page has no rows"))?;
+    if rows.len() > limit {
+        return Err(format!("{section}: {} rows for limit {limit}", rows.len()));
+    }
+    if page["partial"] == true
+        && page["partial_reasons"]
+            .as_array()
+            .is_none_or(|reasons| reasons.is_empty())
+    {
+        return Err(format!("{section}: partial page without a reason"));
+    }
+    if matches!(section, "functions" | "names")
+        && rows
+            .iter()
+            .any(|row| row["observation"] != "database_claim" && row["truncated"] != true)
+    {
+        return Err(format!("{section}: row not labelled as a database claim"));
+    }
+    let size = serde_json::to_vec(page)
+        .map_err(|error| error.to_string())?
+        .len();
+    if size > 600 * 1024 {
+        return Err(format!("{section}: page exceeds its response bound"));
+    }
+    Ok(())
 }
 
 /// A writer that records when a parser emits more than its declared output

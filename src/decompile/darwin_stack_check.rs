@@ -91,7 +91,14 @@ pub(super) fn valid_header(header: &[u8]) -> bool {
     };
     field(0) == Some(0xfeed_facf)
         && field(4) == Some(0x0100_000c)
-        && field(8).is_some_and(|subtype| subtype & 0x00ff_ffff == 2)
+        // arm64e, or arm64e.x1, whose chained fixups and pointer
+        // authentication are arm64e's (`macho_fixups::CPU_SUBTYPE_ARM64E_X1`).
+        && field(8).is_some_and(|subtype| {
+            matches!(
+                subtype & 0x00ff_ffff,
+                crate::macho_fixups::CPU_SUBTYPE_ARM64E | crate::macho_fixups::CPU_SUBTYPE_ARM64E_X1
+            )
+        })
         && field(24).is_some_and(|flags| flags & 0x180 == 0x80)
 }
 

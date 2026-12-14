@@ -766,6 +766,10 @@ impl Pool {
                 .spawn(move || Self::monitor_memory(watched))
                 .expect("starting the macOS worker memory monitor");
         }
+        // Arrange the worker cgroups before any worker exists: the server
+        // may have to leave its cgroup first (cgroup.rs).
+        #[cfg(any(zword_linux, zword_android))]
+        let _ = super::cgroup::prepare();
         // The warm workers now; the rest when concurrent calls need them.
         pool.dispatch(&mut pool.lock());
         pool
@@ -870,7 +874,7 @@ impl Pool {
         );
     }
 
-    fn launch(&self, slot: usize, generation: u64) -> Result<(Arc<Worker>, ChildStdout), String> {
+    fn command(&self, slot: usize) -> Command {
         let mut command = Command::new(&self.config.program);
         command
             .args(&self.config.args)
@@ -885,9 +889,74 @@ impl Pool {
             // CREATE_NO_WINDOW: no console window per worker.
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command
+        command
+    }
+
+    fn start_process(&self, mut command: Command) -> Result<Child, String> {
+        command
             .spawn()
-            .map_err(|error| format!("starting {}: {error}", self.config.program.display()))?;
+            .map_err(|error| format!("starting {}: {error}", self.config.program.display()))
+    }
+
+    /// Start a worker inside a cgroup of its own (`cgroup`): the group is
+    /// made and limited first and the child enters it before exec, so the
+    /// worker never runs outside it. Without a group, the worker starts
+    /// with `RLIMIT_DATA` only and the reason is returned instead.
+    #[cfg(any(zword_linux, zword_android))]
+    #[allow(unsafe_code)]
+    fn start_contained(
+        &self,
+        slot: usize,
+        generation: u64,
+    ) -> Result<(Child, Result<super::cgroup::Group, String>), String> {
+        use std::os::unix::process::CommandExt;
+        let group =
+            match super::cgroup::Group::create(slot, generation, self.config.limits.memory_bytes) {
+                Ok(group) => group,
+                Err(note) => {
+                    // Announced at startup when the server has no cgroup
+                    // layout; a single worker that lost its group is worth a
+                    // line of its own.
+                    if super::cgroup::prepare().is_ok() {
+                        eprintln!("zword-mcp: analysis worker {slot}: {note}; RLIMIT_DATA only");
+                    }
+                    return self
+                        .start_process(self.command(slot))
+                        .map(|child| (child, Err(note)));
+                }
+            };
+        let mut command = self.command(slot);
+        let procs = group.procs();
+        // SAFETY: the hook runs in the forked child before exec and only
+        // calls getpid, open, write and close on a path made beforehand
+        // (async-signal-safe, no allocation).
+        unsafe {
+            command.pre_exec(move || super::cgroup::enter(&procs));
+        }
+        match command.spawn() {
+            Ok(child) => Ok((child, Ok(group))),
+            Err(error) => {
+                let note = format!(
+                    "cgroup v2: the worker could not enter {}: {error}",
+                    group.path().display()
+                );
+                drop(group);
+                // A start that fails without the group too was not refused
+                // by the cgroup; report that failure instead.
+                let child = self.start_process(self.command(slot))?;
+                eprintln!("zword-mcp: analysis worker {slot}: {note}; RLIMIT_DATA only");
+                Ok((child, Err(note)))
+            }
+        }
+    }
+
+    fn launch(&self, slot: usize, generation: u64) -> Result<(Arc<Worker>, ChildStdout), String> {
+        #[cfg(any(zword_linux, zword_android))]
+        let (mut child, cgroup) = self.start_contained(slot, generation)?;
+        #[cfg(not(any(zword_linux, zword_android)))]
+        let mut child = self.start_process(self.command(slot))?;
+        #[cfg(not(any(zword_linux, zword_android)))]
+        let _ = generation;
         let pid = child.id();
         let (stdin, stdout, stderr) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -916,12 +985,7 @@ impl Pool {
             }
         };
         #[cfg(any(zword_linux, zword_android))]
-        let cgroup = match super::cgroup::Group::place(
-            pid,
-            slot,
-            generation,
-            self.config.limits.memory_bytes,
-        ) {
+        let cgroup = match cgroup {
             Ok(group) => {
                 notes.push(group.describe());
                 Some(group)
@@ -931,8 +995,6 @@ impl Pool {
                 None
             }
         };
-        #[cfg(not(any(zword_linux, zword_android)))]
-        let _ = generation;
 
         let (sender, frames) = mpsc::channel::<Vec<u8>>();
         let writer = thread::Builder::new()

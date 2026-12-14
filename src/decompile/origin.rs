@@ -103,6 +103,13 @@ impl OriginTable {
         }
     }
 
+    /// Room in the index of single-instruction sets for `count` more,
+    /// made at once. The sets themselves grow as they are made: unions
+    /// follow them, so no size known up front is their final one.
+    pub fn reserve_singles(&mut self, count: usize) {
+        self.singles.reserve(count);
+    }
+
     pub fn len(&self) -> usize {
         self.sets.len()
     }

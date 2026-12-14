@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#desktop-preview">Desktop preview</a> ·
   <a href="#use-it-from-your-agent">Agents</a> ·
   <a href="#use-it-from-the-terminal">Terminal</a> ·
   <a href="#what-it-reads">Formats</a> ·
@@ -27,7 +28,7 @@
 
 Zword reads executables, libraries, firmware and app packages. It finds their functions, follows every reference and decompiles machine code to clean, typed C. Point your agent at a binary and ask what it does. You get the function, its callers, its pseudocode and the evidence behind each answer, all in one call.
 
-It ships as two binaries with no runtime to install: `zword` for the terminal and scripts, and `zword-mcp`, an MCP server that many agents can share at once.
+The engine ships with `zword` for the terminal and scripts, and `zword-mcp`, an MCP server that many agents can share at once. The optional [desktop preview](#desktop-preview) uses the same server.
 
 ## Why Zword
 
@@ -48,32 +49,30 @@ It ships as two binaries with no runtime to install: `zword` for the terminal an
 ### Accuracy: #1 on DecBench
 
 <p align="center">
-  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores, decompilers without an LLM: sample set Zword 39.6%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%; unoptimized code Zword 58.0%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%; optimized code Zword 39.6%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%" width="900">
+  <img src="docs/assets/zword-decbench.png" alt="DecBench Union scores with Zword 0.2.2 scored from C alone. Sample set — Zword 40.8%, Kuna 35.2%, angr 32.0%, IDA Pro 30.8%, Binary Ninja 28.0%, Ghidra 26.4%. Unoptimized — Zword 60.9%, Kuna 51.4%, IDA Pro 49.1%, angr 47.5%, Binary Ninja 37.9%, Ghidra 37.5%. Optimized — Zword 41.8%, Kuna 37.3%, IDA Pro 37.0%, angr 36.9%, Ghidra 31.5%, Binary Ninja 30.7%." width="900">
 </p>
 
-[DecBench](https://decbench.com) is an open decompiler benchmark from Noelo Lab, the team behind Kuna. It decompiles functions whose source is known and checks each result three ways: the control flow, the types against the debug info, and whether the C recompiles to the same code. A function scores if it is perfect on at least one of the three.
+[DecBench](https://decbench.com) compares decompiled functions with their known source. It checks control flow, variable types against debug information, and whether the C recompiles to the same bytes. A function counts toward the **Union** score if it matches perfectly on at least one of those checks.
 
-Zword 0.2.1 has the highest score of every decompiler that doesn't use an LLM, on all three sets: the 250-function sample, 34,260 functions of unoptimized code and 35,173 of optimized code. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code it gets **58.0%** of functions exactly right, against IDA Pro's 49.1% and Ghidra's 37.5%.
+Zword 0.2.2 has the highest Union score on all three sets among decompilers that don't use an LLM. That puts it ahead of IDA Pro, Binary Ninja, Ghidra, angr and Kuna. On unoptimized code, Zword scored **60.9%** against IDA Pro's 49.1% and Ghidra's 37.5%.
 
-These numbers come from DecBench's own scorer, run by us on its published outputs for the other tools; this is not yet an official leaderboard entry. The full table, including the type-recovery column where others still lead, is in [benchmarks/results/decbench-0.2.1](benchmarks/results/decbench-0.2.1/README.md).
+We compared Zword 0.2.1 and 0.2.2 using only their stored C output. Union scores rose from 39.6% to **40.8%** on the 250-function sample, from 58.0% to **60.9%** on 34,260 eligible unoptimized functions and from 39.6% to **41.8%** on 35,173 eligible optimized functions.
+
+We ran DecBench's scorer locally on 13 December 2026 using published results for the other tools. See the [full tables and method](benchmarks/results/decbench-0.2.2/README.md).
 
 ### Speed: decompiling every function
 
 <p align="center">
-  <img src="docs/assets/zword-vs-ghidra.png" alt="Zword vs Borer 0.3 vs Ghidra 12.2, decompiling every function in eight binaries: Zword is 39 times faster than Ghidra and 5.4 times faster than Borer, with 41 times less memory than Ghidra and 4.9 times less than Borer" width="900">
+  <img src="docs/assets/zword-vs-ghidra.png" alt="Zword 0.2.2 vs Kuna 1.1017, Borer 0.3 and Ghidra 12.2, decompiling every function in eight binaries: Zword is 42 times faster than Ghidra and 5.3 times faster than Borer, with 41 times less CPU time and 44 times less memory than Ghidra and 4.7 times less memory than Borer; 1,203 of 1,600 of Zword's decompiled functions run correctly, against 988 for Ghidra, 922 for Borer and 779 for Kuna" width="900">
 </p>
 
-The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword finished all of them in **61 seconds**. Ghidra 12.2, in its fastest headless configuration, took **39 minutes**. Zword never needed more than 57 MB of memory; Ghidra peaked at 2.9 GB. Both ran on the same machine, sandboxed and pinned to one CPU core. The full table is in [benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md); those runs used the November 2026 build `3a7c67b8`. Zword 0.2.1, measured the same way on 10 December 2026, took **78 seconds** and never needed more than 76 MiB; Ghidra 12.2 again took 39 minutes. That table, with Kuna as well, is in [benchmarks/results/kuna-compare-0.2.1](benchmarks/results/kuna-compare-0.2.1/README.md).
+The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword 0.2.2 finished all of them in **56 seconds**. Ghidra 12.2, in its fastest headless configuration, took **39 minutes**, Kuna 1.1017 **62 minutes** and Borer 0.3 **4.9 minutes**. That makes Zword **42 times faster than Ghidra**, with 41 times less CPU time and 44 times less memory. Zword never needed more than 69 MiB of memory; Ghidra peaked at 5.0 GiB. Every tool ran on the same machine, sandboxed and pinned to one CPU core. Zword and Borer were measured on 13 December 2026 with the [profile-guided 0.2.2 build `3ca0b8743`](benchmarks/results/whole-binary-0.2.2/README.md). Ghidra was measured with the same harness on 9 December and Kuna on 10 December, when the machine was busier; neither was rerun ([their tables](benchmarks/results/kuna-compare-0.2.1/README.md)).
+
+When decompiled functions are recompiled and run against the original machine code, **1,203 of 1,600** of Zword's agree on every input, against Ghidra's 988, Borer's 922 and Kuna's 779. On each binary but python3.12, Kuna took 9.6 to 31 times as long as Zword; on python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. The machine was busier on the day Kuna was measured (Zword 0.2.1 took 78 seconds that day and 61.7 seconds on 13 December), so part of the gap to Kuna comes from the day.
+
+The released 0.2.1 CLI took **61.7 seconds** in the same session as the 0.2.2 run (**55.65 seconds**). Median wall time, CPU time and peak memory fell on every binary. The November 2026 launch build `3a7c67b8` took 61 seconds and was 39 times faster than Ghidra ([benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md)).
 
 The other open-source decompilers are slower still. Decompiling every function took radare2 and rizin between 34 seconds and 15 minutes of CPU time per binary; Zword took 0.4 to 20 seconds on the same binaries ([full comparison](benchmarks/results/mainstream-compare-3/summary.md)).
-
-### Zword vs Kuna vs Ghidra
-
-<p align="center">
-  <img src="docs/assets/zword-vs-kuna-ghidra.png" alt="Zword 0.2.1 vs Kuna 1.1017 vs Ghidra 12.2, decompiling every function of eight binaries: total wall time 78 seconds, 62 minutes and 39 minutes; summed peak memory 338 MiB, 3,331 MiB and 13,158 MiB; 1,203, 779 and 988 of 1,600 decompiled functions that run correctly" width="900">
-</p>
-
-Zword 0.2.1 against Kuna 1.1017 and Ghidra 12.2 on the same eight binaries, the same machine and the same sandbox, one core each. Zword decompiled every function of all eight in **78 seconds**; Kuna took **62 minutes** and Ghidra **39 minutes**. On each binary but python3.12, Kuna took 6.4 to 21 times as long as Zword. On python3.12 Kuna also decompiles code inside unwind ranges as functions, and stopped 233 of them at its 10-second limit. Zword's peak memory, summed over the eight binaries, was **338 MiB**, against Kuna's 3,331 MiB and Ghidra's 13,158 MiB. When decompiled functions are recompiled and run against the original machine code, **1,203 of 1,600** of Zword's agree on every input, against Ghidra's 988 and Kuna's 779. Zword and Kuna were measured on 10 December 2026 and Ghidra with the same harness on 9 December. The method, fairness notes and full table are in [benchmarks/results/kuna-compare-0.2.1](benchmarks/results/kuna-compare-0.2.1/README.md).
 
 ### What this changes in a real engagement
 
@@ -81,7 +80,7 @@ Zword 0.2.1 against Kuna 1.1017 and Ghidra 12.2 on the same eight binaries, the 
 - **Answers while you're still thinking.** Zword answers its first question on a fresh binary in about a tenth of a second, with no project to create and no auto-analysis to wait for. An agent can ask hundreds of questions in the time a GUI tool spends loading.
 - **Run it anywhere, many at once.** At about 60 MB a binary, a laptop runs dozens of analyses side by side, and a standard CI runner can check every build. Ghidra needs between half a gigabyte and 3 GB for each one.
 - **Diff every release, not just the big ones.** Re-decompiling a new version takes seconds, so patch diffing and regression hunting can cover every build.
-- **Lower bills at scale.** 39 times less CPU time means 39 times fewer machine-hours when you sweep thousands of samples in the cloud.
+- **Lower bills at scale.** 41 times less CPU time means 41 times fewer machine-hours when you sweep thousands of samples in the cloud.
 
 **Pseudocode readability against Ghidra 12.2.** The test set is 105 functions from five real binaries: GNU tar, Python 3.12, notepad.exe, ntdll.dll and an Apple arm64 Mach-O. Each function is scored on lines, `goto`s, casts, untyped declarations, raw addresses and unknown values.
 
@@ -112,10 +111,10 @@ These numbers come from the release-candidate build, measured on Linux with 32 C
 
 ## Quick start
 
-**Download a prebuilt package.** There is one archive each for Linux, Windows and macOS, on x86-64 and ARM64, with `zword`, `zword-mcp` and the guides inside. [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
+**Download a prebuilt engine package.** There is one archive each for Linux, Windows and macOS, on x86-64 and ARM64, with `zword`, `zword-mcp` and the guides inside. [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
 
 ```sh
-zword-mcp setup          # adds Zword to Claude Code, Claude Desktop, Cursor and Pi
+zword-mcp setup          # adds Zword to Claude Code, Claude Desktop, Cursor, Pi and OpenCode
 ```
 
 **Or build from source.** This needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Every platform is covered in [docs/install.md](docs/install.md).
@@ -127,13 +126,40 @@ zword-mcp setup
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive; for a source build, run `git pull` and the same `cargo install` command. Your store carries over: imports are kept, and a sweep started with an earlier release is prepared again ([Upgrading from an earlier release](docs/install.md#upgrading-from-an-earlier-release)).
+**Updating.** `zword --version` shows the version you have. For a prebuilt package, replace the folder with the new archive. For a source build, run `git pull` and the same `cargo install` command. Keep your store and imports. You must [prepare sweeps from 0.2.1 or earlier again](docs/release-0.2.2.md#upgrading-a-store) to use them with 0.2.2.
 
 Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
+## Desktop preview
+
+`zword-gui` is an optional desktop client for `zword-mcp` 0.2.2. [Open a binary](docs/quickstart.md#desktop-preview), select a function and click a line of pseudocode to see the instructions and bytes behind it.
+
+**Windows.** Download the desktop preview and matching engine archive from the 0.2.2 release. Keep `zword-gui.exe` beside `zword-mcp.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+
+**macOS and Linux.** Install the [build prerequisites](docs/install.md#desktop-preview), then build both executables from the source root.
+
+```sh
+cargo build --locked --release --bin zword-mcp --target-dir gui/target
+cargo build --locked --release --manifest-path gui/Cargo.toml --target-dir gui/target
+./gui/target/release/zword-gui
+```
+
+**Use it with your agent.** The desktop and your agent can share one live session, so you can point and the agent can look, or the agent can open things for you.
+
+| Prompt your agent | What happens |
+| --- | --- |
+| *"Open `main` of app.exe in the Zword desktop."* | The agent calls `show_in_gui`. With the desktop attached, it jumps to the function. With no desktop running, Zword hands the agent the command `zword-gui --attach <session>` and the agent asks you before it starts it. |
+| *"Look at the function I have selected in the Zword desktop and explain it."* | The agent reads your selection with `session_info`, then decompiles that function. |
+| *"Walk me through the callers of `CreateFileW` in the desktop, one at a time."* | The agent moves the desktop to each caller in turn, with a short note for each. |
+| *"Rename what I'm looking at to `parse_header`."* | The name appears in the desktop, marked as an agent edit. |
+
+You can also start the desktop yourself. Drop a file on the window, then choose **File → Attach to Agent Session** (or pick the session on the start screen) and tell your agent to look at what you have open. **Ask Agent** copies a prompt for the current location to the clipboard; it sends nothing by itself.
+
+The engine archives do not include the desktop. For an agent to start it, `zword-gui` has to be installed where the agent can run it: from the Windows preview download, or from a source build. On macOS and Linux the desktop is available from a source build only. [Shared sessions](docs/agent-workflow.md#attaching-to-a-local-session)
+
 ## Use it from your agent
 
-`zword-mcp setup` finds the MCP clients installed on your machine (Claude Code, Claude Desktop, Cursor and Pi). It creates a store (`~/zword/store`) and a samples folder (`~/zword/samples`), then registers Zword with each client. It never overwrites an existing entry without `--force`, it backs up any file it changes, and it never touches the network. `--print` previews the changes without writing anything.
+`zword-mcp setup` finds the MCP clients installed on your machine (Claude Code, Claude Desktop, Cursor, Pi and OpenCode). It creates a store (`~/zword/store`) and a samples folder (`~/zword/samples`), then registers Zword with each client. It never overwrites an existing entry without `--force`, it backs up any file it changes, and it never touches the network. `--print` previews the changes without writing anything.
 
 To register Zword with Claude Code by hand:
 

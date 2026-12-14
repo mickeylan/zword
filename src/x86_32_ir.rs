@@ -18,6 +18,14 @@ use crate::analysis::InstructionRecord;
 mod arithmetic;
 
 pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
+    lift_record_with_leavew(record, schema_version, false)
+}
+
+pub(super) fn lift_record_with_leavew(
+    record: &InstructionRecord,
+    schema_version: u32,
+    leavew: bool,
+) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
         return opaque(record, "invalid source byte encoding");
@@ -39,7 +47,18 @@ pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> In
             "source bytes do not decode to the recorded 32-bit instruction",
         );
     }
-    let (status, effects) = lift(&instruction, schema_version);
+    let (status, effects) = if leavew && super::is_x86_leavew(record, &instruction) {
+        (
+            LiftStatus::Exact,
+            x86_core::leave_with_operand(
+                full_register("ebp"),
+                full_register("esp"),
+                register_slice(Register::BP).expect("BP is a general-purpose register"),
+            ),
+        )
+    } else {
+        lift(&instruction, schema_version)
+    };
     InstructionIr {
         address: record.address,
         size: record.size,

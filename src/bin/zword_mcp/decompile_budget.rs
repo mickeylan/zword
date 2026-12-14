@@ -76,9 +76,12 @@ fn retry_reply(
     bytes_needed: Option<usize>,
 ) -> Result<Value> {
     cursor(&mut continuation, offset, offset, budget)?;
+    // A refusal, not a page (see page_budget::BUDGET_TOO_SMALL): no lines,
+    // no next_offset, and a status of its own. It is sent as a tool error.
     let mut retry = json!({
-        "status": "partial",
-        "error": "reply_budget_too_small",
+        "status": super::page_budget::BUDGET_TOO_SMALL,
+        "error": super::page_budget::BUDGET_TOO_SMALL,
+        "rows_returned": 0,
         "offset": offset,
         "retry_offset": offset,
         "complete_text": false,
@@ -105,14 +108,15 @@ fn retry_reply(
     if let Some(required) = bytes_needed {
         retry["required_bytes"] = json!(required);
         retry["message"] = json!(if required <= super::page_budget::MAX_REPLY_BYTES {
-            "Raise max_reply_bytes to at least required_bytes and retry this offset."
+            "No lines were returned and this is not the last page: raise max_reply_bytes to at least required_bytes and retry this offset."
         } else {
-            "This record exceeds the MCP reply limit. Read the same pinned artifact and offset with the Zword CLI."
+            "No lines were returned and this is not the last page: this record exceeds the MCP reply limit. Read the same pinned artifact and offset with the Zword CLI."
         });
     } else {
         retry["retry"]["arguments"]["compact_evidence"] = json!(true);
-        retry["message"] =
-            json!("Retry with compact_evidence true to preserve multiline record boundaries.");
+        retry["message"] = json!(
+            "No lines were returned and this is not the last page: retry with compact_evidence true to preserve multiline record boundaries."
+        );
     }
     if json_bytes(&retry)? > budget {
         retry
@@ -400,6 +404,9 @@ mod tests {
         let one = json!({"lines": [{"text": "b".repeat(3000)}], "next_offset": null});
         let original_size = json_bytes(&one)?;
         let retry = fit_decompile_reply(one, 12, 1024, continuation())?;
+        assert_eq!(retry["status"], super::super::page_budget::BUDGET_TOO_SMALL);
+        assert_eq!(retry["rows_returned"], 0);
+        assert!(retry.get("lines").is_none());
         assert_eq!(retry["offset"], 12);
         assert_eq!(retry["required_bytes"], original_size);
         assert_eq!(retry["retry"]["arguments"]["offset"], 12);

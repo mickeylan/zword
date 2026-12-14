@@ -21,9 +21,21 @@ What the backend does and does not do:
 * The pseudocode is stored exactly as Zword prints it (all pages joined). No
   rewriting, no per-function fixes. DecBench applies its own sanitizer and
   compilability fixup to every backend's text at evaluation time.
-* No ``VariableInfo`` or line maps are reported, so type_match scores Zword
-  through DecBench's documented code-only fallback (the same path used for
-  external submissions and the LLM backends).
+* ``VariableInfo`` is reported for the parameters and locals Zword's text
+  declares, with the types Zword printed (``zword_variables``): the
+  declarations are read with DecBench's own C declaration parser (the one its
+  code-only fallback uses), arguments keep their position in Zword's printed
+  signature (Zword prints integer arguments in ABI register order), and a frame
+  variable carries its stack offset from Zword's frame naming (``local_<hex>``,
+  ``local_<hex>_<bits>`` and ``buf_<hex>`` are that many bytes below the stack
+  pointer at entry; ``stack_<hex>`` and ``local_res<hex>`` that many above), in
+  Zword's own offset space. Nothing comes from the source, debug info or the
+  dataset. No line maps are reported, so type_match still scores Zword through
+  DecBench's caveated legacy correspondence (``fallback_only`` evidence), but
+  with the offsets DecBench's binary-wide stack calibration needs: Zword's
+  entry-SP offsets differ from DWARF's frame-base offsets by a constant per
+  target (8 on x86-64), which the name-only fallback, calibrating per function,
+  often misses.
 
 Environment:
     ZWORD_BIN             path to the zword executable (default: ``zword`` on PATH)
@@ -55,12 +67,64 @@ from decbench.models.decompilation import (
     DecompilationResult,
     DecompilerMetadata,
     FunctionDecompilation,
+    VariableInfo,
 )
 
 _l = logging.getLogger(__name__)
 
 _MAX_PAGE_BYTES = 1048576  # zword's largest accepted page
 _MAX_PAGES = 256
+
+# Zword's frame names (src/decompile/inferred_types/frame.rs, readable_text.rs,
+# summary.rs): the offset in hex from the stack pointer at entry.
+_FRAME_BELOW = re.compile(r"^(?:local|buf)_([0-9a-f]+)(?:_(?:8|16|32|64|128))?$")
+_FRAME_ABOVE = re.compile(r"^(?:stack|local_res)_?([0-9a-f]+)(?:_(?:8|16|32|64|128))?$")
+_TYPE_BYTES = {
+    "bool": 1, "_Bool": 1, "char": 1, "int8_t": 1, "uint8_t": 1,
+    "int16_t": 2, "uint16_t": 2, "short": 2,
+    "int32_t": 4, "uint32_t": 4, "int": 4, "float": 4,
+    "int64_t": 8, "uint64_t": 8, "double": 8,
+    "int128_t": 16, "uint128_t": 16,
+}  # fmt: skip
+
+
+def frame_offset(name: str) -> int | None:
+    """Stack offset of a Zword frame variable from its name, in Zword's space."""
+    m = _FRAME_BELOW.match(name)
+    if m:
+        return -int(m.group(1), 16)
+    m = _FRAME_ABOVE.match(name)
+    if m:
+        return int(m.group(1), 16)
+    return None
+
+
+def zword_variables(code: str, function_name: str) -> list[VariableInfo]:
+    """The parameters and locals Zword's text declares, as ``VariableInfo``.
+
+    Declarations, types and argument positions are what DecBench's own C
+    parser reads from the text (``discover_variables``, the code-only
+    fallback's parser); this adds the stack offset of each frame variable
+    from Zword's frame naming and the byte size of a fixed-width type. The
+    result is a function of the printed text alone.
+    """
+    from decbench.metrics.variable_features import discover_variables
+
+    out: list[VariableInfo] = []
+    for var in discover_variables(code, function_name):
+        spelling = " ".join(var.type.replace("const ", "").split())
+        size = _TYPE_BYTES.get(spelling)
+        out.append(
+            VariableInfo(
+                name=var.name,
+                type=var.type,
+                stack_offset=frame_offset(var.name),
+                size=size,
+                kind=var.kind,
+                arg_index=var.arg_index,
+            )
+        )
+    return out
 
 
 def _zword_bin() -> str | None:
@@ -90,6 +154,43 @@ def _definition_name(code: str, addr: int) -> str:
         if name.startswith("sub_"):
             return name
     return names[-1]
+
+
+def variables_path(c_path: Path) -> Path:
+    """The sidecar holding an artifact's ``VariableInfo``: ``<dec>_<stem>.vars.json``.
+
+    DecBench's stored artifacts (``.c`` + ``.toml``) carry no ``VariableInfo``;
+    its in-process pipeline evaluates the backend's result in memory, where the
+    variables are present. The sidecar keeps them for the evaluation of a stored
+    tree (``evaluate_tree.py``).
+    """
+    return c_path.with_name(c_path.name[: -len(".c")] + ".vars.json")
+
+
+def write_variables(res: DecompilationResult, c_path: Path) -> None:
+    rows = {
+        f"0x{fd.address:x}": [v.model_dump() for v in fd.variables]
+        for fd in res.functions.values()
+    }
+    dst = variables_path(c_path)
+    tmp = dst.with_name(dst.name + ".tmp")
+    tmp.write_text(json.dumps(rows, sort_keys=True))
+    os.replace(tmp, dst)
+
+
+def attach_variables(res: DecompilationResult, c_path: Path) -> int:
+    """Put the sidecar's ``VariableInfo`` back on a loaded artifact; returns functions done."""
+    path = variables_path(c_path)
+    if not path.is_file():
+        return 0
+    rows = json.loads(path.read_text())
+    done = 0
+    for fd in res.functions.values():
+        row = rows.get(f"0x{fd.address:x}")
+        if row is not None:
+            fd.variables = [VariableInfo(**v) for v in row]
+            done += 1
+    return done
 
 
 @register_decompiler("zword")
@@ -277,7 +378,7 @@ class ZwordDecompiler(Decompiler):
                     address=addr,
                     decompiled_code=code,
                     line_count=code.count("\n") + 1,
-                    variables=[],
+                    variables=zword_variables(code, name),
                     metadata={
                         **common.extract_metrics(code),
                         "zword_route": route,

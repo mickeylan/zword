@@ -346,6 +346,77 @@ pub fn pe64() -> Vec<u8> {
     b
 }
 
+/// PE32+ x86-64 image of a `.text` and a `.rdata` section with the given
+/// contents, each padded with zeros to a multiple of 0x200 file bytes.
+///
+/// | file                  | content | RVA                            |
+/// |-----------------------|---------|--------------------------------|
+/// | 0x200                 | `.text` (code, entry point)  | 0x1000    |
+/// | 0x200 + text raw size | `.rdata` (read-only data)    | after `.text`, 0x1000 aligned |
+///
+/// The section headers hold the names `.text` and `.rdata`, which are
+/// printable runs in the unmapped headers.
+pub fn pe64_sections(text: &[u8], rdata: &[u8]) -> Vec<u8> {
+    let file_align = |size: usize| (size.max(1) as u32).next_multiple_of(0x200);
+    let rva_align = |size: u32| size.next_multiple_of(0x1000);
+    let text_raw = file_align(text.len());
+    let rdata_raw = file_align(rdata.len());
+    let rdata_rva = 0x1000 + rva_align(text_raw);
+    let mut b = vec![0_u8; (0x200 + text_raw + rdata_raw) as usize];
+    put(&mut b, 0, b"MZ");
+    le32(&mut b, 0x3c, 0x80);
+    put(&mut b, 0x80, b"PE\0\0");
+    le16(&mut b, 0x84, 0x8664);
+    le16(&mut b, 0x86, 2);
+    le16(&mut b, 0x94, 0xf0);
+    le16(&mut b, 0x96, 0x22);
+    let optional = 0x98;
+    le16(&mut b, optional, 0x20b);
+    le32(&mut b, optional + 16, 0x1000);
+    le32(&mut b, optional + 20, 0x1000);
+    le64(&mut b, optional + 24, 0x1_4000_0000);
+    le32(&mut b, optional + 32, 0x1000);
+    le32(&mut b, optional + 36, 0x200);
+    le16(&mut b, optional + 40, 6);
+    le16(&mut b, optional + 48, 6);
+    le32(&mut b, optional + 56, rdata_rva + rva_align(rdata_raw));
+    le32(&mut b, optional + 60, 0x200);
+    le16(&mut b, optional + 68, 3);
+    le32(&mut b, optional + 108, 16);
+    for (index, (name, size, rva, raw_size, raw, characteristics)) in [
+        (
+            &b".text\0\0\0"[..],
+            text.len() as u32,
+            0x1000,
+            text_raw,
+            0x200,
+            0x6000_0020_u32,
+        ),
+        (
+            &b".rdata\0\0"[..],
+            rdata.len() as u32,
+            rdata_rva,
+            rdata_raw,
+            0x200 + text_raw,
+            0x4000_0040,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = 0x188 + index * 40;
+        put(&mut b, at, name);
+        le32(&mut b, at + 8, size.max(1));
+        le32(&mut b, at + 12, rva);
+        le32(&mut b, at + 16, raw_size);
+        le32(&mut b, at + 20, raw);
+        le32(&mut b, at + 36, characteristics);
+    }
+    put(&mut b, 0x200, text);
+    put(&mut b, (0x200 + text_raw) as usize, rdata);
+    b
+}
+
 pub const MACHO_LIBRARY: &str = "/usr/lib/libSystem.B.dylib";
 
 /// Thin 64-bit little-endian x86-64 Mach-O executable.

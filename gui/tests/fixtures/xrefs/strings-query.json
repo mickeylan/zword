@@ -1,0 +1,51 @@
+{
+ "index": {
+  "architecture": "aarch64",
+  "binary_id": "fa99ce51da3a4a6f78970656029e3b9f63340c600aab105f155f5a7cff497504",
+  "file_offset_base": "universal_parent",
+  "format": "macho",
+  "index_id": "85bac9d287287145b6a4e13fd5ddd501bd9572e686aac50ffb9a775029f67cb4",
+  "profile": "native-strings-v2",
+  "schema_version": 1,
+  "status": "complete",
+  "warnings": []
+ },
+ "next_offset": null,
+ "offset": 0,
+ "provenance": {
+  "inferred": [
+   "encoding",
+   "string boundaries",
+   "evidence",
+   "confidence"
+  ],
+  "observed": [
+   "file_offset",
+   "byte_length",
+   "text bytes",
+   "nul_terminated",
+   "section",
+   "segment",
+   "address (from loader tables)"
+  ]
+ },
+ "status": "complete",
+ "strings": [
+  {
+   "address": "0x100004e06",
+   "byte_length": 97,
+   "chars": 97,
+   "confidence": "high",
+   "encoding": "ascii",
+   "evidence": "terminated_read_only_data",
+   "file_offset": 85510,
+   "nul_terminated": true,
+   "ordinal": 146,
+   "section": "__cstring",
+   "segment": "__TEXT",
+   "text": "usage: ls [-@ABCFGHILOPRSTUWXabcdefghiklmnopqrstuvwxy1%%,] [--color=when] [-D format] [file ...]\n",
+   "text_truncated": false
+  }
+ ],
+ "total": 1
+}

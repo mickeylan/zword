@@ -28,6 +28,7 @@ mod aarch64_system_ir;
 pub use aarch64_intrinsic::{
     Aarch64IntrinsicOp, Aarch64Permute, Aarch64Reduction, Aarch64VectorCompare,
 };
+pub(crate) use aarch64_system_ir::TINDEX;
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
 mod mips_delay;
@@ -487,6 +488,44 @@ pub(crate) fn lift_aarch64_record(
     record: &InstructionRecord,
     schema_version: u32,
 ) -> InstructionIr {
+    lift_aarch64_record_with_x1(graph, record, schema_version, false)
+}
+
+/// As [`lift_aarch64_record`], with the arm64e.x1 words of semantic profile
+/// bit 63 (`aarch64_ir::lift_arm64e_x1`) lifted where `arm64e_x1` is set.
+pub(crate) fn lift_aarch64_record_with_x1(
+    graph: &FunctionGraph,
+    record: &InstructionRecord,
+    schema_version: u32,
+    arm64e_x1: bool,
+) -> InstructionIr {
+    lift_aarch64_record_with_layers(
+        graph,
+        record,
+        schema_version,
+        arm64e_x1,
+        false,
+        false,
+        false,
+    )
+}
+
+/// As [`lift_aarch64_record_with_x1`], with the TCHANGEF and TCHANGEB
+/// records of semantic profile bit 65 ([`tindex_change_word`]) lifted
+/// where `tindex_changes` is set, and the FCCMP and FCCMPE records of bit
+/// 69 ([`aarch64_ir::lift_conditional_compare`]) where
+/// `conditional_compares` is set, and the SIMD conversions and FABD of bit
+/// 74 ([`aarch64_ir::lift_simd_conversion`]) where `simd_conversions` is
+/// set.
+fn lift_aarch64_record_with_layers(
+    graph: &FunctionGraph,
+    record: &InstructionRecord,
+    schema_version: u32,
+    arm64e_x1: bool,
+    tindex_changes: bool,
+    conditional_compares: bool,
+    simd_conversions: bool,
+) -> InstructionIr {
     let mut lifted = aarch64_ir::lift_record(
         record,
         graph.schema_version >= crate::analysis::AARCH64_REGISTER_OFFSET_SCHEMA,
@@ -513,7 +552,235 @@ pub(crate) fn lift_aarch64_record(
         lifted.status = status;
         lifted.effects = effects;
     }
+    // Profile bit 63 likewise, after both.
+    if arm64e_x1
+        && lifted.status == LiftStatus::Opaque
+        && let Some(word) = aarch64_system_word(record)
+        && let Some((status, effects)) = aarch64_ir::lift_arm64e_x1(word, record.address)
+    {
+        lifted.status = status;
+        lifted.effects = effects;
+    }
+    // Profile bit 65 likewise, after all three: the vendored decoder has no
+    // encoding for these words, so every earlier lift leaves them opaque.
+    if tindex_changes
+        && schema_version >= AARCH64_SYSTEM_IR_SCHEMA_VERSION
+        && lifted.status == LiftStatus::Opaque
+        && let Some(word) = tindex_change_word(graph, record)
+        && let Some((status, effects)) = aarch64_system_ir::tindex_change(word)
+    {
+        lifted.status = status;
+        lifted.effects = effects;
+    }
+    // Profile bit 69 likewise, after all four: every earlier lift leaves
+    // FCCMP and FCCMPE opaque.
+    if conditional_compares
+        && schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
+        && lifted.status == LiftStatus::Opaque
+        && let Some(word) = conditional_compare_word(graph, record)
+        && let Some((status, effects)) = aarch64_ir::lift_conditional_compare(word)
+    {
+        lifted.status = status;
+        lifted.effects = effects;
+    }
+    // Profile bit 74 likewise, after all five: every earlier lift leaves
+    // these words opaque.
+    if simd_conversions
+        && schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
+        && lifted.status == LiftStatus::Opaque
+        && let Some(word) = simd_conversion_word(graph, record)
+        && let Some((status, effects)) = aarch64_ir::lift_simd_conversion(word)
+    {
+        lifted.status = status;
+        lifted.effects = effects;
+    }
     lifted
+}
+
+/// The word of a Mach-O AArch64 record that semantic profile bit 74 lifts:
+/// a single- or double-precision SIMD scalar or vector SCVTF, UCVTF,
+/// FCVTZS or FCVTZU (vector, integer), or FABD (Arm DDI 0602).
+fn simd_conversion_word(graph: &FunctionGraph, record: &InstructionRecord) -> Option<u32> {
+    (graph.format == "macho" && crate::aarch64::is_aarch64(&graph.architecture))
+        .then(|| aarch64_system_word(record))
+        .flatten()
+        .filter(|&word| aarch64_ir::lift_simd_conversion(word).is_some())
+}
+
+/// Whether semantic profile bit 74 may change the lift of `graph`: a
+/// record [`simd_conversion_word`] accepts.
+pub(crate) fn graph_has_aarch64_simd_conversions(
+    graph: &FunctionGraph,
+    schema_version: u32,
+) -> bool {
+    schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .chain(
+                graph
+                    .exception_cleanup
+                    .iter()
+                    .flat_map(|cleanup| &cleanup.blocks),
+            )
+            .flat_map(|block| &block.instructions)
+            .any(|record| simd_conversion_word(graph, record).is_some())
+}
+
+/// The word of a single- or double-precision FCCMP or FCCMPE record of a
+/// Mach-O AArch64 graph (Arm DDI 0602, "FCCMP", "FCCMPE").
+fn conditional_compare_word(graph: &FunctionGraph, record: &InstructionRecord) -> Option<u32> {
+    (graph.format == "macho" && crate::aarch64::is_aarch64(&graph.architecture))
+        .then(|| aarch64_system_word(record))
+        .flatten()
+        .filter(|&word| aarch64_ir::is_conditional_compare(word))
+}
+
+/// Whether semantic profile bit 69 changes the lift of `graph`: a record
+/// [`conditional_compare_word`] accepts, which every earlier lift leaves
+/// opaque.
+pub(crate) fn graph_has_aarch64_conditional_compares(
+    graph: &FunctionGraph,
+    schema_version: u32,
+) -> bool {
+    schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .chain(
+                graph
+                    .exception_cleanup
+                    .iter()
+                    .flat_map(|cleanup| &cleanup.blocks),
+            )
+            .flat_map(|block| &block.instructions)
+            .any(|record| conditional_compare_word(graph, record).is_some())
+}
+
+/// Whether a Mach-O AArch64 graph has an indirect branch without a
+/// recovered table: the jumps semantic profile bit 70 may judge as tail
+/// calls (`structure_tail::IndexWalk`).
+pub(crate) fn graph_has_aarch64_open_jumps(graph: &FunctionGraph) -> bool {
+    graph.format == "macho"
+        && crate::aarch64::is_aarch64(&graph.architecture)
+        && graph
+            .blocks
+            .iter()
+            .chain(
+                graph
+                    .exception_cleanup
+                    .iter()
+                    .flat_map(|cleanup| &cleanup.blocks),
+            )
+            .flat_map(|block| &block.instructions)
+            .any(|record| record.flow == "indirect_branch" && record.jump_table.is_none())
+}
+
+/// The word of a TCHANGEF or TCHANGEB record (`aarch64_ext::
+/// decode_tindex_change`) that a Mach-O AArch64 graph continues after, as
+/// only the analyzer of sweeps v156 and v157 and one-function commands
+/// decodes it. Every earlier analyzer ends its path there, the record's
+/// flow `opaque`.
+fn tindex_change_word(graph: &FunctionGraph, record: &InstructionRecord) -> Option<u32> {
+    (graph.format == "macho"
+        && crate::aarch64::is_aarch64(&graph.architecture)
+        && record.flow == "next")
+        .then(|| aarch64_system_word(record))
+        .flatten()
+        .filter(|&word| crate::aarch64_ext::decode_tindex_change(word).is_some())
+}
+
+/// Whether semantic profile bit 65 changes the lift of `graph`: a record
+/// [`tindex_change_word`] accepts, which every earlier lift leaves opaque.
+pub(crate) fn graph_has_tindex_changes(graph: &FunctionGraph, schema_version: u32) -> bool {
+    schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .chain(
+                graph
+                    .exception_cleanup
+                    .iter()
+                    .flat_map(|cleanup| &cleanup.blocks),
+            )
+            .flat_map(|block| &block.instructions)
+            .any(|record| tindex_change_word(graph, record).is_some())
+}
+
+/// Whether semantic profile bit 66 can change the text of `graph`: a
+/// Mach-O AArch64 graph with an A64 scalar floating-point instruction (the
+/// encoding group with bit 30 clear and bits 28 to 25 set: conversions,
+/// data processing, comparisons and selects, Arm ARM C4.1.96), whose
+/// lift is an `Aarch64Float` or `Aarch64FloatFixed` effect where it is
+/// modeled.
+pub(crate) fn graph_has_aarch64_scalar_floats(graph: &FunctionGraph, schema_version: u32) -> bool {
+    graph.format == "macho"
+        && crate::aarch64::is_aarch64(&graph.architecture)
+        && schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .chain(
+                graph
+                    .exception_cleanup
+                    .iter()
+                    .flat_map(|cleanup| &cleanup.blocks),
+            )
+            .flat_map(|block| &block.instructions)
+            .filter_map(aarch64_system_word)
+            .any(|word| word & 0x5e00_0000 == 0x1e00_0000)
+}
+
+/// Whether semantic profile bit 67 may change the text of `graph`: a
+/// Mach-O AArch64 graph with an instruction that may write X1 (or W1)
+/// (`decompile::pair_results::may_write_x1`), as one whose value the
+/// pair-results layer may show as the high half of a result does.
+pub(crate) fn graph_may_write_aarch64_x1(graph: &FunctionGraph, schema_version: u32) -> bool {
+    graph.format == "macho"
+        && crate::aarch64::is_aarch64(&graph.architecture)
+        && schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(aarch64_system_word)
+            .any(|word| {
+                crate::aarch64::decode(&word.to_le_bytes()).is_ok_and(|instruction| {
+                    crate::decompile::pair_results::may_write_x1(&instruction)
+                })
+            })
+}
+
+/// Whether semantic profile bit 63 changes the lift of `graph`: a Mach-O
+/// AArch64 graph with a decoded instruction (not `invalid`) that
+/// `aarch64_ir::lift_arm64e_x1` lifts and the lift without the layer leaves
+/// opaque. Only arm64e.x1 traversal decodes the FEAT_CSSC, FEAT_CPA and
+/// FEAT_CMPBR words (`crate::aarch64_ext`); other graphs record them as
+/// invalid.
+pub(crate) fn graph_has_arm64e_x1_words(graph: &FunctionGraph, schema_version: u32) -> bool {
+    if graph.format != "macho"
+        || !crate::aarch64::is_aarch64(&graph.architecture)
+        || schema_version < NATIVE_COVERAGE_IR_SCHEMA_VERSION
+    {
+        return false;
+    }
+    let changes = |record: &InstructionRecord| {
+        aarch64_system_word(record).is_some_and(|word| {
+            aarch64_ir::lift_arm64e_x1(word, record.address).is_some()
+                && lift_aarch64_record(graph, record, schema_version).status == LiftStatus::Opaque
+        })
+    };
+    graph
+        .blocks
+        .iter()
+        .chain(
+            graph
+                .exception_cleanup
+                .iter()
+                .flat_map(|cleanup| &cleanup.blocks),
+        )
+        .flat_map(|block| &block.instructions)
+        .any(changes)
 }
 
 fn aarch64_system_word(record: &InstructionRecord) -> Option<u32> {
@@ -672,6 +939,36 @@ impl RegisterName {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// The AArch64 general register name `x<number>`, shared without formatting
+/// it: the lifters name a register for every operand they read or write.
+pub(crate) fn aarch64_x(number: u32) -> RegisterName {
+    numbered_name(&AARCH64_X_NAMES, 'x', number)
+}
+
+/// The AArch64 vector register name `v<number>`, as [`aarch64_x`].
+pub(crate) fn aarch64_v(number: u32) -> RegisterName {
+    numbered_name(&AARCH64_V_NAMES, 'v', number)
+}
+
+const AARCH64_X_NAMES: [&str; 32] = [
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+    "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27",
+    "x28", "x29", "x30", "x31",
+];
+
+const AARCH64_V_NAMES: [&str; 32] = [
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14",
+    "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+    "v28", "v29", "v30", "v31",
+];
+
+fn numbered_name(names: &[&str; 32], prefix: char, number: u32) -> RegisterName {
+    match names.get(number as usize) {
+        Some(name) => RegisterName::new(name),
+        None => RegisterName::new(&format!("{prefix}{number}")),
     }
 }
 
@@ -2449,6 +2746,24 @@ pub enum Aarch64FloatOp {
         round: Aarch64RoundingMode,
         exact: bool,
     },
+    /// FCCMP (`signaling` false) or FCCMPE, from semantic profile bit 69:
+    /// when the pre-instruction NZCV satisfies `code` (Arm's
+    /// ConditionHolds, true for AL and NV), NZCV receives the flags of the
+    /// comparison as FCMP (FCMPE) sets them and FPSR the exceptions that
+    /// comparison raises; otherwise NZCV receives `fallback` (bit 3 N, bit
+    /// 2 Z, bit 1 C, bit 0 V) and FPSR keeps its value.
+    ConditionalCompare {
+        code: u8,
+        fallback: u8,
+        signaling: bool,
+    },
+    /// FABD (scalar), from semantic profile bit 74: Arm's
+    /// `FPAbs(FPSub(n, m, FPCR), FPCR)`. The subtraction rounds under
+    /// FPCR and raises its exceptions in FPSR; FPAbs clears the sign bit
+    /// of the difference, except that with FEAT_AFP and FPCR.AH set a NaN
+    /// difference is returned unchanged. The destination merges its upper
+    /// bits from Rn (not Rd) when Arm's IsMerging(FPCR) holds.
+    AbsoluteDifference,
 }
 
 impl Aarch64FloatOp {
@@ -2467,11 +2782,18 @@ impl Aarch64FloatOp {
             Self::SquareRoot => "fsqrt",
             Self::Compare => "fcmp",
             Self::CompareSignaling => "fcmpe",
+            Self::ConditionalCompare {
+                signaling: false, ..
+            } => "fccmp",
+            Self::ConditionalCompare {
+                signaling: true, ..
+            } => "fccmpe",
             Self::Convert => "fcvt",
             Self::Maximum => "fmax",
             Self::Minimum => "fmin",
             Self::MaximumNumber => "fmaxnm",
             Self::MinimumNumber => "fminnm",
+            Self::AbsoluteDifference => "fabd",
             Self::RoundToIntegral { round, exact } => match round {
                 Aarch64RoundingMode::NearestEven => "frintn",
                 Aarch64RoundingMode::NearestAway => "frinta",
@@ -2499,8 +2821,24 @@ impl Aarch64FloatOp {
         }
     }
 
+    /// Whether the operation writes NZCV and no register.
     pub(crate) fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Compare | Self::CompareSignaling | Self::ConditionalCompare { .. }
+        )
+    }
+
+    /// Whether NZCV is the comparison's flags whatever it held before: FCMP
+    /// and FCMPE, not FCCMP.
+    pub(crate) fn is_unconditional_comparison(self) -> bool {
         matches!(self, Self::Compare | Self::CompareSignaling)
+    }
+
+    /// Whether the operation reads the pre-instruction NZCV (FCCMP's
+    /// condition).
+    pub(crate) fn reads_nzcv(self) -> bool {
+        matches!(self, Self::ConditionalCompare { .. })
     }
 
     pub(crate) fn updates_fpsr(self) -> bool {
@@ -2515,8 +2853,29 @@ pub enum Aarch64VectorFloatOp {
     Multiply,
     FusedMultiplyAdd,
     Negate,
-    NarrowConvert { upper: bool },
+    NarrowConvert {
+        upper: bool,
+    },
     ConvertToSignedNearestEven,
+    /// SCVTF (vector, integer), from semantic profile bit 74: each lane's
+    /// signed integer converted by Arm's FixedToFP with no fraction bits,
+    /// rounded by FPCR.RMode (FPRoundingMode(FPCR)); zero gives +0.
+    ConvertFromSigned,
+    /// UCVTF (vector, integer), bit 74: as `ConvertFromSigned` for an
+    /// unsigned lane.
+    ConvertFromUnsigned,
+    /// FCVTZS (vector, integer), bit 74: each lane by Arm's FPToFixed
+    /// rounding toward zero, saturating to the signed lane range (SatQ);
+    /// a NaN gives 0. FPCR's other controls (flush to zero, FEAT_AFP's AH)
+    /// still apply to the input.
+    ConvertToSignedTowardZero,
+    /// FCVTZU (vector, integer), bit 74: as `ConvertToSignedTowardZero`,
+    /// saturating to the unsigned lane range.
+    ConvertToUnsignedTowardZero,
+    /// FABD (vector), bit 74: each lane is Arm's `FPAbs(FPSub(n, m,
+    /// FPCR), FPCR)`; with FEAT_AFP and FPCR.AH set a NaN difference keeps
+    /// its sign, otherwise the sign bit is cleared.
+    AbsoluteDifference,
 }
 
 impl Aarch64VectorFloatOp {
@@ -2529,12 +2888,17 @@ impl Aarch64VectorFloatOp {
             Self::NarrowConvert { upper: false } => "fcvtn",
             Self::NarrowConvert { upper: true } => "fcvtn2",
             Self::ConvertToSignedNearestEven => "fcvtns",
+            Self::ConvertFromSigned => "scvtf",
+            Self::ConvertFromUnsigned => "ucvtf",
+            Self::ConvertToSignedTowardZero => "fcvtzs",
+            Self::ConvertToUnsignedTowardZero => "fcvtzu",
+            Self::AbsoluteDifference => "fabd",
         }
     }
 
     pub(crate) fn operand_count(self) -> usize {
         match self {
-            Self::Add | Self::Multiply => 2,
+            Self::Add | Self::Multiply | Self::AbsoluteDifference => 2,
             Self::FusedMultiplyAdd => 3,
             _ => 1,
         }
@@ -3777,7 +4141,7 @@ impl Aarch64SystemOp {
     /// X0-X5; HVC and SMC the function identifier and arguments in X0-X7.
     pub(crate) fn call_arguments(self, name: &str) -> &'static [&'static str] {
         match self {
-            Self::SupervisorCall if name == "darwin_svc" => {
+            Self::SupervisorCall if matches!(name, "darwin_svc" | "darwin_exit") => {
                 &["x16", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
             }
             Self::SupervisorCall => &["x8", "x0", "x1", "x2", "x3", "x4", "x5"],
@@ -4369,6 +4733,211 @@ pub(crate) fn arm32_vfp_modeled(mode: crate::arm32::ArmMode, word: u32) -> bool 
 }
 
 pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u32) -> FunctionIr {
+    lift_function_with_leavew(graph, schema_version, false)
+}
+
+/// [`lift_function_for_schema`], with the arm64e.x1 words of profile bit 63
+/// lifted when `arm64e_x1` is set: the callee summaries of an arm64e.x1
+/// image (`callee_effects`), which no earlier build made.
+pub(crate) fn lift_function_for_schema_x1(
+    graph: &FunctionGraph,
+    schema_version: u32,
+    arm64e_x1: bool,
+) -> FunctionIr {
+    lift_function_with_layers(graph, schema_version, false, arm64e_x1, false, false, false)
+}
+
+pub(crate) fn lift_function_for_profile(
+    graph: &FunctionGraph,
+    profile: &crate::decompile::profile::SemanticProfile,
+) -> FunctionIr {
+    let mut ir = lift_function_with_layers(
+        graph,
+        profile.ir_schema,
+        profile.has_leavew(),
+        profile.has_arm64e_x1(),
+        profile.has_tindex_changes(),
+        profile.has_a64_gaps(),
+        profile.has_simd_conversions(),
+    );
+    if profile.has_darwin_exit() {
+        mark_darwin_exits(graph, &mut ir);
+    }
+    if profile.has_linux_exit() {
+        mark_linux_exits(graph, &mut ir);
+    }
+    ir
+}
+
+/// The Linux system calls a graph ends its paths at, with the name of each:
+/// a `svc #0` of an ELF AArch64 graph that the analysis records without a
+/// successor, with the evidence `analysis::LINUX_EXIT_WARNING_PREFIX`.
+fn linux_exit_calls(graph: &FunctionGraph) -> Vec<(u64, &'static str)> {
+    if graph.format != "elf" || !crate::aarch64::is_aarch64(&graph.architecture) {
+        return Vec::new();
+    }
+    let ended: Vec<(u64, &'static str)> = graph
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            let rest = warning
+                .strip_prefix(crate::analysis::LINUX_EXIT_WARNING_PREFIX)?
+                .strip_prefix("0x")?;
+            let end = rest.find(|c: char| !c.is_ascii_hexdigit())?;
+            let address = u64::from_str_radix(&rest[..end], 16).ok()?;
+            let (_, name) = rest[end..]
+                .strip_prefix(": X8 is ")?
+                .strip_suffix(", which does not return")?
+                .split_once(", ")?;
+            let name = match name {
+                "exit" => "linux_exit",
+                "exit_group" => "linux_exit_group",
+                "rt_sigreturn" => "linux_rt_sigreturn",
+                _ => return None,
+            };
+            Some((address, name))
+        })
+        .collect();
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|record| {
+            let (_, name) = ended
+                .iter()
+                .find(|(address, _)| *address == record.address)?;
+            (record.bytes == "010000d4" && record.flow == "trap" && record.successors.is_empty())
+                .then_some((record.address, *name))
+        })
+        .collect()
+}
+
+/// Whether profile bit 59 changes the lift of `graph`
+/// ([`linux_exit_calls`]).
+pub(crate) fn graph_has_linux_exit(graph: &FunctionGraph, schema_version: u32) -> bool {
+    schema_version >= AARCH64_SYSTEM_IR_SCHEMA_VERSION && !linux_exit_calls(graph).is_empty()
+}
+
+/// Whether `name` is the lifted name of a Linux system call that does not
+/// return to the next instruction (profile bit 59, [`mark_linux_exits`]).
+pub(crate) fn is_linux_exit_call(name: &str) -> bool {
+    matches!(
+        name,
+        "linux_exit" | "linux_exit_group" | "linux_rt_sigreturn"
+    )
+}
+
+/// Profile bit 59: each Linux system call the graph ends a path at is lifted
+/// as `linux_exit`, `linux_exit_group` or `linux_rt_sigreturn`, which the
+/// SSA build ends without a continuation.
+fn mark_linux_exits(graph: &FunctionGraph, ir: &mut FunctionIr) {
+    let exits = linux_exit_calls(graph);
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        let Some((_, exit)) = exits
+            .iter()
+            .find(|(address, _)| *address == instruction.address)
+        else {
+            continue;
+        };
+        for effect in &mut instruction.effects {
+            if let Effect::Aarch64System {
+                op: Aarch64SystemOp::SupervisorCall,
+                name,
+                ..
+            } = effect
+                && name == "svc"
+            {
+                (*exit).clone_into(name);
+            }
+        }
+    }
+}
+
+/// The Darwin `exit` calls a graph ends its paths at: a `svc #0x80` the
+/// analysis records without a successor, with the evidence
+/// `analysis::DARWIN_EXIT_WARNING_PREFIX`.
+fn darwin_exit_addresses(graph: &FunctionGraph) -> Vec<u64> {
+    if graph.format != "macho" || !crate::aarch64::is_aarch64(&graph.architecture) {
+        return Vec::new();
+    }
+    let ended: Vec<u64> = graph
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            let rest = warning
+                .strip_prefix(crate::analysis::DARWIN_EXIT_WARNING_PREFIX)?
+                .strip_prefix("0x")?;
+            let end = rest.find(|c: char| !c.is_ascii_hexdigit())?;
+            u64::from_str_radix(&rest[..end], 16).ok()
+        })
+        .collect();
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|record| {
+            ended.contains(&record.address)
+                && record.bytes == "011000d4"
+                && record.flow == "trap"
+                && record.successors.is_empty()
+        })
+        .map(|record| record.address)
+        .collect()
+}
+
+/// Whether profile bit 64 changes the lift of `graph`
+/// ([`darwin_exit_addresses`]).
+pub(crate) fn graph_has_darwin_exit(graph: &FunctionGraph, schema_version: u32) -> bool {
+    schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION && !darwin_exit_addresses(graph).is_empty()
+}
+
+/// Profile bit 64: each Darwin `exit` call of the graph is lifted as
+/// `darwin_exit`, which the SSA build ends without a continuation.
+fn mark_darwin_exits(graph: &FunctionGraph, ir: &mut FunctionIr) {
+    let exits = darwin_exit_addresses(graph);
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        if !exits.contains(&instruction.address) {
+            continue;
+        }
+        for effect in &mut instruction.effects {
+            if let Effect::Aarch64System {
+                op: Aarch64SystemOp::SupervisorCall,
+                name,
+                ..
+            } = effect
+                && name == "darwin_svc"
+            {
+                "darwin_exit".clone_into(name);
+            }
+        }
+    }
+}
+
+fn lift_function_with_leavew(
+    graph: &FunctionGraph,
+    schema_version: u32,
+    leavew: bool,
+) -> FunctionIr {
+    lift_function_with_layers(graph, schema_version, leavew, false, false, false, false)
+}
+
+fn lift_function_with_layers(
+    graph: &FunctionGraph,
+    schema_version: u32,
+    leavew: bool,
+    arm64e_x1: bool,
+    tindex_changes: bool,
+    conditional_compares: bool,
+    simd_conversions: bool,
+) -> FunctionIr {
     let convention = CallConvention::for_image(&graph.format, &graph.architecture)
         .or_else(|| aapcs32_graph(graph, schema_version).then_some(CallConvention::Aapcs32));
     let mut exact_count = 0;
@@ -4495,9 +5064,17 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                             schema_version >= SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
                         )
                     } else if crate::aarch64::is_aarch64(&graph.architecture) {
-                        lift_aarch64_record(graph, record, schema_version)
+                        lift_aarch64_record_with_layers(
+                            graph,
+                            record,
+                            schema_version,
+                            arm64e_x1,
+                            tindex_changes,
+                            conditional_compares,
+                            simd_conversions,
+                        )
                     } else if graph.architecture == "x86_64" {
-                        let mut lifted = lift_record_for_schema(record, schema_version);
+                        let mut lifted = lift_record_with_leavew(record, schema_version, leavew);
                         // INT 29h is a Windows service, so only a PE image
                         // gives it a meaning beyond a software interrupt.
                         if schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -4620,7 +5197,8 @@ pub(crate) fn lift_function_for_schema(graph: &FunctionGraph, schema_version: u3
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
-                        let mut lifted = x86_32_ir::lift_record(record, schema_version);
+                        let mut lifted =
+                            x86_32_ir::lift_record_with_leavew(record, schema_version, leavew);
                         // INT 29h is the Windows fast-fail service on i386
                         // too (IR schema 49).
                         // INT3 is a breakpoint, as on x86-64.
@@ -4937,6 +5515,50 @@ pub(crate) fn graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
             })
 }
 
+pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph, schema_version: u32) -> bool {
+    let bitness = match graph.architecture.as_str() {
+        "x86_64" if schema_version >= X86_CORE_IR_SCHEMA_VERSION => 64,
+        "i386"
+            if schema_version >= I386_IR_SCHEMA_VERSION
+                && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT) =>
+        {
+            32
+        }
+        _ => return false,
+    };
+    let has_leavew = |block: &crate::analysis::Block| {
+        block.instructions.iter().any(|record| {
+            let bytes = record.bytes.as_slice();
+            if record.flow != "next"
+                || !(2..=15).contains(&bytes.len())
+                || bytes.len() != record.size as usize
+                || bytes.last() != Some(&0xc9)
+                || (bitness == 32 && record.address > u64::from(u32::MAX))
+            {
+                return false;
+            }
+            let instruction =
+                Decoder::with_ip(bitness, bytes, record.address, DecoderOptions::NONE).decode();
+            instruction.len() == bytes.len() && is_x86_leavew(record, &instruction)
+        })
+    };
+    graph.blocks.iter().any(has_leavew)
+        || (crate::decompile::pe_catch::has_continuations(graph)
+            && graph
+                .exception_cleanup
+                .iter()
+                .flat_map(|cleanup| &cleanup.blocks)
+                .any(has_leavew))
+}
+
+fn is_x86_leavew(record: &InstructionRecord, instruction: &Instruction) -> bool {
+    record.flow == "next"
+        && instruction.code() == iced_x86::Code::Leavew
+        && !instruction.has_lock_prefix()
+        && !instruction.has_rep_prefix()
+        && !instruction.has_repne_prefix()
+}
+
 /// Whether the record's bytes hold, within their first six, the opcode pair
 /// of a legacy packed conversion: `0F 5A`, `0F 5B` or `0F E6`.
 fn packed_convert_candidate(record: &InstructionRecord) -> bool {
@@ -5045,6 +5667,14 @@ pub(crate) fn graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
 }
 
 fn lift_record_for_schema(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
+    lift_record_with_leavew(record, schema_version, false)
+}
+
+fn lift_record_with_leavew(
+    record: &InstructionRecord,
+    schema_version: u32,
+    leavew: bool,
+) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
         return opaque(record, "invalid source byte encoding");
@@ -5065,7 +5695,19 @@ fn lift_record_for_schema(record: &InstructionRecord, schema_version: u32) -> In
         );
     }
     let expanded_x86 = schema_version > LEGACY_IR_SCHEMA_VERSION;
-    let (status, effects) = if expanded_x86
+    let (status, effects) = if leavew
+        && schema_version >= X86_CORE_IR_SCHEMA_VERSION
+        && is_x86_leavew(record, &instruction)
+    {
+        (
+            LiftStatus::Exact,
+            x86_core::leave_with_operand(
+                register_slice(iced_x86::Register::RBP).expect("RBP is a general-purpose register"),
+                register_slice(iced_x86::Register::RSP).expect("RSP is a general-purpose register"),
+                register_slice(iced_x86::Register::BP).expect("BP is a general-purpose register"),
+            ),
+        )
+    } else if expanded_x86
         && bytes[..length] == [0xf3, 0x0f, 0x1e, 0xfa]
         && instruction.mnemonic() == Mnemonic::Endbr64
     {
@@ -7626,6 +8268,165 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) mod linux_exit_tests {
+    use super::*;
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+
+    const ENTRY: u64 = 0x1000;
+    const SVC: u64 = 0x1004;
+
+    /// `mov w8, #94; svc #0`, bionic's `_exit`, in an ELF AArch64 graph
+    /// that ends at the `svc`: with the evidence of the analyzer of sweep
+    /// v180 (`marked`), or as every earlier analyzer ended it, a trap with an
+    /// unknown continuation.
+    pub(crate) fn graph(marked: bool) -> FunctionGraph {
+        let record =
+            |address: u64, word: u32, flow: &'static str, next: &[u64]| InstructionRecord {
+                address,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
+                text: String::new(),
+                flow: flow.into(),
+                successors: next.iter().copied().collect(),
+                jump_table: None,
+                go_call: None,
+                thumb_it: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: "elf".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: ENTRY,
+            limits: Limits {
+                max_instructions: 8,
+                max_blocks: 8,
+            },
+            status: if marked {
+                AnalysisStatus::Complete
+            } else {
+                AnalysisStatus::Partial
+            },
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: 2,
+            blocks: vec![Block {
+                start: ENTRY,
+                instructions: vec![
+                    record(ENTRY, 0x5280_0bc8, "next", &[SVC]),
+                    record(SVC, 0xd400_0001, "trap", &[]),
+                ],
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: vec![if marked {
+                format!(
+                    "{}0x{SVC:x}: X8 is 94, exit_group, which does not return",
+                    crate::analysis::LINUX_EXIT_WARNING_PREFIX
+                )
+            } else {
+                format!("interrupt or exception at 0x{SVC:x}")
+            }],
+        }
+    }
+
+    fn svc_name(ir: &FunctionIr) -> String {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| instruction.address == SVC)
+            .flat_map(|instruction| &instruction.effects)
+            .find_map(|effect| match effect {
+                Effect::Aarch64System { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .expect("the svc lifts to a system call")
+    }
+
+    #[test]
+    fn only_the_exit_layer_lifts_a_marked_exit_call_by_its_name() {
+        let now = profile::current();
+        let before = profile::before_linux_exit();
+        let marked = graph(true);
+        let unmarked = graph(false);
+        assert_eq!(
+            svc_name(&lift_function_for_profile(&marked, now)),
+            "linux_exit_group"
+        );
+        assert_eq!(svc_name(&lift_function_for_profile(&marked, before)), "svc");
+        // A graph of an earlier analyzer keeps its lift under the layer.
+        assert_eq!(svc_name(&lift_function_for_profile(&unmarked, now)), "svc");
+        assert!(!graph_has_linux_exit(&unmarked, now.ir_schema));
+        assert!(graph_has_linux_exit(&marked, now.ir_schema));
+        // So does a marked call that is not `svc #0`, or has a successor,
+        // or is not in an ELF image.
+        let mut other = graph(true);
+        other.blocks[0].instructions[1].bytes =
+            crate::analysis::RecordBytes::new(&0xd400_0021_u32.to_le_bytes());
+        assert!(!graph_has_linux_exit(&other, now.ir_schema));
+        let mut continues = graph(true);
+        continues.blocks[0].instructions[1].successors.push(SVC + 4);
+        assert!(!graph_has_linux_exit(&continues, now.ir_schema));
+        let mut macho = graph(true);
+        macho.format = "macho".to_owned();
+        assert!(!graph_has_linux_exit(&macho, now.ir_schema));
+        // Each name of the evidence lifts as its own call.
+        for (number, name) in [(93, "exit"), (139, "rt_sigreturn")] {
+            let mut renamed = graph(true);
+            renamed.warnings = vec![format!(
+                "{}0x{SVC:x}: X8 is {number}, {name}, which does not return",
+                crate::analysis::LINUX_EXIT_WARNING_PREFIX
+            )];
+            assert_eq!(
+                svc_name(&lift_function_for_profile(&renamed, now)),
+                format!("linux_{name}")
+            );
+        }
+        // The call still passes the number in X8 and its arguments.
+        for name in ["linux_exit", "linux_exit_group", "linux_rt_sigreturn"] {
+            assert!(is_linux_exit_call(name));
+            assert_eq!(
+                Aarch64SystemOp::SupervisorCall.call_arguments(name),
+                Aarch64SystemOp::SupervisorCall.call_arguments("svc")
+            );
+        }
+        assert!(!is_linux_exit_call("svc"));
+    }
+
+    /// Under the layer the `exit_group` call ends the function as a call
+    /// that does not return; before it, the end is an unknown continuation.
+    #[test]
+    fn a_linux_exit_call_prints_as_a_call_that_does_not_return() {
+        let marked = graph(true);
+        let before = run(&marked, &Context::for_profile(profile::before_linux_exit()));
+        let after = run(&marked, &Context::current());
+        assert!(after.profile.has_linux_exit());
+        assert!(!before.profile.has_linux_exit());
+        let (before, after) = (before.decompilation.text(), after.decompilation.text());
+        assert!(before.contains("__unknown_continuation()"), "{before}");
+        assert!(after.contains("__linux_exit_group_0x0("), "{after}");
+        assert!(after.contains("__trap();"), "{after}");
+        assert!(!after.contains("__unknown_continuation"), "{after}");
+        // An earlier analyzer's graph prints as it did.
+        let unmarked = graph(false);
+        assert_eq!(
+            run(&unmarked, &Context::current()).decompilation.text(),
+            run(
+                &unmarked,
+                &Context::for_profile(profile::before_linux_exit())
+            )
+            .decompilation
+            .text()
+        );
+    }
+}
+
+#[cfg(test)]
 mod oversized_record_tests {
     use super::*;
     use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
@@ -7681,5 +8482,1059 @@ mod oversized_record_tests {
         // The instruction itself still selects both.
         assert!(graph_has_x86_packed_convert(&graph("0f5ac1")));
         assert!(graph_has_x86_xmm_argument_write(&graph("0f5ac1")));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod darwin_exit_tests {
+    use super::*;
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+
+    const ENTRY: u64 = 0x1000;
+    const SVC: u64 = 0x1004;
+
+    /// `mov x16, #1; svc #0x80`, Libsyscall's `__exit`, in a Mach-O arm64
+    /// graph that ends at the `svc`: with the evidence of the analyzer of
+    /// sweep v150 (`marked`), or as every earlier analyzer ended it, a
+    /// trap with an unknown continuation.
+    pub(crate) fn graph(marked: bool) -> FunctionGraph {
+        let record =
+            |address: u64, word: u32, flow: &'static str, next: &[u64]| InstructionRecord {
+                address,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
+                text: String::new(),
+                flow: flow.into(),
+                successors: next.iter().copied().collect(),
+                jump_table: None,
+                go_call: None,
+                thumb_it: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: "macho".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: ENTRY,
+            limits: Limits {
+                max_instructions: 8,
+                max_blocks: 8,
+            },
+            status: if marked {
+                AnalysisStatus::Complete
+            } else {
+                AnalysisStatus::Partial
+            },
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: 2,
+            blocks: vec![Block {
+                start: ENTRY,
+                instructions: vec![
+                    record(ENTRY, 0xd280_0030, "next", &[SVC]),
+                    record(SVC, 0xd400_1001, "trap", &[]),
+                ],
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: vec![if marked {
+                format!(
+                    "{}0x{SVC:x}: X16 is 1, exit, which does not return",
+                    crate::analysis::DARWIN_EXIT_WARNING_PREFIX
+                )
+            } else {
+                format!("interrupt or exception at 0x{SVC:x}")
+            }],
+        }
+    }
+
+    fn svc_name(ir: &FunctionIr) -> String {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| instruction.address == SVC)
+            .flat_map(|instruction| &instruction.effects)
+            .find_map(|effect| match effect {
+                Effect::Aarch64System { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .expect("the svc lifts to a system call")
+    }
+
+    #[test]
+    fn only_the_exit_layer_lifts_a_marked_exit_call_as_darwin_exit() {
+        let now = profile::current();
+        let before = profile::before_darwin_exit();
+        let marked = graph(true);
+        let unmarked = graph(false);
+        assert_eq!(
+            svc_name(&lift_function_for_profile(&marked, now)),
+            "darwin_exit"
+        );
+        assert_eq!(
+            svc_name(&lift_function_for_profile(&marked, before)),
+            "darwin_svc"
+        );
+        // A graph of an earlier analyzer keeps its lift under the layer.
+        assert_eq!(
+            svc_name(&lift_function_for_profile(&unmarked, now)),
+            "darwin_svc"
+        );
+        assert!(!graph_has_darwin_exit(&unmarked, now.ir_schema));
+        // So does a marked call that is not `svc #0x80`, or has a successor.
+        let mut other = graph(true);
+        other.blocks[0].instructions[1].bytes =
+            crate::analysis::RecordBytes::new(&0xd400_0001_u32.to_le_bytes());
+        assert!(!graph_has_darwin_exit(&other, now.ir_schema));
+        let mut continues = graph(true);
+        continues.blocks[0].instructions[1].successors.push(SVC + 4);
+        assert!(!graph_has_darwin_exit(&continues, now.ir_schema));
+        // The call still passes the number in X16 and its arguments.
+        assert_eq!(
+            Aarch64SystemOp::SupervisorCall.call_arguments("darwin_exit"),
+            Aarch64SystemOp::SupervisorCall.call_arguments("darwin_svc")
+        );
+    }
+
+    /// Under the layer the `exit` call ends the function as a call that
+    /// does not return; before it, the end is an unknown continuation.
+    #[test]
+    fn an_exit_call_prints_as_a_call_that_does_not_return() {
+        let marked = graph(true);
+        let before = run(
+            &marked,
+            &Context::for_profile(profile::before_darwin_exit()),
+        );
+        let after = run(&marked, &Context::current());
+        assert!(after.profile.has_darwin_exit());
+        assert!(!before.profile.has_darwin_exit());
+        let (before, after) = (before.decompilation.text(), after.decompilation.text());
+        assert!(before.contains("__unknown_continuation()"), "{before}");
+        assert!(after.contains("__darwin_exit_0x80("), "{after}");
+        assert!(after.contains("__trap();"), "{after}");
+        assert!(!after.contains("__unknown_continuation"), "{after}");
+        // An earlier analyzer's graph prints as it did.
+        let unmarked = graph(false);
+        assert_eq!(
+            run(&unmarked, &Context::current()).decompilation.text(),
+            run(
+                &unmarked,
+                &Context::for_profile(profile::before_darwin_exit())
+            )
+            .decompilation
+            .text()
+        );
+    }
+}
+
+#[cfg(test)]
+mod float_slices_tests {
+    use super::*;
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+
+    /// `stp x29, x30, [sp, #-16]!; bl 0x2000; fcmp d8, d8; cset w0, vs;
+    /// ldp x29, x30, [sp], #16; ret` in an arm64 graph of `format`: the
+    /// call keeps D8, the low half of V8, and leaves its upper half
+    /// unknown; the comparison reads only D8.
+    fn graph(format: &str) -> FunctionGraph {
+        let words: [(u32, &str); 6] = [
+            (0xa9bf_7bfd, "next"),
+            (0x9400_03ff, "call"),
+            (0x1e68_2100, "next"),
+            (0x1a9f_77e0, "next"),
+            (0xa8c1_7bfd, "next"),
+            (0xd65f_03c0, "return"),
+        ];
+        let instructions: Vec<_> = words
+            .iter()
+            .enumerate()
+            .map(|(index, &(word, flow))| {
+                let address = 0x1000 + 4 * index as u64;
+                InstructionRecord {
+                    address,
+                    size: 4,
+                    bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
+                    text: String::new(),
+                    flow: flow.into(),
+                    successors: if flow == "return" {
+                        smallvec::SmallVec::new()
+                    } else {
+                        smallvec::smallvec![address + 4]
+                    },
+                    jump_table: None,
+                    go_call: None,
+                    thumb_it: None,
+                    pe_import: None,
+                    xbe_kernel_import: None,
+                }
+            })
+            .collect();
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: format.to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: Limits {
+                max_instructions: 8,
+                max_blocks: 8,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: instructions.len(),
+            blocks: vec![Block {
+                start: 0x1000,
+                instructions,
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: vec![0x2000],
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Bit 66 is selected by a Mach-O arm64 graph with a scalar
+    /// floating-point instruction, and there the upper half of V8 that the
+    /// call left unknown no longer reaches the text; another graph keeps
+    /// the profile and text below it.
+    #[test]
+    fn only_the_layer_reads_a_float_operand_in_its_slice() {
+        let macho = graph("macho");
+        let now = profile::current();
+        let before = profile::before_float_slices();
+        assert!(graph_has_aarch64_scalar_floats(&macho, now.ir_schema));
+        assert!(!graph_has_aarch64_scalar_floats(
+            &graph("elf"),
+            now.ir_schema
+        ));
+        let mut integer = macho.clone();
+        integer.blocks[0].instructions[2].bytes =
+            crate::analysis::RecordBytes::new(&0xeb09_011f_u32.to_le_bytes()); // cmp x8, x9
+        assert!(!graph_has_aarch64_scalar_floats(&integer, now.ir_schema));
+        assert!(profile::for_graph(now, &macho).has_float_slices());
+        assert!(!profile::for_graph(now, &integer).has_float_slices());
+        assert!(!profile::for_graph(now, &graph("elf")).has_float_slices());
+
+        let after = run(&macho, &Context::current());
+        let earlier = run(&macho, &Context::for_profile(before));
+        assert!(after.profile.has_float_slices());
+        assert!(!earlier.profile.has_float_slices());
+        let (after, earlier) = (after.decompilation.text(), earlier.decompilation.text());
+        assert!(earlier.contains("unknown_v8"), "{earlier}");
+        assert!(!after.contains("unknown_"), "{after}");
+        assert_eq!(
+            run(&integer, &Context::current()).decompilation.text(),
+            run(&integer, &Context::for_profile(before))
+                .decompilation
+                .text()
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tindex_changes_tests {
+    use super::*;
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+
+    const ENTRY: u64 = 0x1000;
+    const TCHANGE: u64 = 0x1004;
+
+    /// `mov x1, x0; tchangef x0, #0x2; ret` (dyld's form) in an arm64
+    /// graph of `format`: with the `tchangef` continuing (`flow` `next`),
+    /// as the analyzer of sweep v156 records it, or ending the path
+    /// (`opaque`), as every earlier analyzer did.
+    pub(crate) fn graph(flow: &'static str, format: &str) -> FunctionGraph {
+        let record =
+            |address: u64, word: u32, flow: &'static str, next: &[u64]| InstructionRecord {
+                address,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::new(&word.to_le_bytes()),
+                text: String::new(),
+                flow: flow.into(),
+                successors: next.iter().copied().collect(),
+                jump_table: None,
+                go_call: None,
+                thumb_it: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+        let continues = flow == "next";
+        let mut instructions = vec![
+            record(ENTRY, 0xaa00_03e1, "next", &[TCHANGE]),
+            record(
+                TCHANGE,
+                0xd590_0040,
+                flow,
+                if continues { &[TCHANGE + 4] } else { &[] },
+            ),
+        ];
+        if continues {
+            instructions.push(record(TCHANGE + 4, 0xd65f_03c0, "return", &[]));
+        }
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: format.to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: ENTRY,
+            limits: Limits {
+                max_instructions: 8,
+                max_blocks: 8,
+            },
+            status: if continues {
+                AnalysisStatus::Complete
+            } else {
+                AnalysisStatus::Partial
+            },
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: instructions.len(),
+            blocks: vec![Block {
+                start: ENTRY,
+                instructions,
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: if continues {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "unsupported instruction control flow at 0x{TCHANGE:x}"
+                )]
+            },
+        }
+    }
+
+    #[test]
+    fn only_the_layer_lifts_a_tindex_change_the_graph_continues_after() {
+        let now = profile::current();
+        let before = profile::before_tindex_changes();
+        let continued = graph("next", "macho");
+        assert!(graph_has_tindex_changes(&continued, now.ir_schema));
+        assert!(!graph_has_tindex_changes(
+            &graph("opaque", "macho"),
+            now.ir_schema
+        ));
+        assert!(!graph_has_tindex_changes(
+            &graph("next", "elf"),
+            now.ir_schema
+        ));
+        let lifted = lift_function_for_profile(&continued, now);
+        let instruction = &lifted.blocks[0].instructions[1];
+        assert_eq!(instruction.status, LiftStatus::Exact);
+        assert_eq!(
+            Some((instruction.status, instruction.effects.clone())),
+            aarch64_system_ir::tindex_change(0xd590_0040)
+        );
+        assert_eq!(lifted.exact_count, 3);
+        assert_eq!(
+            lift_function_for_profile(&continued, before).blocks[0].instructions[1].status,
+            LiftStatus::Opaque
+        );
+    }
+
+    /// Under the layer the old index is a read of TIndex into X0 and the
+    /// new one a kept write; before it, the instruction is opaque.
+    #[test]
+    fn a_tindex_change_prints_as_a_read_and_a_write_of_tindex() {
+        let continued = graph("next", "macho");
+        let after = run(&continued, &Context::current());
+        let before = run(
+            &continued,
+            &Context::for_profile(profile::before_tindex_changes()),
+        );
+        assert!(after.profile.has_tindex_changes());
+        assert!(!before.profile.has_tindex_changes());
+        let (before, after) = (before.decompilation.text(), after.decompilation.text());
+        assert!(after.contains("= __mrs_tindex"), "{after}");
+        assert!(after.contains("__msr_tindex(2);"), "{after}");
+        // tchangeb x0, x1: the new index is the low 7 bits of X1, which
+        // holds the function's X0 (`mov x1, x0`).
+        let mut register = continued.clone();
+        register.blocks[0].instructions[1].bytes =
+            crate::analysis::RecordBytes::new(&0xd584_0020_u32.to_le_bytes());
+        let text = run(&register, &Context::current()).decompilation.text();
+        assert!(
+            text.contains("__msr_tindex(x1=") && text.contains(" & 0x7f);"),
+            "{text}"
+        );
+        assert!(!after.contains("opaque"), "{after}");
+        assert_ne!(before, after);
+        // An earlier analyzer's graph prints as it did.
+        let ended = graph("opaque", "macho");
+        assert_eq!(
+            run(&ended, &Context::current()).decompilation.text(),
+            run(
+                &ended,
+                &Context::for_profile(profile::before_tindex_changes())
+            )
+            .decompilation
+            .text()
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod arm64e_x1_tests {
+    use super::*;
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
+
+    /// A Mach-O arm64 graph of one A64 word at `address` with `flow`.
+    pub(crate) fn graph(word: u32, address: u64, flow: &'static str) -> FunctionGraph {
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: "macho".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: address,
+            limits: Limits {
+                max_instructions: 8,
+                max_blocks: 8,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: 1,
+            blocks: vec![Block {
+                start: address,
+                instructions: vec![InstructionRecord {
+                    address,
+                    size: 4,
+                    bytes: crate::analysis::RecordBytes::from_hex(&hex(&word.to_le_bytes()))
+                        .unwrap(),
+                    text: String::new(),
+                    flow: flow.into(),
+                    successors: smallvec::smallvec![address + 4],
+                    jump_table: None,
+                    go_call: None,
+                    thumb_it: None,
+                    pe_import: None,
+                    xbe_kernel_import: None,
+                }],
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    fn lifted(word: u32, address: u64, x1: bool) -> InstructionIr {
+        let graph = graph(word, address, "next");
+        lift_aarch64_record_with_x1(
+            &graph,
+            &graph.blocks[0].instructions[0],
+            AARCH64_SYSTEM_IR_SCHEMA_VERSION,
+            x1,
+        )
+    }
+
+    fn x(number: u32, bits: u8) -> Value {
+        Value::Read {
+            location: Box::new(Location::Register {
+                slice: RegisterSlice {
+                    root: aarch64_x(number),
+                    bits,
+                    low_bit: 0,
+                },
+            }),
+        }
+    }
+
+    fn sp() -> Value {
+        Value::Read {
+            location: Box::new(Location::Register {
+                slice: RegisterSlice {
+                    root: RegisterName::new("sp"),
+                    bits: 64,
+                    low_bit: 0,
+                },
+            }),
+        }
+    }
+
+    fn constant(value: u64, bits: u16) -> Value {
+        Value::Constant { value, bits }
+    }
+
+    fn binary(op: BinaryOp, left: Value, right: Value) -> Value {
+        Value::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+            bits: 64,
+        }
+    }
+
+    /// The value the single exact write of `word` stores, and its
+    /// destination register and width.
+    fn written(word: u32) -> (String, u8, Value) {
+        let ir = lifted(word, 0x1000, true);
+        assert_eq!(ir.status, LiftStatus::Exact, "{word:#010x}");
+        let [
+            Effect::Write {
+                destination: Location::Register { slice },
+                value,
+                zero_extend_upper,
+            },
+        ] = &ir.effects[..]
+        else {
+            panic!("{word:#010x}: {:?}", ir.effects);
+        };
+        assert_eq!(*zero_extend_upper, slice.bits == 32);
+        (slice.root.to_string(), slice.bits, value.clone())
+    }
+
+    /// Every word the layer lifts, with the text `objdump` gives it
+    /// (`aarch64_ext` tests that text): without bit 63 each stays opaque.
+    const WORDS: &[u32] = &[
+        0x9aca_612a, // smax x10, x9, x10
+        0x91c4_814a, // umax x10, x10, #0x20
+        0x11c2_0020, // smax w0, w1, #-0x80
+        0x5ac0_1aa8, // ctz w8, w21
+        0xdac0_1c00, // cnt x0, x0
+        0xdac0_2048, // abs x8, x2
+        0x9a08_2f5b, // addpt x27, x26, x8, lsl #3
+        0xda04_2063, // subpt x3, x3, x4
+        0x9b6a_1d28, // maddpt x8, x9, x10, x7
+        0x9b6a_9d28, // msubpt x8, x9, x10, x7
+        0x74c0_8041, // cbbeq w1, w0, $+0x8
+        0xf45f_2000, // cbhi x0, xzr, $-0x400
+        0x7561_0041, // cblo w1, #0x2, $+0x8
+        0xdac1_83fe, // pacnbiasppc
+        0xdac1_87fe, // pacnbibsppc
+        0xdac1_93fe, // autiasppcr xzr
+        0xdac1_945e, // autibsppcr x2
+        0xd65f_0be5, // retaasppcr x5
+        0xd65f_0fe5, // retabsppcr x5
+        0xdac1_8bfe, // pacia171615
+        0xdac1_8ffe, // pacib171615
+        0xdac1_bbfe, // autia171615
+        0xdac1_bffe, // autib171615
+    ];
+
+    #[test]
+    fn bit_63_lifts_only_what_the_lift_without_it_leaves_opaque() {
+        for &word in WORDS {
+            assert_eq!(
+                lifted(word, 0x1000, false).status,
+                LiftStatus::Opaque,
+                "{word:#010x}"
+            );
+            assert_eq!(
+                lifted(word, 0x1000, true).status,
+                LiftStatus::Exact,
+                "{word:#010x}"
+            );
+            assert!(graph_has_arm64e_x1_words(
+                &graph(word, 0x1000, "next"),
+                AARCH64_SYSTEM_IR_SCHEMA_VERSION
+            ));
+            // A word other images record as invalid selects nothing.
+            assert!(!graph_has_arm64e_x1_words(
+                &graph(word, 0x1000, "invalid"),
+                AARCH64_SYSTEM_IR_SCHEMA_VERSION
+            ));
+        }
+        // Words the lift already models, PAuth_LR forms of IR schema 34
+        // among them, keep their lift and select nothing.
+        for word in [
+            0xdac1_a7fe_u32, // pacibsppc
+            0x5520_11df,     // retabsppc $-0x238
+            0xd65f_0bff,     // retaa
+            0x8b08_0020,     // add x0, x1, x8
+            0xd503_201f,     // nop
+        ] {
+            assert_eq!(
+                serde_json::to_value(lifted(word, 0x1000, true)).unwrap(),
+                serde_json::to_value(lifted(word, 0x1000, false)).unwrap(),
+                "{word:#010x}"
+            );
+            assert!(!graph_has_arm64e_x1_words(
+                &graph(word, 0x1000, "next"),
+                AARCH64_SYSTEM_IR_SCHEMA_VERSION
+            ));
+        }
+        let mut elf = graph(0x9aca_612a, 0x1000, "next");
+        elf.format = "elf".to_owned();
+        assert!(!graph_has_arm64e_x1_words(
+            &elf,
+            AARCH64_SYSTEM_IR_SCHEMA_VERSION
+        ));
+    }
+
+    #[test]
+    fn cssc_words_are_the_existing_intrinsics() {
+        use Aarch64IntrinsicOp::{Absolute, CountOnes, CountTrailingZeros, Maximum, Minimum};
+        let intrinsic = |op, operands| Value::Aarch64Intrinsic { op, operands };
+        assert_eq!(
+            written(0x9aca_612a),
+            (
+                "x10".to_owned(),
+                64,
+                intrinsic(
+                    Maximum {
+                        signed: true,
+                        bits: 64
+                    },
+                    vec![x(9, 64), x(10, 64)]
+                )
+            )
+        );
+        assert_eq!(
+            written(0x91c4_814a).2,
+            intrinsic(
+                Maximum {
+                    signed: false,
+                    bits: 64
+                },
+                vec![x(10, 64), constant(0x20, 64)]
+            )
+        );
+        // The signed immediate is sign-extended to the operation width.
+        assert_eq!(
+            written(0x91c3_fc00).2,
+            intrinsic(
+                Maximum {
+                    signed: true,
+                    bits: 64
+                },
+                vec![x(0, 64), constant(u64::MAX, 64)]
+            )
+        );
+        assert_eq!(
+            written(0x11c2_0020),
+            (
+                "x0".to_owned(),
+                32,
+                intrinsic(
+                    Maximum {
+                        signed: true,
+                        bits: 32
+                    },
+                    vec![x(1, 32), constant(0xffff_ff80, 32)]
+                )
+            )
+        );
+        assert_eq!(
+            written(0x1acc_6b79).2,
+            intrinsic(
+                Minimum {
+                    signed: true,
+                    bits: 32
+                },
+                vec![x(27, 32), x(12, 32)]
+            )
+        );
+        assert_eq!(
+            written(0x91cf_fc00).2,
+            intrinsic(
+                Minimum {
+                    signed: false,
+                    bits: 64
+                },
+                vec![x(0, 64), constant(0xff, 64)]
+            )
+        );
+        assert_eq!(
+            written(0x5ac0_1aa8),
+            (
+                "x8".to_owned(),
+                32,
+                intrinsic(CountTrailingZeros { bits: 32 }, vec![x(21, 32)])
+            )
+        );
+        assert_eq!(
+            written(0xdac0_1c00).2,
+            intrinsic(CountOnes { bits: 64 }, vec![x(0, 64)])
+        );
+        assert_eq!(
+            written(0xdac0_2048).2,
+            intrinsic(Absolute { bits: 64 }, vec![x(2, 64)])
+        );
+        // Register 31 is the zero register.
+        assert_eq!(
+            written(0x1adf_6fe0).2,
+            intrinsic(
+                Minimum {
+                    signed: false,
+                    bits: 32
+                },
+                vec![constant(0, 32), constant(0, 32)]
+            )
+        );
+    }
+
+    #[test]
+    fn cpa_words_are_pointer_arithmetic() {
+        assert_eq!(
+            written(0x9a08_2f5b),
+            (
+                "x27".to_owned(),
+                64,
+                binary(
+                    BinaryOp::Add,
+                    x(26, 64),
+                    binary(BinaryOp::ShiftLeft, x(8, 64), constant(3, 64))
+                )
+            )
+        );
+        assert_eq!(
+            written(0xda04_2063).2,
+            binary(BinaryOp::Subtract, x(3, 64), x(4, 64))
+        );
+        // Rd and Rn 31 are SP; Rm 31 is XZR.
+        assert_eq!(
+            written(0x9a1f_23ff),
+            (
+                "sp".to_owned(),
+                64,
+                binary(BinaryOp::Add, sp(), constant(0, 64))
+            )
+        );
+        assert_eq!(
+            written(0x9b6a_1d28).2,
+            binary(
+                BinaryOp::Add,
+                x(7, 64),
+                binary(BinaryOp::Multiply, x(9, 64), x(10, 64))
+            )
+        );
+        assert_eq!(
+            written(0x9b6a_9d28).2,
+            binary(
+                BinaryOp::Subtract,
+                x(7, 64),
+                binary(BinaryOp::Multiply, x(9, 64), x(10, 64))
+            )
+        );
+    }
+
+    #[test]
+    fn cmpbr_words_are_compare_and_branch() {
+        let branch = |word, address| {
+            let ir = lifted(word, address, true);
+            assert_eq!(ir.status, LiftStatus::Exact);
+            let [
+                Effect::RiscvBranch {
+                    target,
+                    predicate,
+                    left,
+                    right,
+                },
+            ] = &ir.effects[..]
+            else {
+                panic!("{word:#010x}: {:?}", ir.effects);
+            };
+            (*target, *predicate, left.clone(), (**right).clone())
+        };
+        // cbbeq w1, w0: the low bytes.
+        assert_eq!(
+            branch(0x74c0_8041, 0x1000),
+            (0x1008, MipsPredicate::Eq, x(1, 8), x(0, 8))
+        );
+        // cbheq w1, w0: the low halfwords.
+        assert_eq!(
+            branch(0x74c0_c041, 0x1000),
+            (0x1008, MipsPredicate::Eq, x(1, 16), x(0, 16))
+        );
+        // cbhi x0, xzr: unsigned x0 > 0, as 0 < x0.
+        assert_eq!(
+            branch(0xf45f_2000, 0x1000),
+            (0x0c00, MipsPredicate::Ltu, constant(0, 64), x(0, 64))
+        );
+        assert_eq!(
+            branch(0xf402_3fe3, 0x1000),
+            (0x0ffc, MipsPredicate::Gt, x(3, 64), x(2, 64))
+        );
+        assert_eq!(
+            branch(0x7462_9fe3, 0x1000),
+            (0x13fc, MipsPredicate::Geu, x(3, 8), x(2, 8))
+        );
+        assert_eq!(
+            branch(0x753f_bfe2, 0x1000),
+            (0x0ffc, MipsPredicate::Lt, x(2, 32), constant(0x3f, 32))
+        );
+        assert_eq!(
+            branch(0x7561_0041, 0x1000),
+            (0x1008, MipsPredicate::Ltu, x(1, 32), constant(2, 32))
+        );
+        assert_eq!(
+            branch(0xf5e1_0041, 0x1000),
+            (0x1008, MipsPredicate::Ne, x(1, 64), constant(2, 64))
+        );
+    }
+
+    #[test]
+    fn pauth_lr_register_and_x17_forms_carry_both_modifiers() {
+        let auth = |word, address| {
+            let ir = lifted(word, address, true);
+            assert_eq!(ir.status, LiftStatus::Exact, "{word:#010x}");
+            ir.effects
+        };
+        let pac = |op, key, pointer, modifier, modifier2: Value, destination| {
+            Effect::Aarch64PointerAuth {
+                op,
+                key,
+                pointer,
+                modifier: Some(Box::new(modifier)),
+                modifier2: Some(Box::new(modifier2)),
+                destination,
+            }
+        };
+        let slice = |number| RegisterSlice {
+            root: aarch64_x(number),
+            bits: 64,
+            low_bit: 0,
+        };
+        use Aarch64PacKey::{Ia, Ib};
+        use Aarch64PacOp::{Authenticate, Sign};
+        // PACNBIASPPC signs with the address of the instruction.
+        assert_eq!(
+            auth(0xdac1_83fe, 0x4000),
+            [pac(
+                Sign,
+                Ia,
+                x(30, 64),
+                sp(),
+                constant(0x4000, 64),
+                Some(slice(30))
+            )]
+        );
+        assert_eq!(
+            auth(0xdac1_945e, 0x4000),
+            [pac(
+                Authenticate,
+                Ib,
+                x(30, 64),
+                sp(),
+                x(2, 64),
+                Some(slice(30))
+            )]
+        );
+        // Rn 31 is XZR.
+        assert_eq!(
+            auth(0xdac1_93fe, 0x4000),
+            [pac(
+                Authenticate,
+                Ia,
+                x(30, 64),
+                sp(),
+                constant(0, 64),
+                Some(slice(30))
+            )]
+        );
+        assert_eq!(
+            auth(0xd65f_0be5, 0x4000),
+            [
+                pac(Authenticate, Ia, x(30, 64), sp(), x(5, 64), None),
+                Effect::RegisterReturn { target: x(30, 64) }
+            ]
+        );
+        assert_eq!(
+            auth(0xdac1_bffe, 0x4000),
+            [pac(
+                Authenticate,
+                Ib,
+                x(17, 64),
+                x(16, 64),
+                x(15, 64),
+                Some(slice(17))
+            )]
+        );
+        assert_eq!(
+            auth(0xdac1_8bfe, 0x4000),
+            [pac(
+                Sign,
+                Ia,
+                x(17, 64),
+                x(16, 64),
+                x(15, 64),
+                Some(slice(17))
+            )]
+        );
+    }
+}
+
+#[cfg(test)]
+mod conditional_compare_tests {
+    use super::*;
+    use crate::analysis::{AnalysisStatus, Block, BoundaryConfidence, Limits};
+    use crate::decompile::pipeline::{Context, run};
+    use crate::decompile::profile;
+
+    const ENTRY: u64 = 0x1000;
+    /// fccmp d0, d2, #0x8, vc (sqlite3's form, `1e617408` with Rm 1).
+    const FCCMP: u32 = 0x1e62_7408;
+
+    /// `fcmp d0, d1; fccmp d0, d2, #0x8, vc; cset w0, mi; ret` in an arm64
+    /// graph of `format`.
+    fn graph(format: &str, fccmp: u32) -> FunctionGraph {
+        let words = [0x1e61_2000, fccmp, 0x1a9f_57e0, 0xd65f_03c0];
+        let instructions = words
+            .iter()
+            .enumerate()
+            .map(|(index, &word)| {
+                let address = ENTRY + 4 * index as u64;
+                let last = index + 1 == words.len();
+                InstructionRecord {
+                    address,
+                    size: 4,
+                    bytes: crate::analysis::RecordBytes::new(&u32::to_le_bytes(word)),
+                    text: String::new(),
+                    flow: if last { "return" } else { "next" }.into(),
+                    successors: if last {
+                        smallvec::SmallVec::new()
+                    } else {
+                        [address + 4].into_iter().collect()
+                    },
+                    jump_table: None,
+                    go_call: None,
+                    thumb_it: None,
+                    pe_import: None,
+                    xbe_kernel_import: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        FunctionGraph {
+            schema_version: crate::analysis::AARCH64_LITERAL_LOAD_SCHEMA,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: format.to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: ENTRY,
+            limits: Limits {
+                max_instructions: 8,
+                max_blocks: 8,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: instructions.len(),
+            blocks: vec![Block {
+                start: ENTRY,
+                instructions,
+                successors: smallvec::SmallVec::new(),
+            }],
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The encoding fields as Arm DDI 0602 "FCCMP" gives them: Rn, Rm, the
+    /// condition, the immediate flags, the precision and the signaling bit.
+    #[test]
+    fn fccmp_decodes_its_fields_and_only_the_layer_lifts_it() {
+        let Some((LiftStatus::Exact, effects)) = aarch64_ir::lift_conditional_compare(FCCMP) else {
+            panic!("fccmp not lifted");
+        };
+        let [
+            Effect::Aarch64Float {
+                op,
+                bits: 64,
+                operands,
+                destination: None,
+                merge_from: None,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(
+            *op,
+            Aarch64FloatOp::ConditionalCompare {
+                code: 7,
+                fallback: 8,
+                signaling: false,
+            }
+        );
+        let register = |value: &Value| match value {
+            Value::Read { location } => match location.as_ref() {
+                Location::Register { slice } => (slice.root.to_string(), slice.bits),
+                _ => panic!("{value:?}"),
+            },
+            _ => panic!("{value:?}"),
+        };
+        assert_eq!(
+            operands.iter().map(register).collect::<Vec<_>>(),
+            [("v0".to_owned(), 64), ("v2".to_owned(), 64)]
+        );
+        // fccmpe s9, s11, #0x4, gt.
+        let Some((_, effects)) = aarch64_ir::lift_conditional_compare(0x1e2b_c534) else {
+            panic!("fccmpe not lifted");
+        };
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Aarch64Float {
+                op: Aarch64FloatOp::ConditionalCompare {
+                    code: 12,
+                    fallback: 4,
+                    signaling: true,
+                },
+                bits: 32,
+                ..
+            }]
+        ));
+        // FCSEL (bits 11:10 set), the half-precision form and a set M bit
+        // are other instructions.
+        for word in [0x1e62_7c00, 0x1ee2_7408, 0x9e62_7408] {
+            assert!(
+                aarch64_ir::lift_conditional_compare(word).is_none(),
+                "{word:x}"
+            );
+        }
+        let now = profile::current();
+        let before = profile::before_a64_gaps();
+        let macho = graph("macho", FCCMP);
+        assert!(graph_has_aarch64_conditional_compares(
+            &macho,
+            now.ir_schema
+        ));
+        assert!(!graph_has_aarch64_conditional_compares(
+            &graph("elf", FCCMP),
+            now.ir_schema
+        ));
+        assert_eq!(
+            lift_function_for_profile(&macho, now).blocks[0].instructions[1].status,
+            LiftStatus::Exact
+        );
+        assert_eq!(
+            lift_function_for_profile(&macho, before).blocks[0].instructions[1].status,
+            LiftStatus::Opaque
+        );
+    }
+
+    /// Under bit 69 the comparison prints by its condition and fallback
+    /// flags, reading the flags of the `fcmp` before it; below the bit it is
+    /// opaque, and a graph without one keeps the profile below the bit.
+    #[test]
+    fn fccmp_prints_its_condition_and_fallback_under_bit_69() {
+        let macho = graph("macho", FCCMP);
+        let after = run(&macho, &Context::current());
+        let before = run(&macho, &Context::for_profile(profile::before_a64_gaps()));
+        assert!(after.profile.has_a64_gaps());
+        assert!(!before.profile.has_a64_gaps());
+        let (before, after) = (before.decompilation.text(), after.decompilation.text());
+        assert!(after.contains("__aarch64_fccmp_vc_nzcv8_64"), "{after}");
+        assert!(!after.contains("opaque"), "{after}");
+        assert!(before.contains("opaque"), "{before}");
+        // fcmp; fcmp; cset; ret has no FCCMP and keeps the earlier profile.
+        let plain = graph("macho", 0x1e62_2000);
+        assert!(!run(&plain, &Context::current()).profile.has_a64_gaps());
     }
 }

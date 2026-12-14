@@ -2864,19 +2864,10 @@ fn rename_native_tree(staged: &Path, target: &Destination) -> Result<()> {
 
 #[cfg(zword_linux)]
 fn rename_native_tree_as(staged: &Path, target: &Destination, bootstrap_mode: bool) -> Result<()> {
-    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::ffi::{CString, c_uint};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
 
-    unsafe extern "C" {
-        fn renameat2(
-            old_dir: c_int,
-            old_path: *const c_char,
-            new_dir: c_int,
-            new_path: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
-    }
     const RENAME_NOREPLACE: c_uint = 1;
     ensure!(
         staged.parent() == Some(target.parent.as_path()),
@@ -2892,9 +2883,23 @@ fn rename_native_tree_as(staged: &Path, target: &Destination, bootstrap_mode: bo
     let old = basename(staged)?;
     let new = basename(&target.path)?;
     let parent = target.directory.as_raw_fd();
+    // The system call itself, not the C library's wrapper: glibc added
+    // renameat2 in 2.28, and the musl that Rust's *-linux-musl targets link
+    // statically (1.2.5) has none, so a static musl build could not link.
+    // The call exists since Linux 3.15; an older kernel answers ENOSYS,
+    // which std maps to Unsupported, as the wrapper's failure did.
     // Both buffers are live C strings. The pinned directory descriptor
     // supplies both relative names, and the kernel rejects any incumbent.
-    let result = unsafe { renameat2(parent, old.as_ptr(), parent, new.as_ptr(), RENAME_NOREPLACE) };
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            parent,
+            old.as_ptr(),
+            parent,
+            new.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
     if result != 0 {
         let error = io::Error::last_os_error();
         // Unix std maps ENOSYS and EOPNOTSUPP to Unsupported. A Linux

@@ -1,0 +1,11 @@
+[
+ {
+  "content": [
+   {
+    "type": "text",
+    "text": "{\"message\":\"this decompilation artifact has no HIR document\",\"status\":\"failed\"}"
+   }
+  ],
+  "isError": true
+ }
+]

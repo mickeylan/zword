@@ -1,0 +1,63 @@
+{
+  "address_kind": "virtual_address",
+  "architecture": "powerpc",
+  "binary_id": "constructed-ppc",
+  "file_offset_base": "binary",
+  "format": "macho",
+  "next_offset": null,
+  "not_read": [
+    "BIND_OPCODE_THREADED binds (pre-chained-fixup arm64e; reported as unsupported)",
+    "loader fixups of big-endian images",
+    "symbol pointer sections of 32-bit images in the indirect symbol table"
+  ],
+  "offset": 0,
+  "status": "partial",
+  "symbols": [
+    {
+      "address": null,
+      "binding": "global",
+      "entry_file_offset": 8192,
+      "index": 0,
+      "kind": "undefined",
+      "library": "/usr/lib/libSystem.B.dylib",
+      "library_ordinal": 1,
+      "name": "_puts",
+      "name_file_offset": 8400,
+      "role": "import",
+      "sources": [
+        {
+          "entry_file_offset": 8192,
+          "index": 0,
+          "library": "/usr/lib/libSystem.B.dylib",
+          "library_ordinal": 1,
+          "table": "symtab"
+        }
+      ],
+      "table": "symtab"
+    }
+  ],
+  "tables": [
+    {
+      "entries": 3,
+      "entry_size": 12,
+      "file_offset": 8192,
+      "state": "present",
+      "table": "symtab"
+    },
+    {
+      "entries": 1,
+      "state": "present",
+      "table": "dysymtab"
+    },
+    {
+      "entries": 0,
+      "state": "unsupported",
+      "table": "loader_fixups"
+    }
+  ],
+  "total": 1,
+  "view": "imports",
+  "warnings": [
+    "Loader fixups of a big-endian Mach-O image are not read."
+  ]
+}

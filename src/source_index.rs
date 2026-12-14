@@ -1,4 +1,4 @@
-use crate::store::{ImportRootAnchor, Materialization};
+use crate::store::{ImportExclusions, ImportRootAnchor, Materialization};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -164,7 +164,7 @@ impl Import {
         path: &Path,
         relative: &str,
         store: &Path,
-        excluded_store: Option<&File>,
+        excluded: &ImportExclusions<'_>,
         depth: usize,
     ) -> std::io::Result<()> {
         let remaining = MAX_PATHS - self.observed_paths;
@@ -244,9 +244,9 @@ impl Import {
                 let child = open_child(directory, &access, OsStr::new(&name), true);
                 if child
                     .and_then(|child| {
-                        if let Some(excluded) = excluded_store
-                            && crate::store::same_directory_object(&child, excluded)
-                                .map_err(io::Error::other)?
+                        if excluded
+                            .excludes_directory(&child)
+                            .map_err(io::Error::other)?
                         {
                             self.skipped.excluded_directories += 1;
                             return Ok(());
@@ -256,7 +256,7 @@ impl Import {
                             &child_path,
                             &child_relative,
                             store,
-                            excluded_store,
+                            excluded,
                             depth + 1,
                         )
                     })
@@ -266,7 +266,10 @@ impl Import {
                 }
             } else if let ChildKind::File(size) = kind {
                 match open_child(directory, &access, OsStr::new(&name), false) {
-                    Ok(file) => self.add_file(&file, child_relative, size),
+                    Ok(file) if !excluded.excludes_file(&file).map_err(io::Error::other)? => {
+                        self.add_file(&file, child_relative, size)
+                    }
+                    Ok(_) => self.skipped.unsupported_entries += 1,
                     Err(_) => self.skipped.unreadable_entries += 1,
                 }
             } else {
@@ -327,7 +330,13 @@ pub fn import_directory(store_root: &Path, directory: &Path) -> Result<SourceSna
     let staging = Materialization::new(store_root)?;
     let store = store_root.canonicalize()?;
     ensure!(directory != store, "the source root is the snapshot store");
-    import_directory_inner(staging, &store, &directory, directory_file, None)
+    import_directory_inner(
+        staging,
+        &store,
+        &directory,
+        directory_file,
+        &ImportExclusions::default(),
+    )
 }
 
 pub fn import_directory_under_root(
@@ -335,16 +344,20 @@ pub fn import_directory_under_root(
     directory: &Path,
     anchor: &ImportRootAnchor,
 ) -> Result<SourceSnapshot> {
-    fs::create_dir_all(store_root)?;
+    // Preparing a fresh store can create the private state directory and
+    // installation key. Pin their identities only after that first use.
+    let staging = Materialization::new(store_root)?;
     let store = store_root.canonicalize()?;
     let store_file = open_store_directory(&store, false)?;
+    let excluded = anchor
+        .exclusions(Some(&store_file))
+        .map_err(|_| anyhow!("could not exclude private state from source import"))?;
     let (directory, admitted) = anchor
-        .resolve_source_directory(directory, &store_file)
+        .resolve_excluding(directory, true, true, &excluded)
         .map_err(|_| {
             anyhow!("could not open a directory within the MCP import root and outside the store")
         })?;
-    let staging = Materialization::new(&store)?;
-    import_directory_inner(staging, &store, &directory, &admitted, Some(&store_file))
+    import_directory_inner(staging, &store, &directory, &admitted, &excluded)
 }
 
 fn import_directory_inner(
@@ -352,7 +365,7 @@ fn import_directory_inner(
     store: &Path,
     directory: &Path,
     directory_file: &File,
-    excluded_store: Option<&File>,
+    excluded: &ImportExclusions<'_>,
 ) -> Result<SourceSnapshot> {
     let (destination, destination_file) = source_store(store, true)?;
     let mut import = Import {
@@ -363,8 +376,11 @@ fn import_directory_inner(
         byte_count: 0,
     };
     import
-        .walk(directory_file, directory, "", store, excluded_store, 0)
+        .walk(directory_file, directory, "", store, excluded, 0)
         .context("reading source directory")?;
+    excluded
+        .check_current()
+        .map_err(|_| anyhow!("private state changed during source import"))?;
     import
         .files
         .sort_unstable_by(|(left, _), (right, _)| left.path.cmp(&right.path));
@@ -1255,12 +1271,69 @@ mod tests {
             entries_scanned: 0,
             byte_count: 0,
         };
-        import.walk(opened, &canonical, "", &fixture.0.join("store"), None, 0)?;
+        import.walk(
+            opened,
+            &canonical,
+            "",
+            &fixture.0.join("store"),
+            &ImportExclusions::default(),
+            0,
+        )?;
         ensure!(import.files.len() == 1, "wrong file count after path swap");
         ensure!(
             import.files[0].0.path == "sub/original.rs" && import.files[0].1 == b"admitted source",
             "source walk followed the swapped pathname"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn first_source_import_initializes_state_before_capturing_exclusions() -> Result<()> {
+        // The installation is process-wide. Exercise both first-use cases
+        // with a fresh trust registry, independent of other tests.
+        const MODE: &str = "ZWORD_TEST_FIRST_SOURCE_IMPORT";
+        let Ok(mode) = std::env::var(MODE) else {
+            for mode in ["missing", "empty"] {
+                let child = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "source_index::tests::first_source_import_initializes_state_before_capturing_exclusions",
+                        "--nocapture",
+                    ])
+                    .env(MODE, mode)
+                    .output()?;
+                ensure!(
+                    child.status.success()
+                        && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                    "first import with {mode} state failed: {} {}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr),
+                );
+            }
+            return Ok(());
+        };
+        let fixture = crate::strings::fixtures::Scratch::new("first-source");
+        let state = fixture.0.join("state");
+        let store = fixture.0.join("store");
+        if mode == "empty" {
+            crate::store::create_private_directory(&state)?;
+        }
+        crate::store::trust::use_state_directory(&state)?;
+        let source = fixture.0.join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("lib.rs"), "fn example() {}")?;
+        let anchor = ImportRootAnchor::for_mcp(&fixture.0)?;
+        let key = state.join("installation.key");
+        assert!(!key.exists());
+        let snapshot = import_directory_under_root(&store, &source, &anchor)?;
+        assert_eq!(snapshot.status, "complete");
+        assert_eq!(snapshot.file_count, 1);
+        assert!(key.is_file());
+        // The key must stay excluded even through an alias in the source.
+        fs::hard_link(key, source.join("alias.rs"))?;
+        let again = import_directory_under_root(&store, &source, &anchor)?;
+        assert_eq!(again.file_count, 1);
+        assert_eq!(again.skipped.unsupported_entries, 1);
         Ok(())
     }
 

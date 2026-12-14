@@ -5,7 +5,11 @@
 //! come from the C sources and the reference disassembly next to them, never
 //! from zword's output.
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde_json::Value;
 
@@ -147,6 +151,118 @@ fn stripped_cortex_m_functions_decode_as_thumb_from_the_elf_metadata() {
         &decompile(&root.join("arm-isa"), &input, "0x08000048", true),
         "0x8000048",
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn thumb_predicated_integer_write_resolves_the_zero_fallback() {
+    let root = scratch("predicated-select");
+    let mut bytes = CORTEX_M.to_vec();
+    // Replace scale with cmp r0, #0; it ne; movne r0, #1; bx lr.
+    patch(
+        &mut bytes,
+        &[0x00, 0xeb, 0x40, 0x00, 0x07, 0x30, 0x70, 0x47],
+        &[0x00, 0x28, 0x18, 0xbf, 0x01, 0x20, 0x70, 0x47],
+    );
+    let input = write(&root, "predicated-select.elf", &bytes);
+    let reply = decompile(&root, &input, "0x08000038", false);
+    assert_eq!(reply["status"], "complete", "{reply}");
+    let text = pseudocode(&reply);
+    assert!(text.contains("arm_r0 != 0"), "{text}");
+    assert!(!text.contains('?'), "{text}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The pseudocode of `address` in a `sweep-export` of `input` into a store
+/// under `root`.
+fn swept(root: &Path, input: &str, address: &str) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let export = root.join("sweep.tsv");
+    let store = root.join("sweep-store");
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(["sweep-export", input, "--output"])
+        .arg(&export)
+        .arg("--store")
+        .arg(&store)
+        .args(["--workers", "1"])
+        .output()
+        .expect("running zword sweep-export");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = fs::read_to_string(&export).unwrap();
+    let row = rows
+        .lines()
+        .find(|row| row.starts_with(&format!("{address}\t")))
+        .unwrap_or_else(|| panic!("no {address} row: {rows}"));
+    let encoded = row.split('\t').nth(2).expect("a pseudocode column");
+    String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap()
+}
+
+/// A flag-setting subtraction of the value it then tests, with a
+/// predicated write of an immediate on NE (profile bit 62): on EQ the
+/// retained difference `x - k` is zero, so the select is the comparison.
+/// The patched instructions are written here, not taken from any other
+/// program. Direct decompilation and the sweep export agree.
+#[test]
+fn predicated_write_over_an_equal_subtraction_resolves_to_zero() {
+    let root = scratch("subtract-zero");
+    // Thumb, in place of scale: subs r0, #1; it ne; movne r0, #1; bx lr.
+    let mut thumb = CORTEX_M.to_vec();
+    patch(
+        &mut thumb,
+        &[0x00, 0xeb, 0x40, 0x00, 0x07, 0x30, 0x70, 0x47],
+        &[0x01, 0x38, 0x18, 0xbf, 0x01, 0x20, 0x70, 0x47],
+    );
+    // A32, in place of add_bias: subs r0, r0, #8; movne r0, #1; bx lr.
+    let add_bias = [
+        0x12, 0x0c, 0x80, 0xe2, 0x34, 0x00, 0x80, 0xe2, 0x1e, 0xff, 0x2f, 0xe1,
+    ];
+    let mut a32 = CORTEX_A.to_vec();
+    patch(
+        &mut a32,
+        &add_bias,
+        &[
+            0x08, 0x00, 0x50, 0xe2, 0x01, 0x00, 0xa0, 0x13, 0x1e, 0xff, 0x2f, 0xe1,
+        ],
+    );
+    // A32: subs r0, r0, #1; mvnne r0, #0; bx lr. The NE arm stays all ones.
+    let mut all_ones = CORTEX_A.to_vec();
+    patch(
+        &mut all_ones,
+        &add_bias,
+        &[
+            0x01, 0x00, 0x50, 0xe2, 0x00, 0x00, 0xe0, 0x13, 0x1e, 0xff, 0x2f, 0xe1,
+        ],
+    );
+    for (name, bytes, address, wanted, absent) in [
+        (
+            "thumb",
+            thumb,
+            "0x8000038",
+            "arm_r0 != 1",
+            &["?", "- 1"][..],
+        ),
+        ("a32", a32, "0x10094", "arm_r0 != 8", &["?", "- 8"][..]),
+        ("all-ones", all_ones, "0x10094", "arm_r0 != 1", &["- 1"][..]),
+    ] {
+        let root = root.join(name);
+        fs::create_dir_all(&root).unwrap();
+        let input = write(&root, &format!("{name}.elf"), &bytes);
+        let reply = decompile(&root, &input, address, false);
+        assert_eq!(reply["status"], "complete", "{name}: {reply}");
+        let text = pseudocode(&reply);
+        assert!(text.contains(wanted), "{name}: {text}");
+        for part in absent {
+            assert!(!text.contains(part), "{name}: {part}: {text}");
+        }
+        // The direct reply ends its text with a line break; the export row
+        // holds the text without it.
+        let exported = swept(&root, &input, address);
+        assert_eq!(text.strip_suffix('\n'), Some(exported.as_str()), "{name}");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -303,6 +419,26 @@ fn a_branch_from_another_function_gives_its_target_the_branch_mode() {
     complete("0x10084", "9 - arm_r0");
     // thumb_tail: lsls r0, r0, #3; bx lr.
     complete("0x10094", "arm_r0 << 3");
+    for (caller, target) in [("0x100b4", "sub_10094("), ("0x100cc", "sub_10084(")] {
+        let reply = decompile(&root, &input, caller, false);
+        let text = pseudocode(&reply);
+        assert!(
+            text.contains(target) && text.contains("/* tail call */"),
+            "{text}"
+        );
+    }
+    let in_function = decompile(&root, &input, "0x100bc", false);
+    let text = pseudocode(&in_function);
+    assert!(
+        text.contains("^ 0x55") && !text.contains("/* tail call */"),
+        "{text}"
+    );
+    let with_live_frame = decompile(&root, &input, "0x100e0", false);
+    let text = pseudocode(&with_live_frame);
+    assert!(
+        text.contains("| 0x30") && !text.contains("/* tail call */"),
+        "{text}"
+    );
     for (address, owner) in [("0x1009c", "0x10098"), ("0x100c4", "0x100bc")] {
         let reply = decompile(&root, &input, address, false);
         assert_eq!(reply["address_match"], "body", "{address}: {reply}");

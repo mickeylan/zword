@@ -1,0 +1,103 @@
+{
+ "annotations": {
+  "applied": true,
+  "note": "Values marked annotation were stated by a user or an agent and saved with the annotate tool; zword neither observed nor inferred them. Pass annotations false for the answer without them.",
+  "revision": 3,
+  "rows_annotated": 0
+ },
+ "binary_id": "fa99ce51da3a4a6f78970656029e3b9f63340c600aab105f155f5a7cff497504",
+ "by_kind": {
+  "data_address": 1,
+  "jump": 8
+ },
+ "next": "source is the instruction or data slot that encodes the target. Pass a references[].function.address to decompile, or use callers for one row per calling function.",
+ "next_offset": null,
+ "note": "The index is partial: discovery did not decode every executable byte or a bound was reached. Rows are valid, but a missing row is not evidence of absence.",
+ "offset": 8,
+ "reference_index": {
+  "completeness": {
+   "reasons": [
+    {
+     "reason": "function_index_partial"
+    }
+   ],
+   "state": "incomplete"
+  },
+  "data_reference_model": "AArch64: adr, literal loads, and adrp paired with add or a scaled load within 16 instructions",
+  "decode_limit_reached": false,
+  "function_index_completeness": {
+   "reasons": [
+    {
+     "reason": "warning",
+     "warning": "control flow has unresolved successors"
+    },
+    {
+     "reason": "warning",
+     "warning": "indirect calls have unresolved targets"
+    },
+    {
+     "reason": "warning",
+     "warning": "trap has unresolved successors"
+    },
+    {
+     "reason": "warning",
+     "warning": "undecoded gaps that decode as code were decoded speculatively"
+    },
+    {
+     "bytes": 1204,
+     "reason": "unreached_executable_bytes",
+     "why": "no decoded control flow, symbol or table reaches them: padding, inline data, or code reached only indirectly; functions there are not indexed"
+    }
+   ],
+   "state": "incomplete"
+  },
+  "functions_scanned": 133,
+  "index_id": "251438c095cf44aaa8084026bbfab64128202f47acec9fa176418a511c0534d2",
+  "kind": "quick_decode_scan",
+  "references": 767,
+  "row_limit_reached": false,
+  "status": "partial",
+  "unreadable_functions": 0
+ },
+ "references": [
+  {
+   "function": {
+    "address": "0x1000046f8",
+    "import_thunk": true,
+    "name": "_strcoll"
+   },
+   "kind": "data_address",
+   "size": 4,
+   "source": "0x1000046fc",
+   "target": "0x100008478"
+  }
+ ],
+ "status": "partial",
+ "subject": {
+  "function": {
+   "address": "0x1000046f8",
+   "confidence": "runtime_table",
+   "end": "0x100004708",
+   "evidence": [
+    "import_thunk"
+   ],
+   "extent": "next_start",
+   "import_thunk": true,
+   "library": "/usr/lib/libSystem.B.dylib",
+   "name": "_strcoll",
+   "size": 16
+  },
+  "name": "_strcoll",
+  "targets": [
+   {
+    "address": "0x1000046f8",
+    "kind": "import_thunk"
+   },
+   {
+    "address": "0x100008478",
+    "kind": "import"
+   }
+  ]
+ },
+ "total": 9
+}

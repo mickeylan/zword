@@ -75,7 +75,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 const KEY_BYTES: usize = 32;
-const KEY_FILE: &str = "installation.key";
+pub(super) const KEY_FILE: &str = "installation.key";
 const STORES: &str = "stores";
 const CAPSULES: &str = "capsules";
 /// Registry sizes above which a registration removes entries. A store entry
@@ -465,6 +465,17 @@ fn default_state_directory() -> Option<PathBuf> {
     }
 }
 
+/// The operator's per-user state directory, without initializing its
+/// installation key or writing to it.
+#[doc(hidden)]
+pub fn state_directory() -> Option<PathBuf> {
+    STATE_DIRECTORY
+        .lock()
+        .ok()
+        .and_then(|chosen| chosen.clone())
+        .or_else(default_state_directory)
+}
+
 #[cfg(unix)]
 fn effective_user() -> u32 {
     unsafe extern "C" {
@@ -605,13 +616,8 @@ fn read_key(path: &Path) -> Result<Option<[u8; KEY_BYTES]>, String> {
 }
 
 fn load_installation() -> Result<Installation, String> {
-    let chosen = STATE_DIRECTORY
-        .lock()
-        .ok()
-        .and_then(|chosen| chosen.clone());
-    let directory = chosen
-        .or_else(default_state_directory)
-        .ok_or("no per-user state directory is known (set ZWORD_STATE_DIR)")?;
+    let directory =
+        state_directory().ok_or("no per-user state directory is known (set ZWORD_STATE_DIR)")?;
     load_installation_at(directory)
 }
 

@@ -55,8 +55,9 @@ The first command is a dry run: it lists every file it would change and every di
 | Claude Desktop | its configuration directory exists: `%APPDATA%\Claude` on Windows, `~/Library/Application Support/Claude` on macOS, `$XDG_CONFIG_HOME/Claude` or `~/.config/Claude` on Linux | `claude_desktop_config.json` there |
 | Cursor | `~/.cursor` exists | `~/.cursor/mcp.json` |
 | Pi | `~/.pi` or its agent directory exists, or `PI_CODING_AGENT_DIR` is set | `mcp.json` in the agent directory: `$PI_CODING_AGENT_DIR`, or `~/.pi/agent` when unset (the file `pi mcp add` writes). A project's own `.pi/mcp.json` is read only after Pi is granted project trust, so setup leaves it alone |
+| OpenCode | its global configuration directory exists, or `OPENCODE_CONFIG_DIR` is set: `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` (on Windows and macOS too) | `opencode.json` there, or `opencode.jsonc` when only that exists (the file `opencode mcp add --global` writes), with `"type": "local"` and one `command` array under `mcp.servers` |
 
-`--client claude-code`, `--client claude-desktop`, `--client cursor` and `--client pi` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
+`--client claude-code`, `--client claude-desktop`, `--client cursor`, `--client pi` and `--client opencode` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
 
 **The tool list.** An MCP client loads the name, description and argument schema of every offered tool before the first call. Setup writes `--tools compact` into new client entries by default. Nineteen analysis and evidence tools are direct, each described by a one-line summary, and three discovery and invocation tools keep the rest available when needed. The compact catalog is about 32 KB of tool definitions and 1.9 KB of server instructions; the full one is about 326 KB. To expose direct schemas instead, choose another catalog:
 
@@ -77,9 +78,11 @@ A server started by hand without `--tools` offers every tool.
 
 For example, call `discover_tools {"name":"function_coverage"}` to get its input schema. Then call `invoke_tool {"name":"function_coverage","arguments":{"path":"app.exe"}}` for the same coverage result available in the full catalog.
 
-`core` is a catalog of 33 tools. It includes `find_function`, `function_at`, `function_coverage`, `instructions_at`, `list_functions`, `preview_function_inventory`, `decompile`, `read_decompilation`, `xrefs`, `callers`, `callees`, `find_string`, `metadata`, `list_store`, `import_artifact`, `inspect_artifact`, `prepare_binary`, `preparation_status`, `start_sweep`, `sweep_job_status`, `cancel_sweep`, `find_functions`, `value_origin`, `value_uses`, `caller_args`, `search_bytes`, `search_instructions`, `search_constants`, `annotate`, `define_function`, `annotations`, `export_annotations` and `import_annotations`. They answer every question in section 3, including the ones about an IPSW, a kernelcache or a dyld shared cache (the `image` argument). `--tools` takes the server's own list syntax: add `apple` for the tools that walk Apple containers step by step (`--tools core,apple`), `bytecode` for .NET, DEX, JVM and WebAssembly, `console` for disc images, or single tool names. Setup checks the list before it writes anything and stores it in the entry as `--tools …`. To change the list later, run setup again with `--force`.
+`core` is a catalog of 36 tools. It includes `find_function`, `function_at`, `function_coverage`, `instructions_at`, `list_functions`, `preview_function_inventory`, `decompile`, `read_decompilation`, `xrefs`, `callers`, `callees`, `find_string`, `metadata`, `list_store`, `import_artifact`, `inspect_artifact`, `prepare_binary`, `preparation_status`, `start_sweep`, `sweep_job_status`, `cancel_sweep`, `find_functions`, `value_origin`, `value_uses`, `caller_args`, `search_bytes`, `search_instructions`, `search_constants`, `annotate`, `define_function`, `annotations`, `export_annotations`, `import_annotations`, `session_info`, `show_in_gui` and `set_session_focus`. They answer every question in section 3, including the ones about an IPSW, a kernelcache or a dyld shared cache (the `image` argument). `--tools` takes the server's own list syntax: add `apple` for the tools that walk Apple containers step by step (`--tools core,apple`), `bytecode` for .NET, DEX, JVM and WebAssembly, `console` for disc images, or single tool names, such as `i64_inspect` for the records, functions, names and types an IDA database states (`--tools core,i64_inspect`; see [Coming from Ghidra or IDA](coming-from-ghidra.md#ida)). Setup checks the list before it writes anything and stores it in the entry as `--tools …`. To change the list later, run setup again with `--force`.
 
-Setup keeps every other server and setting in a file. An entry of the same name that differs is kept and reported, unless you pass `--force`; an identical entry is reported as already configured. A file that is not valid JSON, or whose `mcpServers` is not an object, is reported and left as it is. Before changing a file, setup copies it to `<file>.zword-backup`. The file is rewritten as indented JSON with its keys in sorted order. Setup uses no network. It exits with a non-zero status when a client could not be configured. Restart the client afterwards, then copy the binaries to analyze into the import root.
+Setup keeps every other server and setting in a file. An entry of the same name that differs is kept and reported, unless you pass `--force`; an identical entry is reported as already configured. A file that is not valid JSON, or whose `mcpServers` is not an object, is reported and left as it is. Before changing a file, setup copies it to `<file>.zword-backup`. The file is rewritten as indented JSON with its keys in sorted order. OpenCode's file is the exception: it may hold comments and trailing commas (JSONC), so setup inserts or replaces only the one entry and leaves every comment and the rest of the text as they are. It refuses, and changes nothing, when the file is not JSON or JSONC that it reads exactly (a key repeated in one object, for example), when `mcp` or `mcp.servers` is not an object, or when an entry of the same name sits both under `mcp.servers` and directly under `mcp`. An entry directly under `mcp` (the layout before OpenCode 1.19) is compared and, with `--force`, replaced where it is. Setup uses no network. It exits with a non-zero status when a client could not be configured. Restart the client afterwards, then copy the binaries to analyze into the import root.
+
+For a per-user configuration managed with a symlink, setup checks that you own the link and its regular-file target and that other users cannot redirect the update. It keeps the symlink, writes the backup beside it, and atomically replaces the target in its own directory. Setup refuses links at a project's `.mcp.json` (which a checkout can supply), the backup file and the staging file.
 
 The rest of this page configures clients by hand.
 
@@ -197,6 +200,26 @@ Pi reads user-level servers from `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DI
 ```
 
 Pi infers stdio from `command` (`"type": "stdio"` is accepted too). A project entry in `.pi/mcp.json` is read only after project trust is granted for that directory. `pi mcp add zword -- /abs/zword-mcp --store /abs/zword-store --import-root /abs/samples --tools compact` does the same from the command line, `pi mcp list` checks the connection, and `/reload` in a running session picks up a change.
+
+### OpenCode
+
+OpenCode reads global servers from `opencode.json` or `opencode.jsonc` in `~/.config/opencode` (`$XDG_CONFIG_HOME/opencode` when that is set, or `$OPENCODE_CONFIG_DIR`), and project servers from the same files in a project directory or its `.opencode` folder. `zword-mcp setup --client opencode` writes the global file; by hand:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "zword": {
+        "type": "local",
+        "command": ["/abs/zword-mcp", "--store", "/abs/zword-store", "--import-root", "/abs/samples", "--tools", "compact"]
+      }
+    }
+  }
+}
+```
+
+The executable and its arguments form one `command` array. OpenCode 1.19 and later read `mcp.servers`; earlier versions read each server directly under `mcp` (`"mcp": {"zword": {...}}`), which later versions still accept. `opencode mcp list` checks the connection. [OpenCode MCP servers](https://opencode.ai/docs/mcp-servers/)
 
 ### Codex
 
@@ -328,7 +351,7 @@ Materialize the selected ELF member and decompile the candidate address. Pass it
 
 **Use saved pins first.** Pass the binary ID, function entry, and decompilation artifact ID to `read_decompilation`. Its `lines[].source` can provide a representative instruction span. When present, `lines[].call_sites` gives exact bytes for each call on the line. For exact instruction evidence from a saved graph, pass the binary ID, entry, and graph artifact ID to `read_pinned_function`. With the core catalog, select `--tools core,read_pinned_function` to include this reader. Both readers work after the input snapshot has been withdrawn. With only a file and a question, start by importing and inspecting the artifact. A client may require approval for live previews and mapped reads that prepare layouts. [Verify original bytes](agent-workflow.md#navigation-by-task)
 
-**Check address ownership.** An unresolved address match means the proposed function's recovered graph has no instruction covering that address. You can still request references to the exact address. If you independently know it starts a function, pass `"assume_entry": true` to `decompile`.
+**Check address ownership.** An unresolved address match means the proposed function's recovered graph has no instruction covering that address. You can still request references to the exact address. The address may also hold data, such as a table, which often decodes as plausible instructions. Check what refers to it with `xrefs` and read its bytes with `read_native_bytes`. If they show that it starts a function, pass `"assume_entry": true` to `decompile`. An `entry_warning` in that answer means that no known code reaches the address, or that the decoded code calls addresses that hold no code. `status` describes how much of the bytes decoded, not whether they are code.
 
 **One call per question.** The one-call tools prepare the indexes they need inside the call (function index, quick reference index, string index), bounded by `budget_ms` (default 2000, at most 600000). `budget_ms` is the wait: the call blocks until preparation finishes or the budget ends, holding no worker while it waits for a build another call started, and it stops when the client cancels. Pass `"budget_ms":60000` to get the answer of a cold binary in one call. A result with `status: "preparing"` is not empty and not an error: it carries a progress fraction, `preparing.bounded_by: "budget_ms"`, and `retry`; repeat it, or repeat it with a larger `budget_ms`. `preparation_status {"binary_id":…}` is a cheap poll that never builds (its own `budget_ms` blocks while a preparation runs). An answer that built an index carries `prepared` (`built_now: true`, the `indexes` it built and the `ms` spent). Later calls on the same binary are cheap reads.
 

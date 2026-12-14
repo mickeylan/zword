@@ -47,6 +47,50 @@ fn a_leaf_callee_keeps_what_it_does_not_write_and_defines_what_it_does() {
 }
 
 #[test]
+fn an_omitted_or_conflicting_register_at_one_return_loses_its_summary() {
+    let ir = function(vec![
+        block(
+            0,
+            &[2, 8],
+            vec![compare(read("rcx"), constant(0)), branch(8, Some("ne"))],
+        ),
+        block(2, &[], vec![write("r10", constant(5)), ret()]),
+        block(8, &[], vec![write("r10", constant(6)), ret()]),
+    ]);
+    let options = BuildOptions {
+        observe_all_exits: true,
+        ..BuildOptions::default()
+    };
+    let mut function = ssa_build::build(&ir, &options).unwrap().function;
+    let before = summarize_returns(&function, MICROSOFT, &[], false, false);
+    assert!(before.kept.contains(&"rcx"));
+    assert!(before.written.iter().any(|name| name == "r10"));
+
+    // At the last return observe the constant as a second value of RCX,
+    // leaving R10 unobserved. Neither register has a consistent answer.
+    let register = |name: &str| {
+        function
+            .vars
+            .iter()
+            .position(|var| matches!(&var.variable, Variable::Register { root } if root == name))
+            .unwrap() as VarId
+    };
+    let (rcx, r10) = (register("rcx"), register("r10"));
+    let Terminator::Return { values, .. } = &mut function.blocks.last_mut().unwrap().term else {
+        panic!("expected a return");
+    };
+    let location = values.iter().find(|(loc, _)| loc.var() == rcx).unwrap().0;
+    values
+        .iter_mut()
+        .find(|(loc, _)| loc.var() == r10)
+        .unwrap()
+        .0 = location;
+    let after = summarize_returns(&function, MICROSOFT, &[], false, false);
+    assert_eq!(after.kept, ["rdx", "r8", "r9", "r11"]);
+    assert_eq!(after.written, ["flags"]);
+}
+
+#[test]
 fn a_callee_that_calls_keeps_only_what_the_inner_convention_preserves() {
     // mov r9, 1; call g (Microsoft x64); ret. The inner call may change
     // every volatile register (Microsoft x64 preserves RBX, RBP, RDI, RSI,
@@ -92,6 +136,85 @@ fn preserved_write_distinguishes_all_returns_from_some_returns() {
     assert_eq!(all.preserved_writes, [("x21", true)]);
     let some = summarize_ir(&callee(vec![ret()]), &[], true);
     assert_eq!(some.preserved_writes, [("x21", false)]);
+}
+
+/// cbnz x0, fail; ret / fail: mov x1, #7; bl abort (no successor). The
+/// failing path reaches no return, so its call and its write of X1 change
+/// nothing a return hands back.
+fn failing_path() -> FunctionIr {
+    function(vec![
+        block(
+            0,
+            &[2, 8],
+            vec![compare(read("x0"), constant(0)), branch(8, Some("ne"))],
+        ),
+        block(2, &[], vec![ret()]),
+        block(
+            8,
+            &[],
+            vec![
+                write("x1", constant(7)),
+                call(CallConvention::Aapcs64, Some(0xa)),
+            ],
+        ),
+    ])
+}
+
+#[test]
+fn a_block_that_ends_in_a_call_with_no_successor_reaches_no_return() {
+    assert_eq!(ending_blocks(&failing_path()), [false, false, true]);
+    // A block whose only successor reaches no return reaches none either.
+    let mut ir = failing_path();
+    ir.blocks[2].start = 9;
+    ir.blocks[0].successors = vec![2, 6];
+    ir.blocks.push(block(
+        6,
+        &[9],
+        vec![write("x2", constant(1)), branch(9, None)],
+    ));
+    assert_eq!(ending_blocks(&ir), [false, false, true, true]);
+    // A block with no successor that ends in neither a call nor a trap (an
+    // indirect jump the analysis did not resolve) may return.
+    let ir = function(vec![block(0, &[], vec![write("x1", constant(7))])]);
+    assert_eq!(ending_blocks(&ir), [false]);
+    // A trap ends its path as a call that does not return does.
+    let ir = function(vec![block(
+        0,
+        &[],
+        vec![Effect::Aarch64Trap {
+            trap: crate::ir::Aarch64TrapKind::Breakpoint,
+            immediate: 1,
+        }],
+    )]);
+    assert_eq!(ending_blocks(&ir), [true]);
+}
+
+#[test]
+fn a_path_that_reaches_no_return_does_not_hold_back_the_summary() {
+    const AAPCS64: &[&str] = &["x1", "x2", "x8"];
+    // The returning path writes X8; the failing path also runs an
+    // instruction the lifter does not model before its call.
+    let mut ir = failing_path();
+    ir.blocks[1] = block(2, &[], vec![write("x8", constant(3)), ret()]);
+    ir.blocks[2].instructions.insert(
+        0,
+        instruction(
+            7,
+            LiftStatus::Opaque,
+            vec![Effect::Opaque {
+                reason: "x".to_owned(),
+            }],
+        ),
+    );
+    // Counting the failing path, nothing is known.
+    assert_eq!(summarize_ir(&ir, AAPCS64, true), Summary::default());
+    // Without it the callee calls nothing on its way to the return, keeps
+    // X1 and X2 and defines X8 (and the flags of its comparison).
+    let ends = ending_blocks(&ir);
+    assert_eq!(ends, [false, false, true]);
+    let summary = summarize_ir_with(&ir, AAPCS64, true, &ends, false);
+    assert_eq!(summary.kept, ["x1", "x2"]);
+    assert_eq!(summary.written, ["flags", "x8"]);
 }
 
 #[test]
@@ -212,6 +335,23 @@ fn elf_image(code: &[u8]) -> (std::path::PathBuf, crate::image::Image) {
     (path, image)
 }
 
+#[test]
+fn a_capture_skips_the_fingerprint_copy_but_still_checks_record_sizes() {
+    let code = [0x90, 0xc3];
+    let (path, image) = elf_image(&code);
+    let mut graph = crate::analysis::analyze_function(&image, 0x1000, SUMMARY_LIMITS).unwrap();
+    drop(image);
+    let _ = std::fs::remove_file(path);
+    assert_eq!(
+        fingerprint(&graph, true),
+        Some(vec![(0x1000, code.to_vec())])
+    );
+    assert_eq!(fingerprint(&graph, false), Some(Vec::new()));
+    graph.blocks[0].instructions[0].size += 1;
+    assert_eq!(fingerprint(&graph, true), None);
+    assert_eq!(fingerprint(&graph, false), None);
+}
+
 /// Bytes the store keeps of one graph warning (`MAX_WARNING_BYTES` in
 /// `src/store.rs`): a graph with a longer one is refused.
 const STORE_WARNING_BYTES: usize = 512;
@@ -293,6 +433,38 @@ fn a_register_the_callee_computes_is_still_written() {
 }
 
 #[test]
+fn a_callee_without_nested_calls_is_summarized_once_for_every_depth() {
+    // A caller at 0x1000 calls the leaf at 0x1010 (`mov ecx, 6; ret`) and
+    // the caller at 0x1020, which calls the leaf too.
+    let mut code = vec![0xcc_u8; 0x40];
+    code[..6].copy_from_slice(&[0xe8, 0x0b, 0, 0, 0, 0xc3]);
+    code[0x10..0x16].copy_from_slice(&[0xb9, 6, 0, 0, 0, 0xc3]);
+    code[0x20..0x26].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff, 0xc3]);
+    let (path, image) = elf_image(&code);
+    let key = image_key(&image);
+    let leaf = summarize(&image, key, 0x1010);
+    let nested = summarize(&image, key, 0x1020);
+    let held = |target: u64, depth: u32| {
+        image
+            .callee_summaries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .summaries
+            .contains_key(&(target, depth))
+    };
+    // The leaf looks into nothing: one entry answers every depth, the
+    // nested reads of it included.
+    assert!(held(0x1010, ANY_DEPTH));
+    assert!(!held(0x1010, NESTED_DEPTH) && !held(0x1010, NESTED_DEPTH - 1));
+    assert_eq!(summarize_at(&image, key, 0x1010, 0).0, leaf);
+    // The caller looks into its callee: its summary is kept for its depth.
+    assert!(held(0x1020, NESTED_DEPTH) && !held(0x1020, ANY_DEPTH));
+    assert_eq!(summarize(&image, key, 0x1020), nested);
+    drop(image);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn a_cached_summary_is_not_reused_for_a_patched_copy() {
     // One image whose layout and entry bytes stay the same while its callee
     // at 0x1010 changes from RET to `mov ecx, 6; ret`. The cache key stays
@@ -368,7 +540,7 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
             .callee_summaries()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = cache.summaries.get(&(0x1010, NESTED_DEPTH)).cloned();
+        let entry = cache.held(0x1010, NESTED_DEPTH).cloned();
         (cache.capture, cache.bytes, entry)
     };
     let from_file = summarize(&file_image, key, 0x1010);
@@ -433,8 +605,8 @@ fn a_summary_computed_while_a_read_failed_is_not_cached() {
             .callee_summaries()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .summaries
-            .contains_key(&(target, NESTED_DEPTH))
+            .held(target, NESTED_DEPTH)
+            .is_some()
     };
     assert_eq!(image.capture_failure(), None);
 
@@ -564,4 +736,164 @@ fn the_summary_cache_stays_within_its_byte_bound() {
     );
     assert!(!cache.summaries.contains_key(&(9, 0)));
     assert!(cache.bytes <= MAX_CACHED_BYTES);
+}
+
+/// A Mach-O arm64 image whose `__text` (0x100000300 to 0x100000320) holds
+/// `words`, with `_main` at 0x100000300 and the local symbol at `symbol`.
+fn arm64_text_image(words: [u32; 8], symbol: u64) -> Vec<u8> {
+    let put32 = |bytes: &mut [u8], at: usize, value: u32| {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let mut bytes = crate::strings::fixtures::macho64();
+    put32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
+    put32(&mut bytes, 8, 0); // CPU_SUBTYPE_ARM64_ALL
+    // __text's size.
+    bytes[0x20 + 72 + 40..0x20 + 72 + 48].copy_from_slice(&0x20_u64.to_le_bytes());
+    bytes[0x408..0x410].copy_from_slice(&symbol.to_le_bytes());
+    for (index, word) in words.into_iter().enumerate() {
+        put32(&mut bytes, 0x300 + index * 4, word);
+    }
+    bytes
+}
+
+/// `_main` (0x100000300): `brk #1`, which nothing returns from; and at
+/// 0x100000304 a callee: `cbnz x0, fail; ret; udf; fail: mov x1, #7;
+/// bl _main`, then `mov x1, #3; ret`, code the call to `_main` never
+/// returns to.
+fn failing_callee_image() -> Vec<u8> {
+    arm64_text_image(
+        [
+            0xd420_0020, // brk #1
+            0xb500_0060, // cbnz x0, +12
+            0xd65f_03c0, // ret
+            0x0000_0000, // udf #0 (not reached)
+            0xd280_00e1, // mov x1, #7
+            0x97ff_fffb, // bl 0x100000300
+            0xd280_0061, // mov x1, #3
+            0xd65f_03c0, // ret
+        ],
+        FAILING_CALLEE,
+    )
+}
+
+/// The setting of Mach-O arm64 `Current` (sweeps from v178).
+const KEEPS: crate::analysis::callee_keeps::Setting = crate::analysis::callee_keeps::Setting {
+    profile: crate::analysis::AnalysisProfile::Current,
+    system_summaries: true,
+    auth_slots: true,
+    dylinker_tables: true,
+};
+
+fn summary_under(
+    bytes: &[u8],
+    target: u64,
+    setting: Option<crate::analysis::callee_keeps::Setting>,
+) -> Summary {
+    let root = crate::strings::fixtures::Scratch::new("callee-keeps");
+    let binary_id = crate::strings::import_fixture(&root.0, bytes);
+    let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+    let image = crate::image::Image::open(&snapshot).unwrap();
+    let _scope = crate::analysis::callee_keeps::enter(setting);
+    summarize(&image, image_key(&image), target)
+}
+
+/// A machine-outlined helper as dyld's `_OUTLINED_FUNCTION_2`: `ldrb w8,
+/// [x19]; dmb ishst; sub w9, w8, #2; cmp w9, #2; ret`. Lifted with barriers
+/// modeled (`Current`, sweeps from v164) its summary is exact: it calls
+/// nothing, defines X8, X9 and the flags on its return and keeps every
+/// other candidate. At the native schema (`PreSystemSummaries`, sweeps v162
+/// and v163) the barrier is unmodeled and nothing is known.
+#[test]
+fn an_outlined_helper_with_a_barrier_is_summarized_where_barriers_are_modeled() {
+    const HELPER: u64 = 0x1_0000_0304;
+    let bytes = arm64_text_image(
+        [
+            0xd420_0020, // brk #1
+            0x3940_0268, // ldrb w8, [x19]
+            0xd503_3abf, // dmb ishst
+            0x5100_0909, // sub w9, w8, #2
+            0x7100_093f, // cmp w9, #2
+            0xd65f_03c0, // ret
+            0xd503_201f, // nop
+            0xd503_201f, // nop
+        ],
+        HELPER,
+    );
+    let modeled = summary_under(&bytes, HELPER, Some(KEEPS));
+    for register in ["x8", "x9"] {
+        assert!(
+            modeled.written.iter().any(|name| name == register),
+            "{modeled:?}"
+        );
+    }
+    assert!(modeled.written.len() == 3, "{modeled:?}");
+    assert!(modeled.kept.contains(&"x1"), "{modeled:?}");
+    assert!(!modeled.kept.contains(&"x8"), "{modeled:?}");
+    let native = crate::analysis::callee_keeps::Setting {
+        profile: crate::analysis::AnalysisProfile::PreSystemSummaries,
+        system_summaries: false,
+        auth_slots: false,
+        dylinker_tables: false,
+    };
+    assert_eq!(
+        summary_under(&bytes, HELPER, Some(native)),
+        Summary::default()
+    );
+}
+
+const FAILING_CALLEE: u64 = 0x1_0000_0304;
+
+#[test]
+fn private_callee_traversal_keeps_the_proof_without_formatting_instructions() {
+    use crate::analysis::{analyze_function_with_profile, callee_keeps};
+    let root = crate::strings::fixtures::Scratch::new("summary-text");
+    let binary_id = crate::strings::import_fixture(&root.0, &failing_callee_image());
+    let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+    let image = crate::image::Image::open(&snapshot).unwrap();
+    let analyze = || {
+        analyze_function_with_profile(&image, FAILING_CALLEE, SUMMARY_LIMITS, KEEPS.profile, None)
+            .unwrap()
+    };
+    let private = {
+        let _guard = callee_keeps::summarizing();
+        analyze()
+    };
+    let mut public = analyze();
+    assert_eq!(public.instruction_count, 4);
+    for record in public
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        assert!(!record.text.is_empty());
+        record.text.clear();
+    }
+    assert_eq!(
+        serde_json::to_value(public).unwrap(),
+        serde_json::to_value(private).unwrap()
+    );
+}
+
+/// Under `callee_keeps` (Mach-O arm64 `Current`, sweeps from v162) the
+/// summary reads the callee's own graph, where the call to `_main` ends its
+/// path: the callee hands X1 back on its only return. The earlier traversal
+/// runs on past the call into `mov x1, #3; ret` and keeps nothing.
+#[test]
+fn a_macho_arm64_callee_summary_under_callee_keeps_stops_at_a_call_that_does_not_return() {
+    use crate::strings::import_fixture;
+    let root = crate::strings::fixtures::Scratch::new("callee-keeps");
+    let binary_id = import_fixture(&root.0, &failing_callee_image());
+    let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+    let image = crate::image::Image::open(&snapshot).unwrap();
+    let key = image_key(&image);
+    let earlier = summarize(&image, key, FAILING_CALLEE);
+    assert!(!earlier.kept.contains(&"x1"), "{earlier:?}");
+    let kept = {
+        let _scope = crate::analysis::callee_keeps::enter(Some(KEEPS));
+        summarize(&image, key, FAILING_CALLEE)
+    };
+    assert!(kept.kept.contains(&"x1"), "{kept:?}");
+    assert!(kept.kept.contains(&"x2"), "{kept:?}");
+    // The two settings keep their summaries apart in the image's cache.
+    assert_eq!(summarize(&image, key, FAILING_CALLEE), earlier);
 }

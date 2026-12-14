@@ -121,10 +121,10 @@ fn a_jump_out_of_the_graph_to_a_named_start_is_a_tail_call() {
         vec![write("rcx", constant(7)), branch(0x1_8800_2690, None)],
     )]);
     let named = names(&[(0x1_8800_2690, "objc_msgSend_count")]);
-    assert_eq!(tail_starts(&ir, &named, &[]), vec![0x1_8800_2690]);
+    assert_eq!(tail_starts(&ir, &named, &[], None), vec![0x1_8800_2690]);
     // Kept (refused) or nameless: nothing.
-    assert!(tail_starts(&ir, &named, &[0x1_8800_2690]).is_empty());
-    assert!(tail_starts(&ir, &names(&[]), &[]).is_empty());
+    assert!(tail_starts(&ir, &named, &[0x1_8800_2690], None).is_empty());
+    assert!(tail_starts(&ir, &names(&[]), &[], None).is_empty());
     let output = run(&ir, &named);
     let printed = text(&output);
     assert!(printed.contains("return objc_msgSend_count("), "{printed}");
@@ -525,7 +525,10 @@ fn a_chain_of_frame_live_jumps_between_starts_is_followed_to_the_end() {
     assert_eq!(copy.blocks.len(), 1);
     // Keeping `g` alone leaves out `h`, whose jump is just as frame-live.
     let mut copy = ir.clone();
-    assert_eq!(trim_except(&mut copy, &callees, &[0x100]), vec![0x200]);
+    assert_eq!(
+        trim_except(&mut copy, &callees, &[0x100], None),
+        vec![0x200]
+    );
     let output = run(&ir, &callees);
     assert!(
         output.side.as_ref().unwrap().tail_targets.is_empty(),
@@ -644,4 +647,107 @@ fn every_tail_start_retry_round_is_charged_to_the_work_budget() {
         }
     }
     let _ = stopped_early;
+}
+
+/// Names nothing; a direct call of the image enters `0x100` in Thumb code,
+/// and `0x200` too, which a table names as a split-off part.
+struct Called;
+
+impl CalleeSource for Called {
+    fn name(&self, address: u64) -> Option<String> {
+        (address == 0x200).then(|| "g.cold".to_owned())
+    }
+
+    fn start(&self, address: u64) -> Option<crate::decompile::calls::Start> {
+        (address == 0x200).then_some(crate::decompile::calls::Start::Fragment)
+    }
+
+    fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        matches!(address, 0x100 | 0x200) && mode == crate::arm32::ArmMode::Thumb
+    }
+}
+
+#[test]
+fn a_start_a_direct_call_enters_is_left_only_under_the_layer_and_in_its_instruction_set() {
+    let thumb = Some(ArmStarts {
+        mode: ArmMode::Thumb,
+        frame_entries: false,
+    });
+    let arm = Some(ArmStarts {
+        mode: ArmMode::Arm,
+        frame_entries: false,
+    });
+    let ir = jump_to_named_start();
+    // The called-starts layer, for a Thumb function: the start is left out.
+    assert_eq!(tail_starts(&ir, &Called, &[], thumb), vec![0x100]);
+    let mut trimmed = ir.clone();
+    assert_eq!(trim_except(&mut trimmed, &Called, &[], thumb), vec![0x100]);
+    assert_eq!(trimmed.blocks.len(), 1);
+    // A refused start is kept, as a named one is.
+    assert!(tail_starts(&ir, &Called, &[0x100], thumb).is_empty());
+    // An A32 function asks for A32 calls, which enter nothing here.
+    assert!(tail_starts(&ir, &Called, &[], arm).is_empty());
+    // Without the layer the jump is followed, as before.
+    assert!(tail_starts(&ir, &Called, &[], None).is_empty());
+    assert_eq!(trim(&mut ir.clone(), &Called), Vec::<u64>::new());
+    // A start a table names as a split-off part stays followed, called or
+    // not.
+    let cold = function(vec![
+        block(
+            0,
+            &[0x200],
+            vec![write("rcx", constant(7)), branch(0x200, None)],
+        ),
+        block(0x200, &[], vec![write("rax", read("rcx")), ret()]),
+    ]);
+    assert!(tail_starts(&cold, &Called, &[], thumb).is_empty());
+}
+
+#[test]
+fn a_separate_arm_frame_can_be_reached_by_an_unnamed_tail_jump() {
+    use crate::decompile::calls::NoCallees;
+    use crate::decompile::ssa_build::tests::instruction;
+
+    let mut caller = block(0, &[0x120], vec![branch(0x120, None)]);
+    let jump = &mut caller.instructions[0];
+    jump.bytes = "8ee0".into();
+    jump.size = 2;
+    let mut push_lr = instruction(0x120, LiftStatus::Exact, Vec::new());
+    push_lr.bytes = "10b5".into();
+    push_lr.size = 2;
+    let mut pop_pc = instruction(
+        0x122,
+        LiftStatus::Exact,
+        vec![Effect::Arm32Return {
+            target: read("arm_r14"),
+        }],
+    );
+    pop_pc.bytes = "10bd".into();
+    pop_pc.size = 2;
+    let target = IrBlock {
+        start: 0x120,
+        successors: Vec::new(),
+        instructions: vec![push_lr, pop_pc],
+    };
+    let mut ir = function(vec![caller, target]);
+    let framed = Some(ArmStarts {
+        mode: ArmMode::Thumb,
+        frame_entries: true,
+    });
+    let earlier = Some(ArmStarts {
+        mode: ArmMode::Thumb,
+        frame_entries: false,
+    });
+
+    assert_eq!(tail_starts(&ir, &NoCallees, &[], framed), vec![0x120]);
+    assert!(tail_starts(&ir, &NoCallees, &[], earlier).is_empty());
+    assert!(tail_starts(&ir, &NoCallees, &[0x120], framed).is_empty());
+    ir.blocks[1].successors.push(0);
+    assert!(tail_starts(&ir, &NoCallees, &[], framed).is_empty());
+    ir.blocks[1].successors.clear();
+    ir.blocks[1].instructions[0].bytes = "10b4".into();
+    assert!(tail_starts(&ir, &NoCallees, &[], framed).is_empty());
+    ir.blocks[1].instructions[0].bytes = "10b5".into();
+    ir.blocks[0].instructions[0].address = 0x11e;
+    assert!(tail_starts(&ir, &NoCallees, &[], framed).is_empty());
 }

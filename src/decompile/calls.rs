@@ -30,6 +30,7 @@ use super::id_hash::IdMap;
 use super::origin::{AssumptionId, Basis, EMPTY_ORIGIN, InsnIx};
 use super::pipeline::GraphSideInfo;
 use super::ssa_build::integer_return_register;
+use super::stack_arguments::StackWidths;
 
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
@@ -387,6 +388,128 @@ pub trait CalleeSource {
         self.name(address).map(|_| Start::Function)
     }
 
+    /// Whether a direct call of the ARM32 image (`BL`, or `BLX` with an
+    /// immediate) enters `address` in `mode` (`arm32_calls`): a function
+    /// start by the call's evidence, which the called-starts layer lets
+    /// decide a jump there as a named start would (see `tailcall::trim`).
+    /// Only that layer asks.
+    fn called_start(&self, _address: u64, _mode: crate::arm32::ArmMode) -> bool {
+        false
+    }
+
+    /// Whether reachable ARM32 ELF discovery inferred a tail-jump start at
+    /// this address, in this instruction set. The tail-entry layer asks.
+    fn discovered_arm32_tail_entry(&self, _address: u64, _mode: crate::arm32::ArmMode) -> bool {
+        false
+    }
+
+    /// What the image's unwind tables say about the code at the function
+    /// start `entry` (`unwind_parts`), when they say something its text
+    /// must account for: the row there is a part of another function (an
+    /// ELF frame description that starts in a frame entered elsewhere, an
+    /// x64 PE chained unwind record), or its exception table names landing
+    /// pads. Only the unwind-parts layer asks.
+    fn unwind_entry(
+        &self,
+        _entry: u64,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        None
+    }
+
+    /// Whether to apply the x86-64 evidence layer to ELF landing-pad
+    /// ownership and split headers. Replay already holds the selected answer.
+    fn unwind_entry_for(
+        &self,
+        entry: u64,
+        _x64_evidence: bool,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.unwind_entry(entry)
+    }
+
+    /// The ELF unwind row that covers `address`, when it is not itself a
+    /// part of another function (`unwind_parts`): the function a part's
+    /// jump out of it continues in. Only the unwind-parts layer asks.
+    fn unwind_owner(&self, _address: u64) -> Option<super::unwind_parts::OwnerRow> {
+        None
+    }
+
+    /// The code at `pad`, a landing pad an exception table names
+    /// (`unwind_parts`), decoded from the image as a routine of its own:
+    /// what the unwinder enters when a call raises. Only the unwind-parts
+    /// layer asks, to show the pad after the function's body.
+    fn landing_pad_graph(
+        &self,
+        _pad: u64,
+    ) -> Option<std::sync::Arc<crate::analysis::FunctionGraph>> {
+        None
+    }
+
+    /// Whether a table the loader reads exports the function at `entry` to
+    /// other modules (`Image::exported_entries`: an ELF dynamic symbol of
+    /// default or protected visibility, a PE export): callers outside the
+    /// image may call it and read its result, so the call sites the image
+    /// shows are not all of its callers. Only the call-boundaries layer
+    /// asks.
+    fn exported_entry(&self, _entry: u64) -> bool {
+        false
+    }
+
+    /// The argument registers and the incoming stack parameter slots the
+    /// function of the image at `address` reads under `convention`
+    /// (`stack_arguments::StackReads`), following direct tail jumps that
+    /// hand its stack on unchanged and the PLT stubs of the image's own
+    /// exports. A lower bound, as `argument_reads` is. Only the
+    /// call-boundaries layer asks, for an x86-64 call whose caller stored
+    /// to its outgoing-argument area right before it.
+    fn stack_argument_reads(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<super::stack_arguments::StackReads> {
+        None
+    }
+
+    /// Bit 75 counts every slot touched by a wide store. A recorded
+    /// answer already reflects its originating profile.
+    fn stack_argument_reads_for(
+        &self,
+        address: u64,
+        convention: CallConvention,
+        _cover_stores: bool,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.stack_argument_reads(address, convention)
+    }
+
+    /// Bit 76 asks for the byte extent of incoming stack reads, including
+    /// reads that extend past a single word.
+    fn stack_argument_widths(
+        &self,
+        _address: u64,
+        _convention: CallConvention,
+    ) -> Option<super::stack_arguments::StackWidths> {
+        None
+    }
+
+    /// The floating-point argument registers the function of the image at
+    /// `address` reads under `convention` before writing them, as a mask
+    /// (bit `i` for XMM `i`), following the PLT stubs of the image's own
+    /// exports: a lower bound, as `argument_reads` is. A register whose
+    /// entry value only a scalar conversion's lane-preserving destination
+    /// reads is not counted. Only the floats-and-saves layer asks, for a
+    /// System V AMD64 call (`float_calls`).
+    fn float_argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u8> {
+        None
+    }
+
+    /// The XMM registers the x64 PE unwind codes of the function at
+    /// `entry` save (`UWOP_SAVE_XMM128`, `UWOP_SAVE_XMM128_FAR`), bit `i`
+    /// for XMM `i`, when an exception directory entry starts there; `None`
+    /// when none does. Only the floats-and-saves layer asks, for a
+    /// Microsoft x64 function that stores XMM6-XMM15 in its frame.
+    fn saved_vector_registers(&self, _entry: u64) -> Option<u16> {
+        None
+    }
+
     /// The Objective-C selector held by the selector-reference slot at
     /// `slot` (objc-swift track: see `crate::objc`), for printing a message
     /// send with its selector.
@@ -451,12 +574,19 @@ pub trait CalleeSource {
     /// What the callers in the image do with the second integer return
     /// register (RDX under System V AMD64, X1 under AAPCS64) after a call
     /// of the function at `address` (the pair-results layer, see
-    /// `pair_results`). Asked only under that layer, for a function that
-    /// leaves a value it wrote there at a return. The answer must be a
-    /// function of the image and the address alone.
+    /// `pair_results`). The call-boundaries layer can also ask about
+    /// callers that return the register untouched. The image and address
+    /// determine the evidence. The answer exposes
+    /// [`super::pair_results::SecondResult::Forwarded`] only with
+    /// `view.call_boundaries` (semantic profile bit 52),
+    /// [`super::pair_results::SecondResult::ReadPastBranch`] only with
+    /// `view.past_branches` (semantic profile bit 67) and
+    /// [`super::pair_results::SecondResult::ReadThroughExtension`] only with
+    /// `view.extensions` (bit 69; see `pair_results::visible_second_result`).
     fn second_result(
         &self,
         _address: u64,
+        _view: super::pair_results::SecondResultView,
     ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
         None
     }
@@ -1424,8 +1554,9 @@ pub(super) fn float_lane(function: &Function, value: ValueId) -> Option<(ValueId
 /// there is set, also when it is what an earlier call returned.
 fn float_held(function: &Function, arg: &Arg) -> Held {
     let ArgLoc::Register(var) = arg.loc;
-    let mut seen: Vec<ValueId> = Vec::new();
-    let mut work = vec![(arg.value, 0u8)];
+    // Most walks meet a few joins: the lists stay on the stack.
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(arg.value, 0u8)];
     let mut result = Held::Entry;
     while let Some((id, depth)) = work.pop() {
         if seen.contains(&id) {
@@ -1664,6 +1795,10 @@ pub struct RecoveredCall {
     pub signature_evidence: Option<SignatureEvidence>,
     #[serde(skip)]
     pub(super) incomplete_arguments: bool,
+    /// System V stack slots the callee reads but mixed integer and XMM
+    /// arguments prevented us from placing. Their stores remain visible.
+    #[serde(skip)]
+    pub(super) unplaced_sysv_slots: u32,
     /// The valid-C layer: the argument count is inferred, from the
     /// registers the caller set or those the callee's own body reads, and
     /// the text says so even when the list is empty.
@@ -2084,17 +2219,15 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
             inputs.push(var);
         }
         // The XMM registers that reach the jump with a floating-point
-        // value nothing else shows (semantic row 74, `xmm_results`).
+        // value nothing else shows (semantic row 74, `xmm_results`; the
+        // floats-and-saves layer's sites name System V AMD64 jumps too).
         let mut spare: Vec<VarId> = Vec::new();
-        if convention == CallConvention::MicrosoftX64
+        if let Some(registers) = super::ssa_build::float_argument_registers(convention)
             && let Some(sites) = side.map(|side| &side.float_sites)
         {
             let mask = sites.shown(address);
             let read = sites.spare.get(&address).copied().unwrap_or(0);
-            for (position, root) in super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
-                .iter()
-                .enumerate()
-            {
+            for (position, root) in registers.iter().enumerate() {
                 if mask & (1 << position) != 0
                     && let Some(var) = register(function, root)
                     && !inputs.contains(&var)
@@ -2294,6 +2427,16 @@ pub(super) fn forget_void_results(function: &mut Function, callees: &dyn CalleeS
 /// on as it came). Returns how many arguments were added.
 pub fn complete_tail_inputs(function: &mut Function) -> u32 {
     let mut added = 0;
+    // Most functions end in no tail call of a known convention: then there
+    // is nothing to complete.
+    if !function.blocks.iter().any(|block| {
+        matches!(
+            &block.term,
+            Terminator::TailCall { site, .. } if site.convention.is_some()
+        )
+    }) {
+        return 0;
+    }
     // The registers the function's own body never names, decided before
     // any is added.
     let named: Vec<String> = function
@@ -2824,8 +2967,9 @@ enum Held {
 /// reach the call, as when a saved copy is moved back.
 fn held(function: &Function, arg: &Arg) -> Held {
     let ArgLoc::Register(var) = arg.loc;
-    let mut seen: Vec<ValueId> = Vec::new();
-    let mut work = vec![(arg.value, 0u8)];
+    // Most walks meet a few joins: the lists stay on the stack.
+    let mut seen: smallvec::SmallVec<[ValueId; 16]> = smallvec::SmallVec::new();
+    let mut work: smallvec::SmallVec<[(ValueId, u8); 16]> = smallvec::smallvec![(arg.value, 0u8)];
     let mut result = Held::Entry;
     while let Some((id, depth)) = work.pop() {
         if seen.contains(&id) {
@@ -3231,7 +3375,17 @@ fn passed_through<'a>(
     // The earlier call's own argument list, as recovered without further
     // results, must reach the register.
     let (handed, _) = arguments(
-        function, earlier, None, None, callees, false, 0, calls_at, false,
+        function,
+        earlier,
+        None,
+        None,
+        callees,
+        false,
+        0,
+        calls_at,
+        false,
+        false,
+        &mut StackEvidence::default(),
     );
     handed
         .iter()
@@ -3255,6 +3409,8 @@ fn arguments(
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
     valid_c: bool,
+    call_boundaries: bool,
+    stack: &mut StackEvidence<'_>,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
         return (Vec::new(), Source::Unknown);
@@ -3418,21 +3574,211 @@ fn arguments(
     if args.len() < registers.len() || count < registers.len() {
         return (args, source);
     }
-    let wanted = match source {
+    let mut wanted = match source {
         Source::Prototype => count - registers.len(),
         _ => MAX_STACK_ARGUMENTS,
     };
+    if stack.lookup.is_some()
+        && convention == CallConvention::SysvAmd64
+        && let Some(proto) = prototype.filter(|p| usize::from(p.parameters) > registers.len())
+        && let Some(row) = super::protos::by_row_id(super::protos::RowId(proto.row))
+        && let Some(assignment) = row.assign(AbiId::SysvAmd64)
+        && let Some(params) = assignment.params.get(registers.len()..)
+    {
+        let prefix = sysv_stack_prefix(params);
+        if prefix < params.len() {
+            wanted = prefix;
+            stack.incomplete = true;
+        }
+    }
     let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
         return (args, source);
     };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    let (slots, cut) = outgoing_slots(
+        function,
+        site,
+        frame,
+        convention,
+        base,
+        wanted,
+        call_boundaries,
+        stack,
+    );
+    stack.incomplete |= cut;
+    for (index, slot) in slots.iter().enumerate() {
+        let Some(value) = slot else {
+            break;
+        };
+        args.push(RecoveredArg {
+            place: ArgPlace::Stack {
+                offset: (base + slot_bytes * index as i64) as u32,
+            },
+            float: None,
+            value: *value,
+            confidence: match source {
+                _ if stack.lookup.is_some() && function.value(*value).bits < 64 => {
+                    if stack.width(index).1 {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    }
+                }
+                Source::Prototype => Confidence::Medium,
+                _ => Confidence::Low,
+            },
+        });
+    }
+    (args, source)
+}
+
+/// Read widths for narrow writes, potential overlaps and the extent
+/// of stack arguments a direct callee reads.
+/// Both argument walks use the same evidence for this call.
+#[derive(Default)]
+struct StackEvidence<'a> {
+    lookup: Option<&'a dyn Fn() -> StackWidths>,
+    widths: std::cell::OnceCell<StackWidths>,
+    incomplete: bool,
+}
+
+impl StackEvidence<'_> {
+    fn width(&self, slot: usize) -> (i64, bool) {
+        let Some(lookup) = self.lookup else {
+            return (0, false);
+        };
+        let widths = self.widths.get_or_init(lookup);
+        let bytes = widths.bytes[slot];
+        (i64::from(bytes), widths.exact && bytes != 0)
+    }
+
+    fn covered(&self, slot: usize, bytes: i64) -> bool {
+        let (needed, exact) = self.width(slot);
+        exact && needed <= bytes
+    }
+
+    fn wanted(&self, slots: u32) -> usize {
+        // The original mask records only the slot where a load starts.
+        // A crossing load also needs the next slot, even if its width
+        // is only a lower bound. Keep that continuation low confidence.
+        let count = (32 - slots.leading_zeros()) as usize;
+        let Some(lookup) = self.lookup else {
+            return count;
+        };
+        let widths = self.widths.get_or_init(lookup);
+        widths
+            .bytes
+            .iter()
+            .rposition(|&bytes| bytes != 0)
+            .map_or(count, |last| count.max(last + 1))
+    }
+
+    fn uncertain(&self, slot: usize, bits: u16) -> bool {
+        self.lookup.is_some() && bits < 64 && !self.width(slot).1
+    }
+}
+
+/// A SysV stack parameter can occupy multiple words or need alignment
+/// padding. Stop before the first position the scalar walk cannot place.
+pub(super) fn sysv_stack_prefix(params: &[super::abi::ParamLoc]) -> usize {
+    params
+        .iter()
+        .enumerate()
+        .take_while(|(index, param)| {
+            matches!(param.place, super::abi::Place::Stack(slot)
+            if slot.bytes == 8 && slot.call_sp_offset == *index as i32 * 8)
+        })
+        .count()
+}
+
+fn stack_widths(
+    site: &CallSite,
+    prototype: Option<Prototype>,
+    declared: Option<&super::library_types::known::FnSig>,
+    callees: &dyn CalleeSource,
+) -> StackWidths {
+    use super::abi::{DataModel, ParamKind};
+    use super::library_types::known::K;
+    let mut widths = StackWidths::default();
+    let Some(convention) = site.convention else {
+        return widths;
+    };
+    let Some(prototype) = prototype else {
+        if let Target::Direct { address } = site.target {
+            return callees
+                .stack_argument_widths(address, convention)
+                .unwrap_or_default();
+        }
+        return widths;
+    };
+    // `callees::convert` checks the register prefix. A Microsoft x64
+    // floating-point parameter after position four also has a stack slot.
+    let skip = argument_registers(convention).len();
+    if let Some(signature) = declared {
+        for (width, (_, kind)) in widths
+            .bytes
+            .iter_mut()
+            .zip(signature.params.iter().skip(skip))
+        {
+            *width = match kind {
+                K::U(_, bytes) | K::S(_, bytes) => *bytes,
+                K::P(..) => 8,
+            };
+        }
+    } else if let Some(row) = super::protos::by_row_id(super::protos::RowId(prototype.row)) {
+        let model = if convention == CallConvention::MicrosoftX64 {
+            DataModel::Llp64
+        } else {
+            DataModel::Lp64
+        };
+        for (width, kind) in widths
+            .bytes
+            .iter_mut()
+            .zip(row.param_kinds(model).into_iter().skip(skip))
+        {
+            match kind {
+                ParamKind::Integer {
+                    bytes: bytes @ (1 | 2 | 4 | 8),
+                }
+                | ParamKind::Float {
+                    bytes: bytes @ (4 | 8),
+                } => *width = bytes,
+                _ if convention == CallConvention::SysvAmd64 => break,
+                _ => {}
+            }
+        }
+    }
+    widths.exact = true;
+    widths
+}
+
+/// The newest store to each outgoing slot, for both the ordinary argument
+/// walk and the call-boundaries layer's recovery from callee reads. Both
+/// consumers need a contiguous prefix, so a conflict cuts off that slot
+/// and all later ones. The second result reports a lost prefix of stores
+/// that would have supplied arguments before the overlap check.
+#[allow(clippy::too_many_arguments)]
+fn outgoing_slots(
+    function: &Function,
+    site: &CallSite,
+    frame: &Frame,
+    convention: CallConvention,
+    base: i64,
+    wanted: usize,
+    call_boundaries: bool,
+    stack: &StackEvidence<'_>,
+) -> (Vec<Option<ValueId>>, bool) {
     let Some(sp_at_call) = site
         .args
         .iter()
         .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
         .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
     else {
-        return (args, source);
+        return (Vec::new(), false);
     };
+    let mips_o32 = convention == CallConvention::MipsO32;
+    let check_overlap =
+        call_boundaries && super::stack_arguments::takes_stack_arguments(convention);
     // Walk the stores that lead to the call's memory state. The walk ends
     // at the previous call, at a join, or at anything else that is not a
     // store: beyond it a slot's content is not known to be for this call.
@@ -3440,17 +3786,71 @@ fn arguments(
     let slot_bytes = stack_argument_slot_bytes(convention);
     let max_offset = slot_bytes * slots.len() as i64;
     let mut memory = site.mem;
+    let evidence = check_overlap && stack.lookup.is_some();
+    let mut candidates = 0u32;
+    let mut stopped_early = true;
     for _ in 0..MAX_STORE_WALK {
         let Some(Op::Store { mem_in, addr, v }) =
             function.values.get(memory as usize).map(|value| &value.op)
         else {
+            stopped_early = false;
             break;
         };
         if let Some(offset) = entry_stack_offset(function, *addr, frame.sp) {
             let relative = offset.wrapping_sub(sp_at_call).wrapping_sub(base);
             let bits = function.value(*v).bits;
             let aligned = relative % slot_bytes == 0;
-            if mips_o32 && (!aligned || bits != 32) {
+            if check_overlap {
+                // Record candidates even behind an alias barrier, for the
+                // omission marker only. Never take their values.
+                if evidence
+                    && aligned
+                    && (0..max_offset).contains(&relative)
+                    && bits <= 64
+                    && frame.is_outgoing(offset, slot_bytes)
+                {
+                    candidates |= 1 << (relative / slot_bytes);
+                }
+                let end = relative.saturating_add(i64::from(bits.div_ceil(8)));
+                let first = relative.max(0) / slot_bytes;
+                let limit = end.clamp(0, slot_bytes * slots.len() as i64);
+                for index in first..(limit + slot_bytes - 1) / slot_bytes {
+                    let start = index * slot_bytes;
+                    let slot = index as usize;
+                    if let Some(newer) = slots[slot] {
+                        // A single aligned narrow argument is common. An
+                        // older write may not contribute any other bytes.
+                        let covered = i64::from(function.value(newer).bits.div_ceil(8));
+                        if end.min(start + slot_bytes) > start + covered
+                            && !stack.covered(slot, covered)
+                        {
+                            slots.truncate(slot);
+                            break;
+                        }
+                    } else if relative > start && stack.covered(slot, relative - start) {
+                        // A write wholly above the last byte read does
+                        // not disturb an earlier, sufficient low store.
+                        continue;
+                    } else if relative == start
+                        && matches!(bits, 8 | 16 | 32 | 64)
+                        && frame.is_outgoing(offset, slot_bytes)
+                    {
+                        if bits < 64 && stack.width(slot).0 > i64::from(bits / 8) {
+                            slots.truncate(slot);
+                            break;
+                        }
+                        slots[slot] = Some(*v);
+                    } else {
+                        // The latest write is unaligned, too wide to show
+                        // as one argument, or to a local.
+                        slots.truncate(slot);
+                        break;
+                    }
+                }
+                if slots.is_empty() && !evidence {
+                    return (slots, false);
+                }
+            } else if mips_o32 && (!aligned || bits != 32) {
                 // A partial or crossing write can supersede an older word.
                 if relative < max_offset && relative.saturating_add(i64::from(bits.div_ceil(8))) > 0
                 {
@@ -3465,30 +3865,437 @@ fn arguments(
                     slots[slot] = Some(*v);
                 }
             }
-        } else if mips_o32 {
+        } else if evidence {
+            // A later aligned write still supplies its low bytes. The
+            // unknown destination bars all earlier candidates.
+            slots.truncate(slots.iter().take_while(|v| v.is_some()).count());
+        } else if mips_o32 || check_overlap {
             // An unproved address could change any earlier stack argument.
             break;
         }
         memory = *mem_in;
     }
-    for (index, slot) in slots.iter().enumerate() {
-        let Some(value) = slot else {
-            break;
+    // An unknown destination or an exhausted walk may conceal a store
+    // to bytes that a newer narrow write did not replace.
+    if evidence {
+        let shown = slots.iter().take_while(|v| v.is_some()).count();
+        return (slots, candidates.trailing_ones() as usize > shown);
+    }
+    if check_overlap
+        && stopped_early
+        && let Some(index) = slots
+            .iter()
+            .position(|slot| slot.is_none_or(|v| function.value(v).bits != 64))
+    {
+        slots.truncate(index);
+    }
+    (slots, false)
+}
+
+/// The call-boundaries layer (`stack_arguments`): the stack arguments of
+/// an x86-64 direct call that the recovery before it left out, taken where
+/// the callee reads them (`CalleeSource::stack_argument_reads`) and the
+/// caller stored them to its outgoing-argument area right before the call
+/// (after any earlier call or join). Bit 76 keeps a contiguous prefix
+/// and marks a missing suffix. Older profiles require every slot up to
+/// the last one the callee reads. The register positions before the first
+/// stack argument are shown with what the caller left in them, `Low` where
+/// the callee does not read them. An existing stack argument list is
+/// checked for a missing suffix only. Skip calls counted by a prototype,
+/// a tail call (whose stack is the function's own incoming one), a register position the
+/// caller left unknown, or a System V call that passes a floating-point
+/// argument (its stack arguments may follow vector registers instead).
+#[allow(clippy::too_many_arguments)]
+fn callee_stack_arguments(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    callees: &dyn CalleeSource,
+    cover_stores: bool,
+    tail: bool,
+    calls_at: &BTreeSet<InsnIx>,
+    args: &mut Vec<RecoveredArg>,
+    source: &mut Source,
+    stack: &mut StackEvidence<'_>,
+) {
+    let Some(convention) = site.convention else {
+        return;
+    };
+    if tail
+        || !super::stack_arguments::takes_stack_arguments(convention)
+        || *source == Source::Prototype
+    {
+        return;
+    }
+    let Target::Direct { address } = site.target else {
+        return;
+    };
+    let registers = argument_registers(convention);
+    if args.len() > registers.len()
+        || args
+            .iter()
+            .any(|arg| matches!(arg.place, ArgPlace::Stack { .. }))
+    {
+        if stack.lookup.is_some()
+            && let Some(reads) = callees.stack_argument_reads_for(address, convention, cover_stores)
+        {
+            stack.incomplete |=
+                stack.wanted(reads.slots) > args.len().saturating_sub(registers.len());
+            for (index, arg) in args.iter_mut().skip(registers.len()).enumerate() {
+                if reads.slots & (1 << index) == 0 {
+                    arg.confidence = Confidence::Low;
+                }
+            }
+        }
+        return;
+    }
+    let (Some(frame), Some(base)) = (frame, outgoing_stack_base(convention)) else {
+        return;
+    };
+    let slot_bytes = stack_argument_slot_bytes(convention);
+    let (slots, cut) = outgoing_slots(
+        function,
+        site,
+        frame,
+        convention,
+        base,
+        MAX_STACK_ARGUMENTS,
+        true,
+        stack,
+    );
+    let stored = slots.iter().take_while(|slot| slot.is_some()).count();
+    if stored == 0 && !cut {
+        return;
+    }
+    let state: Vec<Option<(&Arg, Held)>> = registers
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            let held = held(function, arg);
+            (held != Held::Unknown).then_some((arg, held))
+        })
+        .collect();
+    let floats = float_arguments(function, site, convention, &state);
+    if convention == CallConvention::SysvAmd64
+        && SYSV_VECTOR_ARGUMENTS.iter().any(|root| {
+            register(function, root).is_some_and(|var| {
+                site.args
+                    .iter()
+                    .find(|arg| arg.loc == ArgLoc::Register(var))
+                    .is_some_and(|arg| held(function, arg) == Held::Set)
+            })
+        })
+    {
+        return;
+    }
+    // Every register position before the first stack argument must be
+    // shown: one the caller left unknown, with no floating-point argument
+    // in its place, leaves the call as it was. Checked before the callee
+    // is asked, which may analyse its body.
+    if (args.len()..registers.len())
+        .any(|index| state[index].is_none() && floats.get(index).copied().flatten().is_none())
+    {
+        return;
+    }
+    let Some(reads) = callees.stack_argument_reads_for(address, convention, cover_stores) else {
+        return;
+    };
+    let wanted = stack.wanted(reads.slots);
+    if wanted == 0 {
+        return;
+    }
+    if wanted > stored {
+        if stack.lookup.is_none() {
+            return;
+        }
+        stack.incomplete = true;
+        if stored == 0 {
+            return;
+        }
+    }
+    let read = |mask: u32, index: usize| {
+        if mask & (1 << index) != 0 {
+            Confidence::Medium
+        } else {
+            Confidence::Low
+        }
+    };
+    let mut shown = args.clone();
+    for index in args.len()..registers.len() {
+        if let Some((float, value, lane, _)) = floats.get(index).copied().flatten() {
+            let ArgLoc::Register(var) = float.loc;
+            shown.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                value,
+                confidence: Confidence::Low,
+                float: Some(lane),
+            });
+            continue;
+        }
+        let Some((arg, _)) = state[index] else {
+            return;
         };
-        args.push(RecoveredArg {
+        let ArgLoc::Register(var) = arg.loc;
+        shown.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, arg.value, calls_at),
+            confidence: read(reads.registers, index),
+        });
+    }
+    for (index, slot) in slots.iter().take(wanted.min(stored)).enumerate() {
+        let Some(value) = slot else {
+            return;
+        };
+        shown.push(RecoveredArg {
             place: ArgPlace::Stack {
                 offset: (base + slot_bytes * index as i64) as u32,
             },
             float: None,
             value: *value,
-            confidence: match source {
-                Source::Prototype => Confidence::Medium,
-                _ => Confidence::Low,
+            confidence: if stack.uncertain(index, function.value(*value).bits) {
+                Confidence::Low
+            } else {
+                read(reads.slots, index)
             },
         });
     }
-    (args, source)
+    *args = shown;
+    *source = Source::Summary;
 }
+
+/// The floats-and-saves layer (`float_calls`): the XMM arguments of a
+/// System V AMD64 call, which the recovery before it never placed (the
+/// convention numbers its XMM argument registers by value class, not by
+/// argument position). They are taken on the callee's evidence, after the
+/// integer arguments, in register order (the order the callee's own header
+/// lists them in):
+///
+/// - a declared prototype whose parameters are integers and IEEE floats of
+///   4 or 8 bytes, not variadic: its integer parameters keep their
+///   registers, and its floating-point ones take XMM0 on in order;
+/// - otherwise, for a direct call one of whose XMM registers the caller
+///   wrote, the XMM registers the callee's own body
+///   reads (`CalleeSource::float_argument_reads`), up to the last one it
+///   reads, after the integer registers it reads
+///   (`CalleeSource::stack_argument_reads`), which the call shows with what
+///   the caller left in them where its list stops short of them.
+///
+/// Each register must hold, at the call, a value the builder lists there
+/// (`xmm_results::Sites`: one the text does not show otherwise), known on
+/// every path. A register the callee reads, which the caller wrote for the
+/// call or hands on as it received it, is `Medium` (`High` under a
+/// prototype); one the callee does not read and one an instruction read
+/// after writing it (a temporary, or the argument) are `Low`, printed
+/// `/*?*/`. An integer argument past those a closed callee body reads
+/// (`CalleeSource::closed_argument_reads`) is `Low` as well. A tail jump is taken the same way: the registers it hands on
+/// are the callee's arguments. Nothing changes under another convention,
+/// or for a call the evidence does not cover.
+#[allow(clippy::too_many_arguments)]
+fn sysv_float_arguments(
+    function: &Function,
+    site: &CallSite,
+    callees: &dyn CalleeSource,
+    cover_stores: bool,
+    prototype: Option<Prototype>,
+    args: &mut Vec<RecoveredArg>,
+    source: &mut Source,
+    unplaced_sysv_slots: &mut u32,
+) {
+    if site.convention != Some(CallConvention::SysvAmd64) {
+        return;
+    }
+    // Most calls list no XMM register at all.
+    let vector = |arg: &Arg| {
+        let ArgLoc::Register(var) = arg.loc;
+        matches!(function.vars.get(usize::from(var)).map(|var| &var.variable),
+            Some(Variable::Register { root }) if root.starts_with("xmm"))
+    };
+    if !site.args.iter().any(vector) {
+        return;
+    }
+    // The XMM registers the builder lists at the call, by number.
+    let listed: Vec<Option<&Arg>> = SYSV_VECTOR_ARGUMENTS
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            site.args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))
+        })
+        .collect();
+    if listed.iter().all(Option::is_none) {
+        return;
+    }
+    // The integer arguments the call keeps.
+    let mut integer_args = args.clone();
+    // (integer parameters, floating-point parameters, registers the callee
+    // reads, whether a prototype says so)
+    let evidence = match (*source, prototype) {
+        (Source::Prototype, Some(prototype)) if !prototype.variadic => {
+            let Some(row) = super::protos::by_row_id(super::protos::RowId(prototype.row)) else {
+                return;
+            };
+            if row.is_unprototyped() || row.is_variadic() {
+                return;
+            }
+            let mut integers = 0usize;
+            let mut floats = 0usize;
+            for kind in row.param_kinds(super::abi::DataModel::Lp64) {
+                match kind {
+                    super::abi::ParamKind::Integer { bytes } if bytes <= 8 => integers += 1,
+                    super::abi::ParamKind::Float { bytes: 4 | 8 } => floats += 1,
+                    _ => return,
+                }
+            }
+            // Every integer parameter in its register: none passed on the
+            // stack, where the floating-point ones would not follow them.
+            if floats == 0
+                || floats > SYSV_VECTOR_ARGUMENTS.len()
+                || integers > args.len()
+                || integers > argument_registers(CallConvention::SysvAmd64).len()
+                || args
+                    .iter()
+                    .take(integers)
+                    .any(|arg| !matches!(arg.place, ArgPlace::Register(_)) || arg.float.is_some())
+            {
+                return;
+            }
+            (integers, floats, (1u16 << floats) - 1, true)
+        }
+        (Source::Prototype, _) => return,
+        _ => {
+            let Target::Direct { address } = site.target else {
+                return;
+            };
+            // Without a prototype, only a call the caller wrote an XMM
+            // register for asks the callee: an entry value or an earlier
+            // call's result alone is as often scratch the call hands on.
+            if !listed
+                .iter()
+                .flatten()
+                .any(|arg| float_held(function, arg) == Held::Set)
+            {
+                return;
+            }
+            let Some(mask) = callees.float_argument_reads(address, CallConvention::SysvAmd64)
+            else {
+                return;
+            };
+            if mask == 0 {
+                return;
+            }
+            let floats = (8 - mask.leading_zeros()) as usize;
+            // The integer registers the callee reads, through a PLT stub of
+            // the image's own export as the XMM reads are.
+            let reads =
+                callees.stack_argument_reads_for(address, CallConvention::SysvAmd64, cover_stores);
+            let integer_mask = reads
+                .map(|reads| reads.registers)
+                .or_else(|| callees.argument_reads(address, CallConvention::SysvAmd64))
+                .unwrap_or(0);
+            let integers = (32 - integer_mask.leading_zeros()) as usize;
+            if args
+                .iter()
+                .any(|arg| !matches!(arg.place, ArgPlace::Register(_)) || arg.float.is_some())
+            {
+                return;
+            }
+            // Knowing the callee reads a slot rules out alignment padding
+            // even when the argument's position is unknown.
+            if let Some(reads) = reads {
+                *unplaced_sysv_slots = reads.slots;
+            }
+            // The integer registers the callee reads past those the list
+            // shows, with what the caller left in them (as
+            // `read_arguments` takes them); one left unknown leaves the call
+            // as it was.
+            let registers = argument_registers(CallConvention::SysvAmd64);
+            // An integer argument past those a closed callee body reads
+            // (`closed_argument_reads`: every instruction of it modeled and
+            // traversed) is one it does not take. Other reads are a lower
+            // bound and take nothing away.
+            if let Some(closed) = callees.closed_argument_reads(address, CallConvention::SysvAmd64)
+            {
+                let read = (32 - closed.leading_zeros()) as usize;
+                for arg in integer_args.iter_mut().skip(read) {
+                    arg.confidence = arg.confidence.min(Confidence::Low);
+                }
+            }
+            for index in integer_args.len()..integers.min(registers.len()) {
+                let Some(arg) = register(function, registers[index]).and_then(|var| {
+                    site.args
+                        .iter()
+                        .find(|arg| arg.loc == ArgLoc::Register(var))
+                }) else {
+                    return;
+                };
+                if held(function, arg) == Held::Unknown {
+                    return;
+                }
+                let ArgLoc::Register(var) = arg.loc;
+                integer_args.push(RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    float: None,
+                    value: arg.value,
+                    confidence: if integer_mask & (1 << index) != 0 {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                });
+            }
+            (integer_args.len(), floats, u16::from(mask), false)
+        }
+    };
+    let (integers, floats, read, declared) = evidence;
+    let mut shown = Vec::with_capacity(floats);
+    for (index, listed) in listed.iter().enumerate().take(floats) {
+        let Some(arg) = listed else {
+            return;
+        };
+        let held = float_held(function, arg);
+        if held == Held::Unknown {
+            return;
+        }
+        let (value, lane) = match float_lane(function, arg.value) {
+            Some(found) => found,
+            // An entry value handed on: its width is not known here.
+            None if held == Held::Entry => (arg.value, FloatLane::Register),
+            None => return,
+        };
+        // An entry value the callee reads is the caller's own parameter
+        // handed on.
+        let certain = !arg.spare && read & (1 << index) != 0;
+        let ArgLoc::Register(var) = arg.loc;
+        shown.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            value,
+            confidence: match () {
+                _ if !certain => Confidence::Low,
+                _ if declared => Confidence::High,
+                _ => Confidence::Medium,
+            },
+            float: Some(lane),
+        });
+    }
+    integer_args.truncate(integers);
+    integer_args.extend(shown);
+    *args = integer_args;
+    // The callee's own body counts the list.
+    if !declared {
+        *source = Source::Summary;
+    }
+}
+
+/// The System V AMD64 vector argument registers.
+pub(crate) const SYSV_VECTOR_ARGUMENTS: [&str; 8] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+];
 
 fn describe(
     function: &Function,
@@ -3505,6 +4312,10 @@ fn describe(
     guard_dispatch: bool,
     declared_format: Option<&str>,
     valid_c: bool,
+    call_boundaries: bool,
+    floats_and_saves: bool,
+    cover_stores: bool,
+    x64_call_evidence: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -3767,6 +4578,17 @@ fn describe(
         .darwin_stack_check(function)
         .map(|_| "x9")
         .or_else(|| objc_arc.and_then(ObjcArcRegister::register));
+    let mut unplaced_sysv_slots = 0;
+    let lookup = || stack_widths(site, prototype, declared, callees);
+    let mut stack = StackEvidence::default();
+    if x64_call_evidence
+        && call_boundaries
+        && site
+            .convention
+            .is_some_and(super::stack_arguments::takes_stack_arguments)
+    {
+        stack.lookup = Some(&lookup);
+    }
     let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
@@ -3784,9 +4606,46 @@ fn describe(
             });
         (argument.into_iter().collect(), Source::Summary)
     } else {
-        arguments(
-            function, site, frame, prototype, callees, tail, further, calls_at, valid_c,
-        )
+        let (mut args, mut arity) = arguments(
+            function,
+            site,
+            frame,
+            prototype,
+            callees,
+            tail,
+            further,
+            calls_at,
+            valid_c,
+            call_boundaries,
+            &mut stack,
+        );
+        if call_boundaries && !(prototype.is_some() && stack.incomplete) {
+            callee_stack_arguments(
+                function,
+                site,
+                frame,
+                callees,
+                cover_stores,
+                tail,
+                calls_at,
+                &mut args,
+                &mut arity,
+                &mut stack,
+            );
+        }
+        if floats_and_saves {
+            sysv_float_arguments(
+                function,
+                site,
+                callees,
+                cover_stores,
+                prototype,
+                &mut args,
+                &mut arity,
+                &mut unplaced_sysv_slots,
+            );
+        }
+        (args, arity)
     };
     // The valid-C layer: a call no prototype counts, for which the caller
     // set no argument register and found each one clobbered by an earlier
@@ -3873,7 +4732,9 @@ fn describe(
                 .is_some_and(|argument| argument.place == ArgPlace::Register(receiver))
         });
     let incomplete_arguments = explicit_call_arguments
-        && (i386::incomplete(site.convention, args.len())
+        && (stack.incomplete
+            || (!tail && unplaced_sysv_slots != 0)
+            || i386::incomplete(site.convention, args.len())
             || match arity {
                 Source::Prototype => prototype
                     .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
@@ -3927,6 +4788,7 @@ fn describe(
     let float_withheld = ambiguous_floats(function, site, &args);
     RecoveredCall {
         float_withheld,
+        unplaced_sysv_slots,
         instruction,
         kind,
         name,
@@ -4124,6 +4986,63 @@ fn format_conversions(text: &str, family: FormatFamily) -> Option<(usize, usize)
         }
     }
     Some((integers, floats))
+}
+
+/// For a printf-style function (`format_family`), whether each
+/// integer-class argument its format string consumes, in order, is the
+/// string of a `%s` conversion with no length modifier: C11 7.21.6.1 gives
+/// that conversion a pointer to the initial element of a character array.
+/// The other integer-class arguments (`*` widths and precisions, integer,
+/// `%p`, `%n`, `%c` and wide conversions) are `false`; floating-point
+/// conversions take no integer-class argument. `None` for a scanf-style or
+/// unknown function, or a format `format_conversions` does not follow.
+pub(crate) fn printf_string_arguments(name: &str, text: &str) -> Option<Vec<bool>> {
+    if format_family(name)? != FormatFamily::Printf {
+        return None;
+    }
+    format_conversions(text, FormatFamily::Printf)?;
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            index += 1;
+            continue;
+        }
+        while let Some(&byte) = bytes.get(index) {
+            match byte {
+                b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.' | b'\'' | b'I' => {}
+                b'*' => out.push(false),
+                _ => break,
+            }
+            index += 1;
+        }
+        let mut modified = false;
+        while let Some(&byte) = bytes.get(index) {
+            match byte {
+                b'h' | b'l' | b'L' | b'q' | b'j' | b'z' | b'Z' | b't' => {
+                    modified = true;
+                    index += 1;
+                }
+                _ => break,
+            }
+        }
+        let conversion = *bytes.get(index)?;
+        index += 1;
+        match conversion {
+            b's' => out.push(!modified),
+            b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'c' | b'p' | b'n' | b'C' | b'S' => {
+                out.push(false)
+            }
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 /// The reserved prototype row of a declaration from
@@ -4381,6 +5300,10 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         None,
         false,
+        false,
+        false,
+        false,
+        false,
     )
 }
 
@@ -4399,6 +5322,10 @@ pub(super) fn recover_with_objc_arc(
     guard_dispatch: bool,
     declared_format: Option<&str>,
     valid_c: bool,
+    call_boundaries: bool,
+    floats_and_saves: bool,
+    cover_stores: bool,
+    x64_call_evidence: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -4470,6 +5397,10 @@ pub(super) fn recover_with_objc_arc(
             guard_dispatch,
             declared_format,
             valid_c,
+            call_boundaries,
+            floats_and_saves,
+            cover_stores,
+            x64_call_evidence,
         );
         let index = table.calls.len() as u32;
         match value {
@@ -4706,10 +5637,6 @@ fn carry_return_registers(function: &Function, table: &mut CallTable, through_lo
         }
     }
 }
-
-#[cfg(test)]
-#[path = "calls_tests.rs"]
-mod tests;
 
 #[cfg(test)]
 mod objc_arc_tests {
@@ -5091,3 +6018,61 @@ mod objc_arc_tests {
         assert!(text.contains("__error()"), "{text}");
     }
 }
+
+/// The slot-call layer (semantic profile bit 68): each call of `ir` at a
+/// call address of `calls`, a call through a pointer slot whose chained
+/// fixup rebases it to the image's own code (`profile::slot_calls_of`,
+/// `analysis::slot_targets`), becomes a direct call of that code. The
+/// signature check in front of an authenticated call goes with it: the
+/// loader signed the slot's pointer with the key and modifier the call
+/// checks, so the check passes. Returns how many calls changed.
+pub(crate) fn resolve_slot_calls(ir: &mut FunctionIr, calls: &[(u64, u64)]) -> u32 {
+    let mut changed = 0;
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        let Some(&(_, target)) = calls.iter().find(|(call, _)| *call == instruction.address) else {
+            continue;
+        };
+        let checks = instruction
+            .effects
+            .iter()
+            .take_while(|effect| {
+                matches!(
+                    effect,
+                    Effect::Aarch64PointerAuth {
+                        destination: None,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if !matches!(
+            &instruction.effects[checks..],
+            [Effect::AbiCall {
+                target: ControlTarget::Indirect { .. },
+                ..
+            }]
+        ) {
+            continue;
+        }
+        instruction.effects.drain(..checks);
+        if let [
+            Effect::AbiCall {
+                target: call_target,
+                ..
+            },
+        ] = instruction.effects.as_mut_slice()
+        {
+            *call_target = ControlTarget::Direct { address: target };
+            changed += 1;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+#[path = "calls_tests.rs"]
+mod tests;

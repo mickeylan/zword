@@ -12,15 +12,19 @@
 //!   dispatch block, whose selector is reloaded from the memory operand the
 //!   guard compared, or whose index is sign-extended (`movsxd`, `cdqe`) from
 //!   a value the unsigned guard bounds below 2^31;
-//! * with `unoptimized` (one-function commands on ELF x86-64), the
-//!   sequences GCC emits without optimization, which form the row's
-//!   address in steps: the index scaled by `lea r, [idx*4]` or `shl`, the
-//!   row read as `mov r32, [scaled + table]` and sign-extended by `cdqe`
-//!   (`lea rdx, [rax*4]`, `lea rax, [rip+T]`, `mov eax, [rdx+rax]`,
-//!   `cdqe`, `lea rdx, [rip+T]`, `add rax, rdx`), or an absolute row's
-//!   address formed in one register (`shl rax, 3`, `add rax, T`,
-//!   `mov rax, [rax]`), and a 64-bit selector reloaded from the compared
-//!   memory operand.
+//! * with `unoptimized` (ELF x86-64 and PE x64 under
+//!   `AnalysisProfile::Current`), the sequences GCC and Clang emit without
+//!   optimization, which form the row's address in steps: the index scaled
+//!   by `lea r, [idx*4]` or `shl`, the row read as `mov r32, [scaled +
+//!   table]` and sign-extended by `cdqe` (`lea rdx, [rax*4]`,
+//!   `lea rax, [rip+T]`, `mov eax, [rdx+rax]`, `cdqe`, `lea rdx, [rip+T]`,
+//!   `add rax, rdx`), or an absolute row's address formed in one register
+//!   (`shl rax, 3`, `add rax, T`, `mov rax, [rax]`), a 64-bit selector
+//!   reloaded from the compared memory operand, and Clang's `sub r, imm`
+//!   guard over a selector kept in a frame slot ([`spilled_selector`]);
+//! * with the masked forms (PE x64 under `AnalysisProfile::Current`), a
+//!   table with no guard whose selector is masked to its low bits
+//!   ([`infer_masked`]).
 //!
 //! Register contents at the guard come from a forward data-flow pass over
 //! the function graph that tracks two facts per general-purpose register:
@@ -418,26 +422,34 @@ fn transfer(
     } else {
         None
     };
-    let mut factory = InstructionInfoFactory::new();
-    let info = factory.info(&instruction);
-    for used in info.used_registers() {
-        if matches!(
-            used.access(),
-            OpAccess::Read | OpAccess::CondRead | OpAccess::None
-        ) {
-            continue;
+    // One factory per thread: a new one allocates its two lists for every
+    // instruction of every block the facts visit.
+    INFO_FACTORY.with_borrow_mut(|factory| {
+        let info = factory.info(&instruction);
+        for used in info.used_registers() {
+            if matches!(
+                used.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::None
+            ) {
+                continue;
+            }
+            let Some(index) = gpr(used.register()) else {
+                continue;
+            };
+            state[index] = written_fact(
+                &instruction,
+                used.register(),
+                used.access(),
+                copy,
+                pe_profile,
+            );
         }
-        let Some(index) = gpr(used.register()) else {
-            continue;
-        };
-        state[index] = written_fact(
-            &instruction,
-            used.register(),
-            used.access(),
-            copy,
-            pe_profile,
-        );
-    }
+    });
+}
+
+thread_local! {
+    static INFO_FACTORY: std::cell::RefCell<InstructionInfoFactory> =
+        std::cell::RefCell::new(InstructionInfoFactory::new());
 }
 
 fn written_fact(
@@ -827,7 +839,7 @@ pub(super) fn infer(
             index: index as u32,
             entry_address: table_address.checked_add(offset)?,
             file_offset: table_file_offset.checked_add(offset)?,
-            bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::hex(&row),
             target_address,
         });
     }
@@ -836,11 +848,7 @@ pub(super) fn infer(
         .map(|(address, remap)| IndexRemapEvidence {
             address,
             file_offset: remap.remap_file_offset,
-            bytes: remap
-                .remap_bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            bytes: crate::analysis::hex(&remap.remap_bytes),
         });
     let encoding = table_encoding(row_bytes, signed, base, table_address);
     let mut notes = Vec::new();
@@ -890,6 +898,204 @@ pub(super) fn infer(
             target_base: base.filter(|base| *base != table_address),
             index_remap,
             selector_proof,
+            entries,
+            assumptions: notes,
+        },
+    })
+}
+
+/// A dispatch whose selector is bounded by masking it to its low bits, with
+/// no guard. For a switch whose cases cover every value of `x & (2^k - 1)`,
+/// Clang keeps only the mask and the table read (PE x64, issue #16):
+///
+/// ```text
+/// and    ecx, 7
+/// lea    rdx, [rip + T]
+/// movsxd rcx, dword ptr [rdx + rcx*4]
+/// add    rcx, rdx
+/// jmp    rcx
+/// ```
+///
+/// An AND with an immediate writes the whole 64-bit register, at 32 bits
+/// too (a 32-bit destination zero-extends, Intel SDM volume 1, section
+/// 3.4.1.1), so with a mask of the low `k` bits (`k` from 1 to 9) the
+/// register holds one of `0 ..= 2^k - 1` whatever it held before, and the
+/// table has a row for each. The instructions from the AND to the jump, all
+/// in `block`, are read as a guarded dispatch's are, with the function's
+/// register facts at the AND; the caller verifies that nothing enters them
+/// but through the AND. The evidence names the AND as the guard and has no
+/// default: every value the AND leaves has its row.
+pub(super) fn infer_masked(
+    image: &Image,
+    facts: &Facts,
+    block: &crate::analysis::Block,
+    pe_profile: PeSwitchProfile,
+) -> Option<Dispatch> {
+    let format = image.info.format.as_str();
+    let last = block.instructions.len().checked_sub(1)?;
+    if block.instructions[last].flow != "indirect_branch"
+        || facts.unknown_interior_call_path
+        || facts.interior_call_paths.contains(&block.start)
+    {
+        return None;
+    }
+    // The masks before the jump, nearest first, within a dispatch's length.
+    (last.saturating_sub(MAX_DISPATCH_INSTRUCTIONS)..last)
+        .rev()
+        .find_map(|position| {
+            let record = &block.instructions[position];
+            let mask = decode_any(record).filter(|_| plain(record))?;
+            let count = masked_count(&mask)?;
+            masked_dispatch(
+                image, facts, format, block, position, &mask, count, pe_profile,
+            )
+        })
+}
+
+/// The number of values `and r32, imm` or `and r64, imm` leaves in its
+/// register when the immediate is a mask of the low bits that a table of
+/// at most `MAX_ENTRIES` rows covers.
+fn masked_count(instruction: &Instruction) -> Option<u64> {
+    if !matches!(
+        instruction.code(),
+        Code::And_rm32_imm8
+            | Code::And_rm32_imm32
+            | Code::And_EAX_imm32
+            | Code::And_rm64_imm8
+            | Code::And_rm64_imm32
+            | Code::And_RAX_imm32
+    ) || instruction.op0_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let mask = match instruction.op1_kind() {
+        OpKind::Immediate8to32 => u64::from(instruction.immediate8to32() as u32),
+        OpKind::Immediate32 => u64::from(instruction.immediate32()),
+        OpKind::Immediate8to64 => instruction.immediate8to64() as u64,
+        OpKind::Immediate32to64 => instruction.immediate32to64() as u64,
+        _ => return None,
+    };
+    let count = mask.checked_add(1)?;
+    (count.is_power_of_two() && (2..=MAX_ENTRIES).contains(&count)).then_some(count)
+}
+
+/// The table behind the mask at `position` of `block`, if the rest of the
+/// block reads it.
+#[allow(clippy::too_many_arguments)]
+fn masked_dispatch(
+    image: &Image,
+    facts: &Facts,
+    format: &str,
+    block: &crate::analysis::Block,
+    position: usize,
+    mask: &Instruction,
+    count: u64,
+    pe_profile: PeSwitchProfile,
+) -> Option<Dispatch> {
+    let selector = mask.op0_register();
+    let index = gpr(selector)?;
+    let state = facts.at(format, block, position)?;
+    let mut registers = [Abstract::Unknown; 16];
+    let mut assumptions = Vec::new();
+    for (register, fact) in state.iter().enumerate() {
+        if let Fact::Address { address, assumed } = fact {
+            registers[register] = Abstract::Constant(*address);
+            if *assumed {
+                assumptions.push(register);
+            }
+        }
+    }
+    // The mask writes the whole register: nothing it held before counts.
+    registers[index] = Abstract::Index;
+    assumptions.retain(|&register| register != index);
+    let EvaluatedDispatch {
+        jump,
+        table_address,
+        row_bytes,
+        signed,
+        base,
+        remap_address,
+    } = evaluate_records(
+        mask.next_ip(),
+        block.instructions.get(position + 1..)?,
+        mask,
+        Selector::Register { index, bits: 64 },
+        count,
+        registers,
+        pe_profile,
+        false,
+    )?;
+    if remap_address.is_some() || table_address % u64::from(row_bytes) != 0 {
+        return None;
+    }
+    let masked_start = mask.ip();
+    let dispatch_end = jump.next_ip();
+    let valid_destination = |address: u64| {
+        !(masked_start..dispatch_end).contains(&address) && image.is_executable_address(address)
+    };
+    let width = usize::from(row_bytes);
+    let (table_file_offset, bytes) = image
+        .read_static_dispatch_table(table_address, count as usize * width)
+        .ok()?;
+    let mut entries = Vec::with_capacity(count as usize);
+    for (row_index, row) in bytes.chunks_exact(width).enumerate() {
+        let target_address = match (row_bytes, base) {
+            (4, Some(base)) => {
+                let word = u32::from_le_bytes(row.try_into().ok()?);
+                if signed {
+                    base.checked_add_signed(i64::from(word as i32))?
+                } else {
+                    base.checked_add(u64::from(word))?
+                }
+            }
+            (8, None) => u64::from_le_bytes(row.try_into().ok()?),
+            _ => return None,
+        };
+        if !valid_destination(target_address) {
+            return None;
+        }
+        let offset = (row_index * width) as u64;
+        entries.push(JumpTableEntry {
+            index: row_index as u32,
+            entry_address: table_address.checked_add(offset)?,
+            file_offset: table_file_offset.checked_add(offset)?,
+            bytes: crate::analysis::hex(&row),
+            target_address,
+        });
+    }
+    if entries.len() as u64 != count {
+        return None;
+    }
+    let notes = assumptions
+        .into_iter()
+        .map(|register| {
+            format!(
+                "{} keeps its value across a call, as the {} calling convention requires",
+                REGISTER_NAMES[register],
+                if format == "pe" {
+                    "Microsoft x64"
+                } else {
+                    "System V AMD64"
+                }
+            )
+        })
+        .collect();
+    Some(Dispatch {
+        jump_address: jump.ip(),
+        protected_start: masked_start.checked_add(1)?,
+        compare_address: masked_start,
+        evidence: JumpTableEvidence {
+            encoding: table_encoding(row_bytes, signed, base, table_address).to_owned(),
+            selector: format!("{selector:?}").to_ascii_lowercase(),
+            guard_address: masked_start,
+            alternate_guard_address: None,
+            reentry_guards: Vec::new(),
+            default_address: None,
+            table_address,
+            table_file_offset,
+            target_base: base.filter(|base| *base != table_address),
+            index_remap: None,
+            selector_proof: None,
             entries,
             assumptions: notes,
         },
@@ -1025,12 +1231,37 @@ fn evaluate_dispatch(
     compare: &Instruction,
     selector: Selector,
     count: u64,
+    registers: [Abstract; 16],
+    pe_profile: PeSwitchProfile,
+    unoptimized: bool,
+) -> Option<EvaluatedDispatch> {
+    evaluate_records(
+        dispatch.start,
+        &dispatch.instructions,
+        compare,
+        selector,
+        count,
+        registers,
+        pe_profile,
+        unoptimized,
+    )
+}
+
+/// [`evaluate_dispatch`] over the contiguous `records` from `start` to the
+/// jump that ends them.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_records(
+    start: u64,
+    records: &[InstructionRecord],
+    compare: &Instruction,
+    selector: Selector,
+    count: u64,
     mut registers: [Abstract; 16],
     pe_profile: PeSwitchProfile,
     unoptimized: bool,
 ) -> Option<EvaluatedDispatch> {
-    let mut expected = dispatch.start;
-    let [setup @ .., jump_record] = dispatch.instructions.as_slice() else {
+    let mut expected = start;
+    let [setup @ .., jump_record] = records else {
         return None;
     };
     for (position, record) in setup.iter().enumerate() {

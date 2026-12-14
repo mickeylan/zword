@@ -506,6 +506,9 @@ def identifiers(text):
 
 # -------------------------------------------------------------------- zword
 ZW_FAMILIES = [
+    # The variadic prologue's save of xmm0..xmm7 (source-expressions layer).
+    (re.compile(r"__x86_save_vector_arguments$"),
+     lambda m: "(a, c) zw_save_vector_arguments((zw_u128)(uintptr_t)(a), (c))"),
     (re.compile(r"__(add|subtract|multiply|xor|and|or|shift_left|shift_right|shift_arithmetic_right|rotate_right|"
                 r"rotate_left|x86_shift_left|x86_shift_right|x86_shift_arithmetic_right|x86_bit_field_extract|"
                 r"x86_zero_high_bits|bit_deposit|bit_extract)(\d+)$"),
@@ -543,6 +546,10 @@ ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unr
             "__switch", "__unrecovered_call", "__int2c", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
             "__invalid_operand", "__invalid_leaf", "__slot_address"}
 UNCERTAIN = "ZR_UNCERTAIN_ARGUMENT"
+# A System V AMD64 call argument zword passes in an XMM register
+# (`/*double*/ v`, `/*float*/ v`, `/*xmm0*/ v` after the integer arguments).
+VECTOR = "ZR_VECTOR_ARGUMENT"
+VECTOR_ARGUMENT = re.compile(r"([(,]\s*(?:/\*\?\*/\s*)?)/\*(?:float|double|xmm\d+)\*/")
 # The return type is any type zword prints: `uint64_t`, `void`, a narrower
 # `uintN_t`, a library type from the prototype database (`LRESULT`,
 # `size_t`, defined by shims/zword_types.h) or a pointer (`char *name(`).
@@ -851,6 +858,13 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         raise TranslationError("no function header")
     # `/*?*/` marks an argument zword is not sure the callee takes; it is
     # kept as a marker through comment removal.
+    # A System V AMD64 call's XMM arguments (the floats-and-saves layer)
+    # follow its integer ones, by value class: the recorder sees the integer
+    # argument registers only, so they are marked and not passed. (A
+    # Microsoft x64 XMM argument takes its position's place and is passed as
+    # before.)
+    if abi == L.ABI_SYSV:
+        text = VECTOR_ARGUMENT.sub(lambda m: f"{m.group(1)} {VECTOR} ", text)
     text = text.replace("/*?*/", f" {UNCERTAIN} ")
     rtype, function, plist = ZW_HEADER.match(head).groups()
     rtype = rtype.strip()
@@ -947,6 +961,10 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         if any(a.strip().startswith(UNCERTAIN) for a in kept):
             notes.append("arguments marked uncertain (/*?*/) passed and compared")
         kept = [a.replace(UNCERTAIN, "") for a in kept]
+        if any(a.strip().startswith(VECTOR) for a in kept):
+            notes.append("System V XMM arguments (/*double*/, /*float*/, /*xmmN*/) not passed: "
+                         "the recorder sees the integer argument registers only")
+            kept = [a for a in kept if not a.strip().startswith(VECTOR)]
         rax = next((re.sub(r"^\s*rax\s*=", "", a) for a in carried if re.match(r"\s*rax\s*=", a)), None)
         if rax is not None and jumps_via_rax(name):
             notes.append("call to a jmp-rax trampoline with rax carried: a call to rax")
@@ -1001,7 +1019,7 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         return state
 
     body = rewrite_calls(body, call)
-    body = body.replace(UNCERTAIN, "")
+    body = body.replace(UNCERTAIN, "").replace(VECTOR, "")
     body = unclaimed_results(body, rtype, notes)
     body = rewrite_indirect(body, abi)
     body = function_values(body, code_names)
@@ -1030,6 +1048,17 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
             # Entry state the recorder does not capture: reading it stops the replay.
             prelude.append(f"#define {ident} (zw_unknown(\"{ident}\"))")
     prelude += globals_
+    # A detached cleanup is a second definition, not a call. Give just
+    # the definition a private name so a real callee with the same
+    # spelling still has a recorder. Compile the whole cleanup body.
+    if "landing_pad_" in body:
+        lines = body.split("\n")
+        for index, line in enumerate(lines):
+            header = ZW_HEADER.match(line)
+            if header and header.group(2) != function and re.fullmatch(r"landing_pad_[0-9a-f]+", header.group(2)):
+                at = header.start(2)
+                lines[index] = line[:at] + "zw_" + line[at:]
+        body = "\n".join(lines)
     names = collect_callees(body, {function}, zword_is_intrinsic)
     callees = {i: n for i, n in enumerate(names)}
     exit_ids = {i for i, n in callees.items() if resolve(spelled.get(n, n)) in exits}

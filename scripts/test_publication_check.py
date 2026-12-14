@@ -54,6 +54,15 @@ class LineTests(unittest.TestCase):
 
 
 class ListingTests(unittest.TestCase):
+    def test_gui_fixtures_get_the_same_checks_as_engine_fixtures(self):
+        listing = pc.json.dumps({"binary": "notepad.exe", "text": PSEUDOCODE}).encode()
+        for root in ("tests/fixtures", "gui/tests/fixtures"):
+            with self.subTest(root=root):
+                findings = scan(f"{root}/notepad.json", listing)
+                self.assertIn("proprietary-subject-path", findings)
+                self.assertIn("proprietary-content", findings)
+                self.assertIn("proprietary-listing", findings)
+
     def test_json_listing_is_tied_by_a_sibling_field(self):
         found = []
         pc.json_listings({"binary": "pe-x64-ntdll.dll", "text": PSEUDOCODE}, False, found)

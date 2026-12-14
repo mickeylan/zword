@@ -746,7 +746,9 @@ impl Walk<'_> {
             return Ok(flow == FlowControl::Next);
         }
 
-        let decoded = InstructionDecoder::new(self.isa, bytes, address).decode();
+        let decoded = InstructionDecoder::new(self.isa, bytes, address)
+            .with_arm64e_x1(self.image.is_arm64e_x1())
+            .decode();
         let Some(flow) = decoded.flow().filter(|_| decoded.len() == size) else {
             self.coverage.unreadable_instructions += 1;
             return Ok(false);

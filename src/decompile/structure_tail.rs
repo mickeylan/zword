@@ -93,6 +93,34 @@ pub(crate) fn constant(function: &Function, id: ValueId, depth: u32) -> Option<u
 
 /// The value as the entry value of `sp` plus a constant offset.
 fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Option<i128> {
+    entry_offset_with(function, id, sp, depth, None)
+}
+
+/// The joins [`entry_offset_with`] reads: those it assumes an offset for
+/// while it reads the paths that come back into them, and how many more it
+/// may read.
+struct Joins {
+    assumed: Vec<(ValueId, i128)>,
+    budget: u32,
+}
+
+/// Most joins one reading of the stack pointer at a jump reads.
+const MAX_STACK_JOINS: u32 = 64;
+
+/// [`entry_offset`], and with `joins` (semantic profile bit 70) also a
+/// join at one offset: the stack pointer where paths that popped the same
+/// frame meet. The inputs that do not come back through the join itself
+/// must agree on the offset; then, with the join assumed at it, so must
+/// the inputs that do (a path that jumps back to the function's start
+/// with the caller's frame, as a tail jump of a function the graph merged
+/// into this one does).
+fn entry_offset_with(
+    function: &Function,
+    id: ValueId,
+    sp: VarId,
+    depth: u32,
+    mut joins: Option<&mut Joins>,
+) -> Option<i128> {
     if depth > MAX_FOLD_DEPTH {
         return None;
     }
@@ -105,19 +133,52 @@ fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Opti
         Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => {
             match (
-                entry_offset(function, *a, sp, depth + 1),
+                entry_offset_with(function, *a, sp, depth + 1, joins.as_deref_mut()),
                 constant(function, *b, depth + 1),
             ) {
                 (Some(offset), Some(constant)) => Some(offset + signed(constant)),
                 _ => Some(
-                    entry_offset(function, *b, sp, depth + 1)?
+                    entry_offset_with(function, *b, sp, depth + 1, joins)?
                         + signed(constant(function, *a, depth + 1)?),
                 ),
             }
         }
         Op::Bin(BinaryOp::Subtract, a, b) => Some(
-            entry_offset(function, *a, sp, depth + 1)? - signed(constant(function, *b, depth + 1)?),
+            entry_offset_with(function, *a, sp, depth + 1, joins)?
+                - signed(constant(function, *b, depth + 1)?),
         ),
+        Op::Phi { inputs, .. } => {
+            let joins = joins?;
+            if let Some(&(_, offset)) = joins.assumed.iter().find(|(join, _)| *join == id) {
+                return Some(offset);
+            }
+            if joins.budget == 0 {
+                return None;
+            }
+            joins.budget -= 1;
+            let mut agreed = None;
+            let mut back = Vec::new();
+            for &(_, input) in inputs.iter().filter(|&&(_, input)| input != id) {
+                match entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins)) {
+                    Some(offset) if agreed.is_some_and(|seen| seen != offset) => return None,
+                    Some(offset) => agreed = Some(offset),
+                    None => back.push(input),
+                }
+            }
+            let offset = agreed?;
+            if !back.is_empty() {
+                joins.assumed.push((id, offset));
+                let agree = back.iter().all(|&input| {
+                    entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins))
+                        == Some(offset)
+                });
+                joins.assumed.pop();
+                if !agree {
+                    return None;
+                }
+            }
+            Some(offset)
+        }
         _ => None,
     }
 }
@@ -162,13 +223,143 @@ fn scales_an_index(function: &Function, id: ValueId, budget: &mut u32) -> bool {
     }
 }
 
+/// Semantic profile bit 70's judgement of whether a jump target's
+/// computation scales an index (`PassSet::TAIL_POINTERS`). Three shapes
+/// [`scales_an_index`] took for an index are none:
+///
+/// - a value a call returned, and the call's own arguments: the address
+///   of a table entry is computed in the function, not by its callees;
+/// - below a target read from memory, a pointer itself read from memory:
+///   `*(*(object + 0x30) + 0x18)` is a method slot of an object, which may
+///   be an element of an array (`base + i * 744`); a table of code
+///   pointers is indexed in the address of the target's own load;
+/// - a join no input of which steps back to it arithmetically (through a
+///   computation other than a copy, `x | 0` or `x + 0`): the paths' values
+///   meet there, and no loop counts through it. A join a loop's step
+///   reaches is judged as before.
+///
+/// A value used twice in the computation is walked once, so the walk's
+/// budget counts the distinct values it reads.
+struct IndexWalk<'a> {
+    function: &'a Function,
+    budget: u32,
+    seen: Vec<ValueId>,
+}
+
+impl IndexWalk<'_> {
+    fn scales(&mut self, id: ValueId, root: bool, objects: bool) -> bool {
+        if self.seen.contains(&id) {
+            return false;
+        }
+        if self.budget == 0 {
+            return true;
+        }
+        self.budget -= 1;
+        self.seen.push(id);
+        let function = self.function;
+        let Some(value) = function.values.get(id as usize) else {
+            return true;
+        };
+        if value.class == super::hir::Class::Mem {
+            return false;
+        }
+        match &value.op {
+            Op::CallResult { .. } | Op::Call(_) => false,
+            Op::Load { .. } if objects && !root => false,
+            Op::Bin(BinaryOp::Multiply | BinaryOp::ShiftLeft, a, b)
+                if matches!(function.value(*a).op, Op::Const(_))
+                    != matches!(function.value(*b).op, Op::Const(_)) =>
+            {
+                true
+            }
+            Op::Phi { inputs, .. }
+                if !inputs
+                    .iter()
+                    .any(|&(_, input)| steps_back(function, input, id, &mut 64, false)) =>
+            {
+                inputs
+                    .iter()
+                    .any(|&(_, input)| self.scales(input, false, objects))
+            }
+            Op::Phi { inputs, .. } => inputs.iter().any(|&(_, input)| {
+                !matches!(function.value(input).op, Op::Load { .. })
+                    || self.scales(input, false, objects)
+            }),
+            op => {
+                let mut scaled = false;
+                op.for_each_operand(|operand| {
+                    if !scaled && self.scales(operand, false, objects) {
+                        scaled = true;
+                    }
+                });
+                scaled
+            }
+        }
+    }
+}
+
+/// Whether `from` is computed from the join `to` through an arithmetic
+/// step (`stepped`: some operation on the way other than a copy). A load,
+/// a call's result and memory end the walk; a walk past its budget counts
+/// as a step back.
+fn steps_back(
+    function: &Function,
+    from: ValueId,
+    to: ValueId,
+    budget: &mut u32,
+    stepped: bool,
+) -> bool {
+    if from == to {
+        return stepped;
+    }
+    if *budget == 0 {
+        return true;
+    }
+    *budget -= 1;
+    let Some(value) = function.values.get(from as usize) else {
+        return true;
+    };
+    if value.class == super::hir::Class::Mem
+        || matches!(
+            value.op,
+            Op::CallResult { .. } | Op::Call(_) | Op::Load { .. }
+        )
+    {
+        return false;
+    }
+    let zero = |id: ValueId| matches!(&function.value(id).op, Op::Const(c) if c.get() == 0);
+    match &value.op {
+        Op::Bin(BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add, a, b) if zero(*a) => {
+            steps_back(function, *b, to, budget, stepped)
+        }
+        Op::Bin(BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add, a, b) if zero(*b) => {
+            steps_back(function, *a, to, budget, stepped)
+        }
+        Op::Phi { inputs, .. } => inputs
+            .iter()
+            .any(|&(_, input)| steps_back(function, input, to, budget, stepped)),
+        op => {
+            let mut back = false;
+            op.for_each_operand(|operand| {
+                if !back && steps_back(function, operand, to, budget, true) {
+                    back = true;
+                }
+            });
+            back
+        }
+    }
+}
+
 /// Whether the target of a jump has a tail jump's shape: a load from a
 /// fixed address, or a pointer read or computed without indexing a table.
 /// A jump through a table entry may be a switch whose table was not
 /// recovered; it stays as it is. So does a jump to what a call returned:
 /// a resolver thunk's (a delay-load helper's), which forwards arguments it
 /// reloads from its own spills, and is printed as the jump it is.
-fn tail_target(function: &Function, mut target: ValueId) -> bool {
+///
+/// With `pointers` (semantic profile bit 70) the index is judged by
+/// [`IndexWalk`].
+fn tail_target(function: &Function, mut target: ValueId, pointers: bool) -> bool {
     #[cfg(test)]
     let _probe = crate::recursion_probe::enter("structure_tail::tail_target");
     // A loop, not a call per authentication: a block of `autia x16, x17`
@@ -186,6 +377,15 @@ fn tail_target(function: &Function, mut target: ValueId) -> bool {
                 None => return false,
             },
             Some(Op::Const(_) | Op::CallResult { .. } | Op::Result { .. }) | None => return false,
+            Some(op) if pointers => {
+                let mut walk = IndexWalk {
+                    function,
+                    budget: 32,
+                    seen: Vec::new(),
+                };
+                let objects = matches!(op, Op::Load { .. });
+                return !walk.scales(target, true, objects);
+            }
             Some(_) => return !scales_an_index(function, target, &mut 32),
         }
     }
@@ -413,11 +613,14 @@ fn resolver_arguments(
 /// under the image's convention. Returns how many were converted.
 /// `resolvers` is the use-types layer: a Microsoft x64 jump to what a call
 /// returned that forwards its entry arguments (`resolver_arguments`) is a
-/// tail call too.
+/// tail call too. `pointers` is semantic profile bit 70: targets are
+/// judged by [`IndexWalk`], and the stack pointer may reach the jump
+/// through a join of paths at one offset ([`entry_offset_with`]).
 pub fn indirect_tail_calls(
     function: &mut Function,
     side: Option<&GraphSideInfo>,
     resolvers: bool,
+    pointers: bool,
     schema: u32,
 ) -> u32 {
     let Some(convention) = side.and_then(|side| super::calls::image_convention(schema, side))
@@ -452,7 +655,7 @@ pub fn indirect_tail_calls(
             && convention == CallConvention::MicrosoftX64
             && sp.is_some()
             && matches!(function.value(*target).op, Op::CallResult { .. });
-        if !resolver && !tail_target(function, *target) {
+        if !resolver && !tail_target(function, *target, pointers) {
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
@@ -471,7 +674,12 @@ pub fn indirect_tail_calls(
             let Some(&(_, stack)) = values.iter().find(|(loc, _)| loc.var() == sp) else {
                 continue;
             };
-            if entry_offset(function, stack, sp, 0) != Some(0) {
+            let mut joins = Joins {
+                assumed: Vec::new(),
+                budget: MAX_STACK_JOINS,
+            };
+            if entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins)) != Some(0)
+            {
                 continue;
             }
         }

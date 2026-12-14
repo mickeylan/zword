@@ -123,6 +123,9 @@ pub struct Export {
     pub flags: u64,
     #[serde(flatten)]
     pub kind: ExportKind,
+    /// Offset of the terminal node within the trie.
+    #[serde(skip)]
+    pub node: usize,
 }
 
 /// The outcome of a bounded trie walk.
@@ -224,6 +227,7 @@ pub fn walk_export_trie(trie: &[u8], base: u64, dylibs: &[String], max: usize) -
                         name: String::from_utf8_lossy(&name_of(&names, name)).into_owned(),
                         flags,
                         kind,
+                        node,
                     });
                 }
                 None => issue(

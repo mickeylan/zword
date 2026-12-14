@@ -1,0 +1,96 @@
+{
+ "index": {
+  "architecture": "aarch64",
+  "binary_id": "fa99ce51da3a4a6f78970656029e3b9f63340c600aab105f155f5a7cff497504",
+  "file_offset_base": "universal_parent",
+  "format": "macho",
+  "index_id": "85bac9d287287145b6a4e13fd5ddd501bd9572e686aac50ffb9a775029f67cb4",
+  "profile": "native-strings-v2",
+  "schema_version": 1,
+  "status": "complete",
+  "warnings": []
+ },
+ "next_offset": 104,
+ "offset": 100,
+ "provenance": {
+  "inferred": [
+   "encoding",
+   "string boundaries",
+   "evidence",
+   "confidence"
+  ],
+  "observed": [
+   "file_offset",
+   "byte_length",
+   "text bytes",
+   "nul_terminated",
+   "section",
+   "segment",
+   "address (from loader tables)"
+  ]
+ },
+ "status": "complete",
+ "strings": [
+  {
+   "address": "0x100004bc1",
+   "byte_length": 18,
+   "chars": 18,
+   "confidence": "high",
+   "encoding": "ascii",
+   "evidence": "terminated_read_only_data",
+   "file_offset": 84929,
+   "nul_terminated": true,
+   "ordinal": 100,
+   "section": "__cstring",
+   "segment": "__TEXT",
+   "text": "base < dp->entries",
+   "text_truncated": false
+  },
+  {
+   "address": "0x100004bd4",
+   "byte_length": 71,
+   "chars": 71,
+   "confidence": "high",
+   "encoding": "ascii",
+   "evidence": "terminated_read_only_data",
+   "file_offset": 84948,
+   "nul_terminated": true,
+   "ordinal": 101,
+   "section": "__cstring",
+   "segment": "__TEXT",
+   "text": "LSCOLORS should use characters a-h instead of 0-9 (see the manual page)",
+   "text_truncated": false
+  },
+  {
+   "address": "0x100004c1c",
+   "byte_length": 42,
+   "chars": 42,
+   "confidence": "high",
+   "encoding": "ascii",
+   "evidence": "terminated_read_only_data",
+   "file_offset": 85020,
+   "nul_terminated": true,
+   "ordinal": 102,
+   "section": "__cstring",
+   "segment": "__TEXT",
+   "text": "invalid character '%c' in LSCOLORS env var",
+   "text_truncated": false
+  },
+  {
+   "address": "0x100004c47",
+   "byte_length": 5,
+   "chars": 5,
+   "confidence": "high",
+   "encoding": "ascii",
+   "evidence": "terminated_read_only_data",
+   "file_offset": 85063,
+   "nul_terminated": true,
+   "ordinal": 103,
+   "section": "__cstring",
+   "segment": "__TEXT",
+   "text": "allow",
+   "text_truncated": false
+  }
+ ],
+ "total": 407
+}

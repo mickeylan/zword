@@ -116,7 +116,7 @@ struct Found {
     discovery: Discovery,
 }
 
-fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
+fn discover_bytes_with_tolerance(bytes: &[u8], any_size: bool, tolerant: bool) -> Found {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
         "zword-pe-any-size-discovery-{}-{}",
@@ -136,6 +136,7 @@ fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
             DiscoveryLimits::default(),
             DiscoveryPolicy {
                 pe_any_size_runtime_table: any_size,
+                pe_tolerant_runtime_table: tolerant,
                 ..DiscoveryPolicy::CURRENT
             },
         ),
@@ -143,6 +144,10 @@ fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
     drop(image);
     let _ = std::fs::remove_file(&path);
     found
+}
+
+fn discover_bytes(bytes: &[u8], any_size: bool) -> Found {
+    discover_bytes_with_tolerance(bytes, any_size, false)
 }
 
 /// The starts seeded from the exception directory.
@@ -200,6 +205,91 @@ fn a_row_whose_end_is_not_after_its_start_is_left_out_not_the_table() {
         table_warnings(&legacy.discovery),
         ["runtime function table skipped: PE exception function range is reversed"]
     );
+}
+
+/// Sweep v139 (PR #54) leaves out a reversed row of a small table too,
+/// where the policy before, and `DiscoveryPolicy::CURRENT`, which the
+/// function index keeps, refuse the whole table.
+#[test]
+fn small_reversed_table_retains_valid_rows_under_new_policy() {
+    let bytes = image(16, |ordinal, range| {
+        if ordinal == 4 {
+            range.1 = range.0 - 1;
+        }
+    });
+    let tolerant = discover_bytes_with_tolerance(&bytes, true, true);
+    assert!(!tolerant.large);
+    let seeds = table_seeds(&tolerant.discovery);
+    assert_eq!(seeds.len(), 15);
+    assert!(!seeds.contains(&entry(4)));
+    assert!(seeds.contains(&entry(0)) && seeds.contains(&entry(15)));
+    assert_eq!(
+        table_warnings(&tolerant.discovery),
+        ["runtime function table rows not seeded: 1 empty or reversed, 0 sharing a start with one"]
+    );
+    for legacy in [discover_bytes(&bytes, true), discover_bytes(&bytes, false)] {
+        assert!(table_seeds(&legacy.discovery).is_empty());
+        assert_eq!(
+            table_warnings(&legacy.discovery),
+            ["runtime function table skipped: PE exception function range is reversed"]
+        );
+    }
+    // A table without such a row is seeded alike under each policy.
+    let clean = image(16, |_, _| {});
+    assert_eq!(
+        table_seeds(&discover_bytes_with_tolerance(&clean, true, true).discovery),
+        table_seeds(&discover_bytes(&clean, true).discovery)
+    );
+}
+
+/// The analysis behind sweep v139 and one-function commands (`Current`)
+/// reads a small directory with a reversed row, leaving the row out, as
+/// v129's reads a large one: the other functions keep their unwind owner
+/// extents. Sweep v138 (`PrePeTolerantDirectory`) and v124 refuse the whole
+/// directory. Of an image without such a row every profile reads the same
+/// extents, which `pe_x64_exception_directory_reads_alike` tells.
+#[test]
+fn current_reads_a_small_directory_with_a_reversed_row() {
+    use crate::analysis::AnalysisProfile;
+    for (edit, alike) in [(Some(4), false), (None, true)] {
+        let bytes = image(16, |ordinal, range| {
+            if Some(ordinal) == edit {
+                range.1 = range.0 - 1;
+            }
+        });
+        assert_eq!(
+            crate::image::pe_x64_exception_directory_reads_alike(&mut std::io::Cursor::new(&bytes)),
+            alike
+        );
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "zword-pe-reversed-row-analysis-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let image = Image::open(&path).unwrap();
+        let declared = Some(entry(0)..entry(0) + 3);
+        for (profile, extent) in [
+            (AnalysisProfile::Current, declared.clone()),
+            (
+                AnalysisProfile::PrePeTolerantDirectory,
+                edit.is_none().then(|| declared.clone()).flatten(),
+            ),
+            (
+                AnalysisProfile::PrePeAnySizeDirectory,
+                edit.is_none().then(|| declared.clone()).flatten(),
+            ),
+        ] {
+            assert_eq!(
+                image.pe_x64_unwind_owner_extent_under(entry(0), profile.pe_unwind_rule(&image)),
+                extent,
+                "{edit:?}"
+            );
+        }
+        drop(image);
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[test]

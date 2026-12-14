@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::{
     c::{self, Resolver},
     dwarf, layout,
-    model::{Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, TypeDef},
+    model::{Abi, DebugIdentity, DebugInfo, DebugLimits, DefKind, Location, Ty, TypeDef},
     pdb,
     store::{self},
     tools::{self, Target},
@@ -32,6 +32,10 @@ use crate::{
 
 /// Bytes of a debug file read.
 pub const MAX_DEBUG_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Bytes of a PDB hashed or pinned for an import (issue #38). Its streams
+/// are read in the ranges the parser asks for, within their own budgets, so
+/// the bound is on hashing and copying, not on memory.
+pub const MAX_PDB_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Bytes of one decompressed DWARF section.
 const MAX_SECTION_BYTES: u64 = 1024 * 1024 * 1024;
 /// Decompressed bytes of all DWARF sections of one file together (TP-M1,
@@ -139,21 +143,6 @@ fn identity_json(identity: &DebugIdentity) -> Value {
     value
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    file.seek(SeekFrom::Start(0))?;
-    let length = file.metadata()?.len();
-    anyhow::ensure!(
-        length <= MAX_DEBUG_FILE_BYTES,
-        "{} is {length} bytes; debug files of at most {MAX_DEBUG_FILE_BYTES} bytes are read",
-        path.display()
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_DEBUG_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 /// A file read in the ranges a parser asks for (each range read once and
 /// kept), within [`MAX_DEBUG_FILE_BYTES`].
 type CachedFile = object::read::ReadCache<fs::File>;
@@ -170,22 +159,48 @@ fn open_cached(path: &Path) -> Result<CachedFile> {
     Ok(object::read::ReadCache::new(file))
 }
 
+/// The size bound of a debug file by its signature, and the files it
+/// bounds (for a refusal): [`MAX_PDB_FILE_BYTES`] for a PDB,
+/// [`MAX_DEBUG_FILE_BYTES`] for any other debug file.
+fn size_limit(file: &mut fs::File) -> Result<(u64, &'static str)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut signature = Vec::new();
+    (&mut *file).take(16).read_to_end(&mut signature)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(if signature.starts_with(b"Microsoft C/C++ ") {
+        (MAX_PDB_FILE_BYTES, "PDBs")
+    } else {
+        (MAX_DEBUG_FILE_BYTES, "debug files")
+    })
+}
+
+/// The size bound of an admitted debug file, chosen before it is copied or
+/// hashed. A file above it is refused with its size, named as `shown`: the
+/// path the caller admitted, not the pinned handle it reads (`/dev/fd/N`,
+/// `/proc/self/fd/N` or a staging copy), which means nothing to a client.
+pub fn debug_file_limit(file: &mut fs::File, shown: &Path) -> Result<u64> {
+    let length = file.metadata()?.len();
+    let (max, files) = size_limit(file)?;
+    anyhow::ensure!(
+        length <= max,
+        "{} is {length} bytes; {files} of at most {max} bytes are read",
+        shown.display()
+    );
+    Ok(max)
+}
+
 /// The SHA-256 of a file (hexadecimal), its size and its first 16 bytes,
-/// read in pieces.
-fn digest_file(path: &Path) -> Result<(String, usize, Vec<u8>)> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+/// read in pieces. `path` names the file in a refusal.
+fn digest_file(file: &mut fs::File, path: &Path) -> Result<(String, u64, Vec<u8>)> {
     file.seek(SeekFrom::Start(0))?;
     let length = file.metadata()?.len();
-    anyhow::ensure!(
-        length <= MAX_DEBUG_FILE_BYTES,
-        "{} is {length} bytes; debug files of at most {MAX_DEBUG_FILE_BYTES} bytes are read",
-        path.display()
-    );
-    let mut reader = file.take(MAX_DEBUG_FILE_BYTES + 1);
+    let max = debug_file_limit(file, path)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = file.take(max + 1);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 16];
     let mut head = Vec::new();
-    let mut size = 0usize;
+    let mut size = 0u64;
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -196,8 +211,9 @@ fn digest_file(path: &Path) -> Result<(String, usize, Vec<u8>)> {
             head.extend_from_slice(&buffer[..take]);
         }
         hasher.update(&buffer[..read]);
-        size += read;
+        size += read as u64;
     }
+    anyhow::ensure!(size == length, "{} changed while hashing", path.display());
     Ok((hex(&hasher.finalize()), size, head))
 }
 
@@ -326,14 +342,14 @@ struct Import {
 impl Import {
     fn push(&mut self, kind: &'static str, key: String, value: Value) -> bool {
         let mut value = value;
-        let mut size = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
+        let mut size = annotations::json_size(&value).unwrap_or(usize::MAX);
         if size > SLIM_VALUE_BYTES {
             // Drop the readable parts first: the C text and listed locals.
             if let Some(object) = value.as_object_mut() {
                 object.remove("decl");
                 object.remove("locals");
             }
-            size = serde_json::to_vec(&value).map_or(usize::MAX, |b| b.len());
+            size = annotations::json_size(&value).unwrap_or(usize::MAX);
             self.slimmed += 1;
         }
         if size > SLIM_VALUE_BYTES {
@@ -402,14 +418,21 @@ fn entry_slot(abi: &Abi, location: &Location) -> Option<(i64, &'static str)> {
     }
 }
 
+/// The import of `info`. The functions, public functions and globals are
+/// taken out of `info` and each is dropped once its entry is built, so the
+/// model and the import are not both held whole.
 fn convert(
-    info: &DebugInfo,
+    info: &mut DebugInfo,
     abi: &Abi,
     debug_file: &str,
     set: &annotations::AnnotationSet,
     replace: bool,
     forced: bool,
 ) -> Import {
+    let functions = std::mem::take(&mut info.functions);
+    let public_functions = std::mem::take(&mut info.public_functions);
+    let globals = std::mem::take(&mut info.globals);
+    let info = &*info;
     let resolver = DebugResolver {
         defs: info
             .types
@@ -418,7 +441,10 @@ fn convert(
             .collect(),
     };
     let mut import = Import {
-        edits: Vec::new(),
+        // Every item is at most one edit; the caller adds three.
+        edits: Vec::with_capacity(
+            functions.len() + public_functions.len() + globals.len() + info.types.len() + 3,
+        ),
         bytes: 0,
         counts: HashMap::new(),
         skipped_declared: 0,
@@ -461,7 +487,7 @@ fn convert(
         Keep::Matched => import.skipped_matched += 1,
         Keep::Write => {}
     };
-    for function in &info.functions {
+    for function in functions {
         if import.truncated {
             break;
         }
@@ -471,8 +497,22 @@ fn convert(
             skip(&mut import, kept);
             continue;
         }
-        let mut value =
-            store::signature_to_json(Some(&function.name), &function.signature, store::DEBUG_INFO);
+        // A procedure record without a type (CodeView `T_NOTYPE`, common
+        // in stripped PDBs) and without variables states only the name: it
+        // is stored as a name, not as an unknown-returning prototype.
+        let untyped = matches!(function.signature.ret, Some(Ty::Unknown { .. }))
+            && function.signature.params.is_empty()
+            && function.params.is_empty()
+            && function.locals.is_empty();
+        let mut value = if untyped {
+            json!({
+                "source": store::DEBUG_INFO,
+                "name": function.name,
+                "name_only": true,
+            })
+        } else {
+            store::signature_to_json(Some(&function.name), &function.signature, store::DEBUG_INFO)
+        };
         value["debug_file"] = json!(debug_file);
         mark(&mut value);
         if let Some(linkage) = &function.linkage_name {
@@ -520,7 +560,48 @@ fn convert(
             break;
         }
     }
-    for global in &info.globals {
+    // Functions with only a public symbol: the name, and the prototype a
+    // decorated C++ name states. A C name states none, so its entry is
+    // marked `name_only`: it names the function and its call sites, and
+    // is never read as a prototype without parameters.
+    for function in public_functions {
+        if import.truncated {
+            break;
+        }
+        let key = address_key(function.address);
+        let kept = keep(store::SIGNATURE, &key);
+        if kept != Keep::Write {
+            skip(&mut import, kept);
+            continue;
+        }
+        let mut value = match &function.signature {
+            Some(signature) => {
+                let mut value =
+                    store::signature_to_json(Some(&function.name), signature, store::DEBUG_INFO);
+                value["prototype"] = json!(store::PROTOTYPE_DECORATED_NAME);
+                value
+            }
+            None => json!({
+                "source": store::DEBUG_INFO,
+                "name": function.name,
+                "name_only": true,
+            }),
+        };
+        value["public"] = json!(true);
+        value["debug_file"] = json!(debug_file);
+        mark(&mut value);
+        if let Some(linkage) = &function.linkage_name {
+            value["linkage_name"] = json!(linkage);
+        }
+        if function.alias_count > 0 {
+            value["aliases"] = json!(function.aliases);
+            value["alias_count"] = json!(function.alias_count);
+        }
+        if !import.push(store::SIGNATURE, key, value) {
+            break;
+        }
+    }
+    for global in globals {
         if import.truncated {
             break;
         }
@@ -655,11 +736,19 @@ pub fn load_debug_info_with_display(
                 true,
             ),
         };
-        let (sha256, size, head) = digest_file(debug_path)?;
-        let limits = DebugLimits::default();
-        let is_pdb = head.starts_with(b"Microsoft C/C++ ");
-        let (info, file_identity, extra_problems) = if is_pdb {
-            let bytes = &read_file(debug_path)?;
+        // A refusal names the file as the caller admitted it: a pinned
+        // handle's path (`/dev/fd/N`, `/proc/self/fd/N`, a staging copy)
+        // means nothing to a client.
+        let named = match &request.path {
+            Some(path) => displayed_path.unwrap_or(path.as_path()),
+            None => target.path.as_path(),
+        };
+        let mut debug_source =
+            fs::File::open(debug_path).with_context(|| format!("opening {}", named.display()))?;
+        let mut signature = Vec::new();
+        (&mut debug_source).take(16).read_to_end(&mut signature)?;
+        let is_pdb = signature.starts_with(b"Microsoft C/C++ ");
+        let pdb_identity = if is_pdb {
             if target.format != "pe" {
                 return Ok(json!({
                     "status": "unsupported",
@@ -667,7 +756,13 @@ pub fn load_debug_info_with_display(
                     "message": format!("a PDB describes a PE image; this binary is {}", target.format),
                 }));
             }
-            let file_identity = match pdb::identity(bytes) {
+            let length = debug_source.metadata()?.len();
+            anyhow::ensure!(
+                length <= MAX_PDB_FILE_BYTES,
+                "{} is {length} bytes; PDBs of at most {MAX_PDB_FILE_BYTES} bytes are read",
+                named.display()
+            );
+            Some(match pdb::identity_file(&mut debug_source) {
                 Ok(identity) => identity,
                 Err(message) => {
                     return Ok(json!({
@@ -677,7 +772,13 @@ pub fn load_debug_info_with_display(
                         "message": message,
                     }));
                 }
-            };
+            })
+        } else {
+            None
+        };
+        let (sha256, size, head) = digest_file(&mut debug_source, named)?;
+        let limits = DebugLimits::default();
+        let (info, file_identity, extra_problems) = if let Some(file_identity) = pdb_identity {
             if !request.force
                 && let Err(reason) = matches(&binary, &file_identity, "pdb")
             {
@@ -713,7 +814,7 @@ pub fn load_debug_info_with_display(
                 _ => pdb::Machine::Other,
             };
             (
-                pdb::read(bytes, layout.as_ref(), machine, &limits),
+                pdb::read_file(&mut debug_source, layout.as_ref(), machine, &limits),
                 file_identity,
                 Vec::new(),
             )
@@ -814,8 +915,20 @@ pub fn load_debug_info_with_display(
     };
     let set = load(session.root, session.binary_id)?;
     let forced = identity_check["result"] == "forced";
+    // Counted before the import takes the functions and globals.
+    let counts = json!({
+        "types": info.types.len(),
+        "functions": info.functions.len(),
+        "public_functions": info.public_functions.len(),
+        "public_prototypes": info.public_functions.iter().filter(|f| f.signature.is_some()).count(),
+        "globals": info.globals.len(),
+        "variables": info.functions.iter().map(|f| f.params.len() + f.locals.len()).sum::<usize>(),
+        "units": info.units,
+        "units_failed": info.units_failed,
+    });
+    let mut info = info;
     let import = convert(
-        &info,
+        &mut info,
         &target.abi,
         store::debug_ref(&sha256),
         &set,
@@ -828,14 +941,6 @@ pub fn load_debug_info_with_display(
     problems.truncate(MAX_SHOWN_PROBLEMS);
     let partial =
         info.is_partial() || import.truncated || import.dropped_count > 0 || !problems.is_empty();
-    let counts = json!({
-        "types": info.types.len(),
-        "functions": info.functions.len(),
-        "globals": info.globals.len(),
-        "variables": info.functions.iter().map(|f| f.params.len() + f.locals.len()).sum::<usize>(),
-        "units": info.units,
-        "units_failed": info.units_failed,
-    });
     // The stored record names the file, not where it lay on this host (E2):
     // the SHA-256 identifies it, and the operator supplies the path again
     // to read it again. The reply below still shows the path given.
@@ -925,10 +1030,11 @@ pub fn load_debug_info_with_display(
             &target.architecture,
         ),
     ));
-    let applied = annotations::apply(
+    // The batch moves into the store: a large import is held once.
+    let applied = annotations::apply_owned(
         session.root,
         session.binary_id,
-        &edits,
+        edits,
         &tools::options(writer),
     )?;
     let (status, revision) = match &applied {
@@ -1108,7 +1214,14 @@ mod section_budget_tests {
                 })
                 .collect()
         };
-        let forced = convert(&info, &Abi::SYSV_X86_64, &other, &set, false, true);
+        let forced = convert(
+            &mut info.clone(),
+            &Abi::SYSV_X86_64,
+            &other,
+            &set,
+            false,
+            true,
+        );
         assert_eq!(forced.skipped_matched, 1);
         let rows = written(&forced);
         assert_eq!(rows.len(), 1);
@@ -1116,9 +1229,23 @@ mod section_budget_tests {
         assert_eq!(rows[0].1["forced"], true);
         assert_eq!(rows[0].1["layout"], "forced");
         // With replace, or when matched, the entry is written as before.
-        let replaced = convert(&info, &Abi::SYSV_X86_64, &other, &set, true, true);
+        let replaced = convert(
+            &mut info.clone(),
+            &Abi::SYSV_X86_64,
+            &other,
+            &set,
+            true,
+            true,
+        );
         assert_eq!(written(&replaced).len(), 2);
-        let matched_import = convert(&info, &Abi::SYSV_X86_64, &other, &set, false, false);
+        let matched_import = convert(
+            &mut info.clone(),
+            &Abi::SYSV_X86_64,
+            &other,
+            &set,
+            false,
+            false,
+        );
         let rows = written(&matched_import);
         assert_eq!(rows.len(), 2);
         assert!(
@@ -1133,6 +1260,102 @@ mod pinned_tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    /// A sparse file of `length` bytes that starts with `head`; Windows
+    /// would write the zeros, so these tests run on Unix only.
+    fn sparse_file(path: &Path, head: &[u8], length: u64) -> Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create(path)?;
+        file.write_all(head)?;
+        file.set_len(length)?;
+        Ok(())
+    }
+
+    /// A debug file above its bound is refused with its size, under the
+    /// name the caller gives (the admitted path), whatever path the handle
+    /// was opened by (PR #53 follow-up).
+    #[test]
+    fn an_oversized_debug_file_is_refused_by_the_name_shown() -> Result<()> {
+        let scratch = crate::strings::fixtures::Scratch::new("oversized-debug-file");
+        let shown = Path::new("admitted/shown.debug");
+        for (head, max, files) in [
+            (
+                &b"Microsoft C/C++ MSF 7.00\r\n"[..],
+                MAX_PDB_FILE_BYTES,
+                "PDBs",
+            ),
+            (&b"\x7fELF"[..], MAX_DEBUG_FILE_BYTES, "debug files"),
+        ] {
+            let path = scratch.0.join("handle.bin");
+            sparse_file(&path, head, max)?;
+            assert_eq!(debug_file_limit(&mut fs::File::open(&path)?, shown)?, max);
+            sparse_file(&path, head, max + 1)?;
+            for error in [
+                debug_file_limit(&mut fs::File::open(&path)?, shown).unwrap_err(),
+                digest_file(&mut fs::File::open(&path)?, shown).unwrap_err(),
+            ] {
+                let error = error.to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "admitted/shown.debug is {} bytes; {files} of at most {max} bytes are read",
+                        max + 1
+                    )
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A load of a pinned handle (MCP, the symbol-path auto-load) names the
+    /// admitted path in a size refusal, not the handle's path.
+    #[test]
+    fn a_pinned_load_refuses_an_oversized_pdb_by_its_admitted_path() -> Result<()> {
+        use crate::annotations::Source;
+        let scratch = crate::strings::fixtures::Scratch::new("oversized-pinned-pdb");
+        let store_root = scratch.0.join("store");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/pdb");
+        let snapshot =
+            crate::store::snapshot_input(&fixtures.join("t64.exe"), &store_root, 1 << 24)?;
+        let open = || {
+            let image = crate::lookup::open_image_in_store(&store_root, &snapshot.binary_id)?;
+            Ok((snapshot.path.clone(), image))
+        };
+        let session = Session::new(&store_root, &snapshot.binary_id, &open);
+        let handle = scratch.0.join("handle.pdb");
+        sparse_file(
+            &handle,
+            b"Microsoft C/C++ MSF 7.00\r\n",
+            MAX_PDB_FILE_BYTES + 1,
+        )?;
+        let writer = Writer {
+            by: Source::Agent,
+            author: Some("test".to_owned()),
+            expected_revision: None,
+        };
+        let request = Load {
+            path: Some(handle.clone()),
+            force: false,
+            replace: false,
+            dry_run: true,
+        };
+        let shown = Path::new("admitted/t64.pdb");
+        let error =
+            load_debug_info_with_display(&session, &request, &writer, Some(shown)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "admitted/t64.pdb is {} bytes; PDBs of at most {MAX_PDB_FILE_BYTES} bytes are read",
+                MAX_PDB_FILE_BYTES + 1
+            )
+        );
+        // Without a displayed path (the CLI), the path is the one read.
+        let error = load_debug_info(&session, &request, &writer)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with(&handle.display().to_string()), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn debug_digest_keeps_admitted_bytes_after_path_swap() -> Result<()> {
         use crate::strings::fixtures::Scratch;
@@ -1145,7 +1368,7 @@ mod pinned_tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/pdb/t64.pdb"),
             &source,
         )?;
-        let expected = digest_file(&source)?;
+        let expected = digest_file(&mut fs::File::open(&source)?, &source)?;
         let outside = scratch.0.join("outside.pdb");
         fs::write(&outside, b"replacement debug file")?;
         let root = imports.canonicalize()?;
@@ -1158,7 +1381,7 @@ mod pinned_tests {
         )?;
         fs::rename(&source, imports.join("saved.pdb"))?;
         symlink(&outside, &source)?;
-        let observed = digest_file(pinned.path())?;
+        let observed = digest_file(&mut fs::File::open(pinned.path())?, pinned.path())?;
         assert_eq!(observed, expected);
         Ok(())
     }

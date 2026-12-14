@@ -127,11 +127,30 @@ pub fn image(
     fixups: Fixups,
     slots: &[Slot],
 ) -> Vec<u8> {
-    let linkedit: Vec<u8> = match &fixups {
+    image_with_exports(cpu_type, cpu_subtype, base, fixups, slots, &[])
+}
+
+/// As [`image`], with `exports` (an export trie, when not empty) placed in
+/// `__LINKEDIT` after the fixup metadata at an 8-byte aligned offset and
+/// named by `LC_DYLD_EXPORTS_TRIE`.
+pub fn image_with_exports(
+    cpu_type: u32,
+    cpu_subtype: u32,
+    base: u64,
+    fixups: Fixups,
+    slots: &[Slot],
+    exports: &[u8],
+) -> Vec<u8> {
+    let mut linkedit: Vec<u8> = match &fixups {
         Fixups::None | Fixups::Firmware(_) => vec![0; 16],
         Fixups::Chained(blob) => blob.clone(),
         Fixups::DyldInfo(streams) => streams.concat(),
     };
+    let exports_offset = LINKEDIT + (linkedit.len() as u64).next_multiple_of(8);
+    if !exports.is_empty() {
+        linkedit.resize((exports_offset - LINKEDIT) as usize, 0);
+        linkedit.extend_from_slice(exports);
+    }
     let linkedit_size = (linkedit.len() as u64).next_multiple_of(8).max(8);
     let mut commands = Vec::new();
     let mut ncmds = 0;
@@ -232,6 +251,13 @@ pub fn image(
         }
         _ => {}
     }
+    if !exports.is_empty() {
+        put32(&mut commands, 0x8000_0033); // LC_DYLD_EXPORTS_TRIE
+        put32(&mut commands, 16);
+        put32(&mut commands, exports_offset as u32);
+        put32(&mut commands, exports.len() as u32);
+        ncmds += 1;
+    }
     let mut bytes = Vec::new();
     put32(&mut bytes, 0xfeed_facf);
     put32(&mut bytes, cpu_type);
@@ -323,7 +349,7 @@ pub fn chained(
     starts.extend_from_slice(&records);
     let mut blob = vec![0_u8; starts_offset as usize];
     blob.extend_from_slice(&starts);
-    while blob.len() % 8 != 0 {
+    while !blob.len().is_multiple_of(8) {
         blob.push(0);
     }
     let imports_offset = blob.len() as u32;

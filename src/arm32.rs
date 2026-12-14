@@ -242,6 +242,33 @@ impl Decoded {
     }
 }
 
+/// The destination and its instruction set of the direct call (`BL`, or
+/// `BLX` with an immediate) that the first instruction of `bytes` encodes
+/// at `address` in `mode`; `None` for any other instruction, or for bytes
+/// too short to hold it. Only the branch encodings are read, so this is
+/// cheap enough to ask at every instruction of an image (`arm32_calls`).
+pub(crate) fn direct_call(mode: ArmMode, bytes: &[u8], address: u64) -> Option<(u64, ArmMode)> {
+    let direct = match (mode, bytes) {
+        (ArmMode::Arm, [b0, b1, b2, b3, ..]) => {
+            direct_a32(u32::from_le_bytes([*b0, *b1, *b2, *b3]))
+        }
+        (ArmMode::Thumb, [b0, b1, b2, b3, ..]) => direct_t32(
+            u16::from_le_bytes([*b0, *b1]),
+            u16::from_le_bytes([*b2, *b3]),
+        ),
+        _ => None,
+    }?;
+    if direct.flow != FlowControl::Call {
+        return None;
+    }
+    let pc =
+        (u32::try_from(address).ok()?.wrapping_add(direct.pc_bias)) & !(direct.pc_alignment - 1);
+    Some((
+        u64::from(pc.wrapping_add_signed(direct.displacement)),
+        direct.mode,
+    ))
+}
+
 #[cfg(test)]
 pub(crate) fn decode(mode: ArmMode, bytes: &[u8], address: u64) -> Decoded {
     decode_with_profile(mode, bytes, address, DecodeProfile::Transfers)

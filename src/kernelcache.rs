@@ -852,22 +852,37 @@ impl Kernelcache {
             .is_some_and(|index| address < self.exec_ranges[index].1)
     }
 
+    // Both reads and scans require the endpoints to map to file offsets
+    // the same distance apart. Defer diagnostics until a caller needs them.
+    fn check_read_end(&self, address: u64, offset: u64, length: u64) -> Result<(), &'static str> {
+        let end = address.checked_add(length).ok_or("address overflow")?;
+        let last = self
+            .file_offset(end - 1)
+            .ok_or("read crosses the end of a mapping")?;
+        if last != offset + length - 1 {
+            return Err("read crosses a mapping gap");
+        }
+        Ok(())
+    }
+
     pub fn read_va(&self, address: u64, buffer: &mut [u8]) -> Result<()> {
         let offset = self
             .file_offset(address)
             .with_context(|| format!("0x{address:x} is not file-backed"))?;
-        let end = address
-            .checked_add(buffer.len() as u64)
-            .context("address overflow")?;
-        // The whole range must stay inside one mapping.
-        let last = self
-            .file_offset(end - 1)
-            .context("read crosses the end of a mapping")?;
-        ensure!(
-            last == offset + buffer.len() as u64 - 1,
-            "read crosses a mapping gap"
-        );
+        self.check_read_end(address, offset, buffer.len() as u64)
+            .map_err(anyhow::Error::msg)?;
         self.source.read_at(offset, buffer)
+    }
+
+    /// Scans skip unbacked or split chunks one page at a time. Avoid
+    /// formatting an error and capturing a backtrace for each such page.
+    pub(crate) fn read_scan_chunk(&self, address: u64, buffer: &mut [u8]) -> bool {
+        let Some(offset) = self.file_offset(address) else {
+            return false;
+        };
+        self.check_read_end(address, offset, buffer.len() as u64)
+            .is_ok()
+            && self.source.read_at(offset, buffer).is_ok()
     }
 
     pub fn u64_va(&self, address: u64) -> Option<u64> {
@@ -1724,6 +1739,33 @@ mod tests {
     }
 
     #[test]
+    fn scan_chunks_obey_the_same_mapping_bounds_as_explicit_reads() {
+        let input = kernelcache_with_segment("__TEXT", 0x1000, 0x1000, 128, true);
+        let mut cache = open_bytes("scan-chunk", &input).unwrap();
+        let mut bytes = [0; 8];
+        assert!(cache.read_scan_chunk(0x1000, &mut bytes));
+        assert_eq!(bytes, input[..8]);
+        assert!(cache.read_scan_chunk(0x1078, &mut bytes));
+        for (address, message) in [
+            (0x107c, "read crosses the end of a mapping"),
+            (0x1080, "0x1080 is not file-backed"),
+        ] {
+            assert!(!cache.read_scan_chunk(address, &mut bytes));
+            assert_eq!(
+                cache.read_va(address, &mut bytes).unwrap_err().to_string(),
+                message
+            );
+        }
+        // Both endpoints are backed but map to discontiguous file offsets.
+        cache.mapping.push((0x1080, 4, 0, 4));
+        assert!(!cache.read_scan_chunk(0x107c, &mut bytes));
+        assert_eq!(
+            cache.read_va(0x107c, &mut bytes).unwrap_err().to_string(),
+            "read crosses a mapping gap"
+        );
+    }
+
+    #[test]
     fn an_image_segment_ending_past_u64_is_clamped() {
         let start = u64::MAX - 7;
         let input = kernelcache_with_segment("__TEXT", start, 32, 128, true);
@@ -1734,6 +1776,12 @@ mod tests {
             [(start, u64::MAX)]
         );
         assert_eq!(cache.executable_ranges(), &[(start, u64::MAX)]);
+        let mut bytes = [0; 8];
+        assert!(!cache.read_scan_chunk(start, &mut bytes));
+        assert_eq!(
+            cache.read_va(start, &mut bytes).unwrap_err().to_string(),
+            "address overflow"
+        );
     }
 
     #[test]

@@ -52,6 +52,7 @@ pub fn encode_addresses(value: &mut Value) {
                     | "requested_address"
                     | "caller_entry"
                     | "slot_address"
+                    | "resolver_address"
                     | "load_address"
                     | "setup_address"
                     | "target_address"

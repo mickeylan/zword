@@ -285,6 +285,9 @@ struct Pool {
     queue: Mutex<VecDeque<Job>>,
     /// The entry of each candidate, by index.
     entries: Vec<u64>,
+    /// Whether `entries` ascend, so that an entry's candidate is found by a
+    /// binary search.
+    entries_ascending: bool,
     ready: Condvar,
     shutdown: AtomicBool,
     context: Arc<CandidateContext>,
@@ -388,18 +391,14 @@ fn queue_callee_first(pool: &Pool) {
 /// cancellation is seen; a larger sweep gains from taking every callee
 /// before its callers.
 const CALLEE_FIRST_MIN_SWEEP: usize = 1024;
-/// Candidates above which a run keeps the usual claims too: a run holds a
-/// job and a claim for every candidate it keeps claimed, and on
-/// python3.12 (12247 candidates) claiming the whole sweep saved 1.5% of
-/// its instructions for 12% more peak memory.
-const CALLEE_FIRST_MAX_SWEEP: usize = 4096;
 
 /// The candidates a run of `count` keeps claimed once the image's call
 /// order is known (see `CALLEE_FIRST_MIN_SWEEP`): all of them, but on Unix
 /// no more chunks than half the descriptors the process may open, less a
-/// reserve. `None` for a small or a large sweep.
+/// reserve. `None` for a small sweep. The candidates not handed to a
+/// worker yet are held compactly ([`Backlog`]).
 fn callee_first_window(count: usize) -> Option<usize> {
-    if !(CALLEE_FIRST_MIN_SWEEP..=CALLEE_FIRST_MAX_SWEEP).contains(&count) {
+    if count < CALLEE_FIRST_MIN_SWEEP {
         return None;
     }
     #[cfg(unix)]
@@ -434,6 +433,8 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
         abandoned: false,
     };
     let mut image: Option<Image> = None;
+    // Candidates this worker analyzed.
+    let mut finished = 0_usize;
     loop {
         let job = {
             let mut queue = lock(&pool.queue);
@@ -497,13 +498,18 @@ fn worker(pool: Arc<Pool>, events: mpsc::Sender<Event>) {
         // Known once a candidate has read the image's callee names, for a
         // sweep whose own runs can answer signature reads
         // (`signature_fork_profile`).
-        let _ = pool.callee_names.call_order(&pool.entries, || {
-            super::analyzes_alike(
+        let _ = pool.callee_names.call_order(opened, &pool.entries, || {
+            super::signature_fork_matches_read(
                 opened,
                 pool.context.analysis_profile,
-                crate::decompile::callee_reads::pinned_analysis_profile(opened),
+                pool.context.semantic_profile,
             )
         });
+        finished += 1;
+        if pool.entries_ascending && finished.is_multiple_of(FORGET_SIGNATURES_EVERY) {
+            pool.callee_names
+                .forget_settled_signatures(opened, &pool.entries);
+        }
         if matches!(outcome, CandidateOutcome::Panicked(_)) {
             // The panic may have poisoned a lock owned by the image.
             image = None;
@@ -573,6 +579,172 @@ struct Held<'a> {
 struct InFlight<'a> {
     held: Held<'a>,
     state: Arc<JobState>,
+}
+
+/// Candidates a run holds claimed and has not handed to a worker yet, kept
+/// compactly: a run that claims a whole sweep to take every callee before
+/// its callers (`queue_callee_first`) holds one index per candidate here,
+/// not a job and a claim, and hands the workers a few at a time
+/// ([`BACKLOG_FEED`]), in the call order once it is known.
+struct Backlog<'a> {
+    /// The candidates in the order they are handed out: as claimed, by
+    /// index, until the call order is known.
+    indexes: VecDeque<u32>,
+    /// The exclusive chunk locks the candidates are held under, by chunk,
+    /// with how many of the candidates each holds.
+    chunks: HashMap<usize, (Arc<super::ChunkLock>, u32)>,
+    /// The claims of candidates that hold more than an exclusive chunk lock
+    /// (a claim file of their own).
+    own: HashMap<u32, Claim>,
+    /// The in-process reservations of the run, which each candidate here
+    /// keeps.
+    reservations: Option<&'a Mutex<Vec<bool>>>,
+    /// Whether `indexes` are in the call order: none was pushed since they
+    /// were last sorted.
+    sorted: bool,
+}
+
+/// Candidates a worker analyzes between two passes that forget the callee
+/// signatures no caller still to be analyzed asks for
+/// (`SweepCalleeNames::forget_settled_signatures`).
+const FORGET_SIGNATURES_EVERY: usize = 64;
+/// Extra jobs to queue between publications.
+const BACKLOG_FEED: usize = 4;
+/// While the coordinator is writing and syncing a group it cannot refill
+/// the queue. Give the workers up to two batches of already claimed work
+/// at that point. The rest stays in the compact backlog.
+const PUBLICATION_FEED: usize = 2 * MAX_SWEEP_SLICE_CANDIDATES;
+/// Candidates one claim takes at most while the run claims a whole sweep:
+/// claims of a few thousand at a time keep the list of claims taken short.
+const MAX_CLAIM_BATCH: usize = 4096;
+
+impl<'a> Backlog<'a> {
+    fn new() -> Self {
+        Self {
+            indexes: VecDeque::new(),
+            chunks: HashMap::new(),
+            own: HashMap::new(),
+            reservations: None,
+            sorted: false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.indexes.len()
+    }
+
+    /// Room for `additional` more candidates, and no more.
+    fn reserve_exact(&mut self, additional: usize) {
+        self.indexes.reserve_exact(additional);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.indexes.is_empty()
+    }
+
+    /// Hold `held`, the claim of the candidate at `index`.
+    fn push(&mut self, index: usize, held: Held<'a>) {
+        let Held {
+            claim,
+            _reservation: reservation,
+        } = held;
+        let reservations = *self.reservations.get_or_insert(reservation.claims);
+        debug_assert!(std::ptr::eq(reservations, reservation.claims));
+        debug_assert_eq!(reservation.index, index);
+        // The reservation stays taken: `pop` and `release` give it back.
+        std::mem::forget(reservation);
+        let at = u32::try_from(index).expect("sweep candidate indexes fit 32 bits");
+        let mut claim = claim;
+        let shared = claim.file.is_none()
+            && claim.chunk.as_ref().is_some_and(|chunk| {
+                chunk.exclusive
+                    && chunk.chunk == index / CLAIM_CHUNK
+                    && self
+                        .chunks
+                        .get(&chunk.chunk)
+                        .is_none_or(|(held, _)| Arc::ptr_eq(held, chunk))
+            });
+        if shared {
+            // Taken out of the claim, which then marks nothing unpublished
+            // when dropped: the backlog still holds the candidate.
+            let chunk = claim.chunk.take().expect("an exclusive claim's chunk");
+            drop(claim);
+            self.chunks
+                .entry(chunk.chunk)
+                .or_insert_with(|| (Arc::clone(&chunk), 0))
+                .1 += 1;
+        } else {
+            self.own.insert(at, claim);
+        }
+        self.indexes.push_back(at);
+        self.sorted = false;
+    }
+
+    /// Put the candidates in `order`, callee first, when it is known and
+    /// they are not in it yet.
+    fn sort(&mut self, order: Option<&crate::decompile::return_uses::CallOrder>) {
+        if let Some(order) = order
+            && !self.sorted
+        {
+            self.indexes
+                .make_contiguous()
+                .sort_unstable_by_key(|&index| (order.rank(index as usize), index));
+            self.sorted = true;
+        }
+    }
+
+    /// The next candidate and its claim.
+    fn pop(&mut self) -> Option<(usize, Held<'a>)> {
+        let at = self.indexes.pop_front()?;
+        let index = at as usize;
+        let claim = match self.own.remove(&at) {
+            Some(claim) => claim,
+            None => {
+                let chunk = index / CLAIM_CHUNK;
+                let held = self
+                    .chunks
+                    .get_mut(&chunk)
+                    .expect("a held candidate's chunk lock is held");
+                held.1 -= 1;
+                let lock = if held.1 == 0 {
+                    self.chunks.remove(&chunk).expect("present").0
+                } else {
+                    Arc::clone(&held.0)
+                };
+                Claim {
+                    file: None,
+                    chunk: Some(lock),
+                }
+            }
+        };
+        let reservation = ClaimReservation {
+            claims: self
+                .reservations
+                .expect("a held candidate has a reservation"),
+            index,
+        };
+        Some((
+            index,
+            Held {
+                claim,
+                _reservation: reservation,
+            },
+        ))
+    }
+
+    /// Give back every candidate held: their claims and reservations are
+    /// released as a dropped [`Held`] releases them.
+    fn release(&mut self) {
+        while let Some((_, held)) = self.pop() {
+            drop(held);
+        }
+    }
+}
+
+impl Drop for Backlog<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 type ReadyRow<'a> = (SweepResult, Held<'a>, StagedPacks, Option<FreshText>);
@@ -847,6 +1019,17 @@ impl SweepRunner {
             }
             _ => claimed_target,
         };
+        // Claims are taken once at most half of the target is held; a run
+        // that claims the whole sweep claims the rest as soon as it can, so
+        // that its workers take each callee before its callers.
+        let claim_below = |pool: &Pool| {
+            let target = target(pool);
+            if target > claimed_target {
+                target - 1
+            } else {
+                target / 2
+            }
+        };
         let cancelled = || {
             options
                 .cancel
@@ -857,6 +1040,8 @@ impl SweepRunner {
         // Claims are declared before the pool so that workers stop first.
         let mut completed = Vec::new();
         let mut in_flight: HashMap<usize, InFlight<'_>> = HashMap::new();
+        // Claimed candidates not handed to a worker yet.
+        let mut backlog = Backlog::new();
         let mut waiting: Vec<(Instant, usize, Held<'_>)> = Vec::new();
         let mut ready: BTreeMap<usize, ReadyRow<'_>> = BTreeMap::new();
         // Bytes of the packs staged in `ready`.
@@ -893,6 +1078,7 @@ impl SweepRunner {
         let pool = Arc::new(Pool {
             queue: Mutex::new(VecDeque::new()),
             entries: self.addresses.iter().map(|&(entry, _)| entry).collect(),
+            entries_ascending: self.addresses.windows(2).all(|pair| pair[0].0 < pair[1].0),
             ready: Condvar::new(),
             shutdown: AtomicBool::new(false),
             context: Arc::clone(&self.context),
@@ -982,6 +1168,7 @@ impl SweepRunner {
                 for job in lock(&pool.queue).drain(..) {
                     in_flight.remove(&job.index);
                 }
+                backlog.release();
                 waiting.clear();
             } else {
                 // Retry candidates whose backoff has passed.
@@ -994,7 +1181,6 @@ impl SweepRunner {
                     let (_, candidate, held) = waiting.swap_remove(index);
                     self.dispatch(&pool, &mut in_flight, candidate, held);
                 }
-                queue_callee_first(&pool);
                 let budget_left = options
                     .max_candidates
                     .map_or(usize::MAX, |budget| budget.saturating_sub(claimed));
@@ -1003,7 +1189,7 @@ impl SweepRunner {
                         stop = Some(SweepStopReason::CandidateBudget);
                     }
                 } else if !nothing_left
-                    && in_flight.len() <= target(&pool) / 2
+                    && in_flight.len() + backlog.len() <= claim_below(&pool)
                     && now >= next_claim
                     && (!use_pipeline
                         || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
@@ -1011,7 +1197,9 @@ impl SweepRunner {
                         || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
                             < pending_staged_bytes())
                 {
-                    let want = (target(&pool) - in_flight.len()).min(budget_left);
+                    let want = (target(&pool) - in_flight.len() - backlog.len())
+                        .min(budget_left)
+                        .min(MAX_CLAIM_BATCH.max(claimed_target));
                     // Without a candidate budget, claim chunks are claimed
                     // whole.
                     let whole = options.max_candidates.is_none();
@@ -1023,7 +1211,8 @@ impl SweepRunner {
                             .filter(|&&index| completed[index].is_none())
                             .count()
                     });
-                    let held_here = in_flight.len() + waiting.len() + ready.len() + publishing;
+                    let held_here =
+                        in_flight.len() + backlog.len() + waiting.len() + ready.len() + publishing;
                     let pending = completed.iter().filter(|status| status.is_none()).count();
                     if claims.len() < want {
                         // Either everything is done or other owners hold the rest.
@@ -1045,14 +1234,52 @@ impl SweepRunner {
                         }
                     }
                     claimed += claims.len();
+                    backlog.reserve_exact(claims.len());
                     for (claim, reservation) in claims {
                         let index = reservation.index;
                         let held = Held {
                             claim,
                             _reservation: reservation,
                         };
-                        self.dispatch(&pool, &mut in_flight, index, held);
+                        backlog.push(index, held);
                     }
+                }
+                // Hand the workers the next candidates, callee first once
+                // the call order is known.
+                let order = pool.callee_names.known_call_order();
+                backlog.sort(order);
+                let mut feed = pool_size.max(1) + BACKLOG_FEED;
+                // A full synchronous sweep is about to publish a group by
+                // row count or by size. A pipelined export has its own
+                // publisher and a private bulk export waits for all rows.
+                // Keep the shorter queue for cancellable runs so a stop
+                // during publication leaves fewer jobs to finish.
+                if !use_pipeline
+                    && !private_bulk
+                    && options.cancel.is_none()
+                    && options.max_candidates.is_none()
+                    && (ready.len() >= bulk_group_rows
+                        || ready.len() >= MAX_SWEEP_SLICE_CANDIDATES
+                            && ready_bytes >= group_staged_bytes())
+                {
+                    feed = feed.max(PUBLICATION_FEED);
+                }
+                // As claims are, the candidates handed out are bounded by the
+                // rows and packs waiting for publication.
+                let publication_open = (!use_pipeline
+                    || ready.len() < MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES)
+                    && (private_bulk
+                        || ready_bytes + pool.inbox_staged.load(Ordering::Relaxed)
+                            < pending_staged_bytes());
+                let mut fed = false;
+                while publication_open
+                    && in_flight.len() < feed
+                    && let Some((index, held)) = backlog.pop()
+                {
+                    self.dispatch(&pool, &mut in_flight, index, held);
+                    fed = true;
+                }
+                if fed || order.is_some() {
                     queue_callee_first(&pool);
                 }
             }
@@ -1121,7 +1348,8 @@ impl SweepRunner {
             let container_rows = if self.containers
                 && (options.max_candidates.is_none()
                     || nothing_left
-                        && ready.len() + in_flight.len() + waiting.len() <= grouped_limit)
+                        && ready.len() + in_flight.len() + backlog.len() + waiting.len()
+                            <= grouped_limit)
             {
                 grouped_limit
             } else {
@@ -1294,6 +1522,7 @@ impl SweepRunner {
                     progress,
                     published: report.published,
                     in_flight: in_flight.len()
+                        + backlog.len()
                         + waiting.len()
                         + ready.len()
                         + pipeline
@@ -1304,6 +1533,7 @@ impl SweepRunner {
             }
 
             if in_flight.is_empty()
+                && backlog.is_empty()
                 && ready.is_empty()
                 && waiting.is_empty()
                 && pipeline
@@ -2711,6 +2941,77 @@ mod tests {
         let (slices, image) = (reference.runner(None), reference.image());
         while slices.run(MAX_SWEEP_SLICE_CANDIDATES, &image)?.pending > 0 {}
         assert_eq!(store.rows(), reference.rows());
+        store.assert_claims_released(&runner);
+        Ok(())
+    }
+
+    #[test]
+    fn one_worker_can_finish_another_batch_while_the_coordinator_is_busy() -> Result<()> {
+        let group = MAX_PACK_GROUP_BATCHES * MAX_SWEEP_SLICE_CANDIDATES;
+        let store = Store::new(2 * group - 1);
+        let (started, observed) = mpsc::channel();
+        let count = AtomicUsize::new(0);
+        let runner = store.runner(Some(Arc::new(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == group + MAX_SWEEP_SLICE_CANDIDATES {
+                started.send(()).unwrap();
+            }
+            None
+        })));
+        let mut checked = false;
+        let report = runner.run_to_completion_from_store(
+            &SweepRunOptions {
+                workers: Some(1),
+                progress_interval: Duration::from_secs(3600),
+                ..SweepRunOptions::default()
+            },
+            &mut |update| {
+                if !checked {
+                    assert_eq!(update.published, group);
+                    // The coordinator has not accepted another result or
+                    // refilled the queue since it began publication.
+                    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+                    checked = true;
+                }
+            },
+        )?;
+        assert!(checked);
+        assert_eq!(report.published, store.candidates);
+        assert_eq!(store.rows(), store.reference_rows());
+        store.assert_claims_released(&runner);
+        Ok(())
+    }
+
+    /// A sweep claimed whole and cancelled gives back every candidate it
+    /// held but had not handed to a worker, and a later run finishes it.
+    #[test]
+    fn a_sweep_claimed_whole_releases_its_backlog_when_cancelled() -> Result<()> {
+        let store = Store::new(CALLEE_FIRST_MIN_SWEEP + 8);
+        let runner = store.runner(None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = runner.run_to_completion_from_store(
+            &SweepRunOptions {
+                workers: Some(2),
+                cancel: Some(Arc::clone(&cancel)),
+                ..SweepRunOptions::default()
+            },
+            &mut |update| {
+                if update.published > 0 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        )?;
+        assert_eq!(cancelled.stop_reason, SweepStopReason::Cancelled);
+        assert!((1..store.candidates).contains(&cancelled.published));
+        store.assert_claims_released(&runner);
+        let resumed = runner.run_to_completion_from_store(
+            &SweepRunOptions {
+                workers: Some(2),
+                ..SweepRunOptions::default()
+            },
+            &mut |_| {},
+        )?;
+        assert_eq!(resumed.stop_reason, SweepStopReason::Finished);
+        assert_eq!(cancelled.published + resumed.published, store.candidates);
         store.assert_claims_released(&runner);
         Ok(())
     }
@@ -4290,6 +4591,7 @@ mod tests {
             Arc::new(Pool {
                 queue: Mutex::new(VecDeque::new()),
                 entries: runner.addresses.iter().map(|&(entry, _)| entry).collect(),
+                entries_ascending: true,
                 ready: Condvar::new(),
                 shutdown: AtomicBool::new(false),
                 context: Arc::clone(&runner.context),

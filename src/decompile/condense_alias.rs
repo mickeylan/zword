@@ -226,7 +226,9 @@ impl Aliasing {
         let mut rmw = vec![false; function.values.len()];
         // (address, instruction) -> (accesses, has a load, has a store).
         // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
-        let mut halves: HashMap<(ValueId, u32), (Vec<ValueId>, bool, bool)> = HashMap::new();
+        // Most pairs have one or two accesses: held inline.
+        let mut halves: HashMap<(ValueId, u32), (smallvec::SmallVec<[ValueId; 2]>, bool, bool)> =
+            HashMap::new();
         for block in &function.blocks {
             for &id in &block.body {
                 let value = function.value(id);

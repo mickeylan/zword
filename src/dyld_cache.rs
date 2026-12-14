@@ -240,7 +240,12 @@ pub fn has_magic(bytes: &[u8]) -> bool {
 /// the matching Mach-O slices (`CPU_SUBTYPE` 0x8000000c).
 pub const ARM64E_X1: &str = "arm64e.x1";
 
-/// Why an arm64e.x1 cache is not inspected.
+/// Why an arm64e.x1 cache is not inspected. Thin and universal arm64e.x1
+/// Mach-O slices are analyzed with the arm64e rules, but no x1 cache has
+/// been seen: macOS 27.2.1 on an M5 Max ships only `dyld_v1  arm64e`
+/// caches (in the OS cryptex), whose sampled images are arm64e (subtype
+/// 0x80000002), so an x1 cache's header, mappings and slide info stay
+/// unverified and unread.
 pub const ARM64E_X1_UNSUPPORTED: &str = "arm64e.x1 dyld cache (macOS 27 / iOS 27 \
      pointer-authentication ABI): not supported yet. Its signature is recognized, but its \
      header, mapping and pointer formats have not been checked against the arm64e layout, so \

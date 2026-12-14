@@ -174,21 +174,22 @@ pub(crate) fn infer(image: &Image, graph: &FunctionGraph) -> Option<Dispatch> {
 ///   destination, which in 64-bit mode clears bits 63:32 (Intel SDM volume
 ///   1, section 3.4.1.1).
 ///
-/// `unoptimized` admits the dispatch sequences GCC emits without
-/// optimization as well (see `jump_table_general`); only one-function
-/// commands on ELF x86-64 ask for them, so the graphs of saved sweeps keep
-/// the tables they were made with.
+/// `forms` admits the dispatch forms only some profiles read (see
+/// [`DispatchForms`]), so the graphs of saved sweeps keep the tables they
+/// were made with. A masked dispatch is taken only at a jump no guarded
+/// form resolves.
 pub(crate) fn infer_all(
     image: &Image,
     graph: &FunctionGraph,
     allow_prospero: bool,
     pe_profile: PeSwitchProfile,
     pe_unwind: crate::image::PeUnwindRule,
-    unoptimized: bool,
+    forms: DispatchForms,
 ) -> Vec<Dispatch> {
     if !matches!(image.info.format.as_str(), "elf" | "pe") || image.info.architecture != "x86_64" {
         return Vec::new();
     }
+    let unoptimized = forms.unoptimized;
     let prospero = allow_prospero && image.is_sectionless_prospero_elf();
     let pe_profile = if image.info.format == "pe" {
         pe_profile
@@ -199,7 +200,7 @@ pub(crate) fn infer_all(
     // The whole-function maps of the bounds proof, built once for every
     // guard candidate of this graph (P2-M7).
     let mut bounds_maps = None;
-    graph
+    let mut found: Vec<Dispatch> = graph
         .blocks
         .iter()
         .filter_map(|block| {
@@ -239,7 +240,74 @@ pub(crate) fn infer_all(
                 }
             })
         })
-        .collect()
+        .collect();
+    if forms.masked && !prospero {
+        let facts = facts
+            .get_or_insert_with(|| general::Facts::compute(image, graph, prospero, pe_profile));
+        let masked: Vec<Dispatch> = graph
+            .blocks
+            .iter()
+            .filter_map(|block| general::infer_masked(image, facts, block, pe_profile))
+            .filter(|table| {
+                !found
+                    .iter()
+                    .any(|guarded| guarded.jump_address == table.jump_address)
+            })
+            .collect();
+        found.extend(masked);
+    }
+    if forms.shifted && !prospero {
+        let shifted: Vec<Dispatch> = graph
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                let [before @ .., compare, branch] = block.instructions.as_slice() else {
+                    return None;
+                };
+                shifted::infer(
+                    image,
+                    graph,
+                    before,
+                    compare,
+                    branch,
+                    forms.legacy_shifted_immediates,
+                    &|jump| found.iter().any(|known| known.jump_address == jump),
+                )
+            })
+            .collect();
+        found.extend(shifted);
+    }
+    found
+}
+
+/// The dispatch forms that only some analysis profiles read, besides the
+/// forms every profile since sweep v46 reads (`analysis::infer_dispatches`).
+/// Each is tried only at a jump the other forms leave unresolved, so a
+/// graph whose every indirect jump was resolved without them is the graph
+/// they make too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DispatchForms {
+    /// The sequences GCC and Clang emit without optimization
+    /// (`jump_table_general`): ELF x86-64 (one-function commands and sweep
+    /// v137) and PE x64 (one-function commands and sweep v138).
+    pub unoptimized: bool,
+    /// A table whose selector is bounded by masking it to its low bits, with
+    /// no guard (`general::infer_masked`): PE x64 (one-function commands and
+    /// sweep v138).
+    pub masked: bool,
+    /// A guarded table whose row is a shifted or masked copy of the value
+    /// the guard bounds, checked value by value (`shifted::infer`, GCC's
+    /// `switch (x >> 3)`): ELF x86-64 and PE x64 under
+    /// sweeps v144 and v145 onward.
+    pub shifted: bool,
+    /// Preserve v144/v145, which did not sign extend imm8.
+    pub legacy_shifted_immediates: bool,
+    /// The hardened tables Clang emits for arm64e, which bound their row
+    /// with `cmp x16, #N; csel x16, x16, xzr, ls`
+    /// (`aarch64_jump_table::infer_clamped`): Mach-O arm64 under
+    /// `AnalysisProfile::Current` itself (one-function commands, sweeps
+    /// v152 and v153).
+    pub clamped: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -252,6 +320,8 @@ mod general;
 pub(crate) mod reentry;
 #[path = "jump_table_remap.rs"]
 mod remap;
+#[path = "jump_table_shifted.rs"]
+mod shifted;
 pub use reentry::ReentryGuardEvidence;
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {

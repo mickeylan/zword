@@ -23,11 +23,26 @@
 //! - the function's own prototype (`CalleeSource::prototype`): a `void` or
 //!   scalar result of at most 8 bytes says no, an `__int128` says yes;
 //! - every caller in the image overwrites the result registers before
-//!   reading them (`CalleeSource::unread_result`, x86-64): no;
+//!   reading them (`CalleeSource::unread_result`, x86-64): no, unless an
+//!   exported caller can hand RDX on (call-boundaries layer);
 //! - what the callers do with the second register after the call
 //!   (`CalleeSource::second_result`, [`SecondResult`]): a caller that reads
 //!   it before writing it says yes; every caller overwriting it, with
-//!   nothing else able to reach the entry, says no.
+//!   nothing else able to reach the entry, says no. Under semantic profile
+//!   bit 67 (`PassSet::X1_PAST_BRANCHES`) an AArch64 caller that reads X1
+//!   only past the conditional branches after its `bl`
+//!   ([`SecondResult::ReadPastBranch`]) says yes where every return of the
+//!   function holds an X1 the function wrote ([`every_return_written`]);
+//!   the read alone may be of a join the path from the call does not use.
+//!   Under semantic profile bit 72 (`PassSet::CALL_READS`) two more AArch64
+//!   answers count. Where the straight code after a call reaches a direct
+//!   call with X1 untouched ([`SecondResult::CallReaches`]), that call reads
+//!   X1 when its callee takes two or more integer arguments by its
+//!   prototype, or its register summary reads X1 ([`reads_second_argument`]):
+//!   yes. Where the straight code after every call writes X1 before reading
+//!   it, and nothing else can reach the entry ([`SecondResult::Overwritten`]:
+//!   no other branch to it, no `adr` or `adrp` of its page, no pointer of the
+//!   image to it, no export, not the entry point): no.
 //!
 //! Where the evidence says no, nothing is observed and the text is the
 //! text of the layer below. Where it says yes, every return shows the pair
@@ -126,18 +141,34 @@ pub(crate) struct Plan {
 /// The plan for a function of `convention`, or `None` where nothing is to
 /// be shown: the convention returns no pair, no return is reached with a
 /// value the function wrote, or the evidence says the register holds no
-/// result.
+/// result. `call_boundaries`: the call-boundaries layer, under which the
+/// callers of a function the image exports are not all in the image.
 pub(crate) fn plan(
     ir: &FunctionIr,
     convention: CallConvention,
     callees: &dyn CalleeSource,
+    call_boundaries: bool,
+    x1_past_branches: bool,
+    a64_gaps: bool,
+    call_reads: bool,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
     let (written, returns) = written_returns(ir, convention);
     if written.is_empty() {
         return None;
     }
-    let evidence = evidence(ir, callees)?;
+    let past_branches = x1_past_branches
+        && convention == PairConvention::Aapcs64
+        && every_return_written(ir, convention);
+    let view = SecondResultView {
+        // A forwarded value alone is no evidence of a pair. Only the
+        // export check asks the index for the forwarding chain.
+        call_boundaries: false,
+        past_branches,
+        extensions: a64_gaps,
+        call_reads: call_reads && convention == PairConvention::Aapcs64,
+    };
+    let evidence = evidence(ir, callees, call_boundaries, view)?;
     if evidence == Evidence::Returned {
         return Some(Plan {
             convention,
@@ -219,17 +250,20 @@ pub(crate) fn unused_returns(ir: &FunctionIr, convention: PairConvention) -> BTr
 /// [`unused_returns`] for the register `root`.
 fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) -> BTreeSet<u64> {
     let schema = ir.schema_version;
-    let uses: Vec<Vec<Use>> = ir
+    // Every block's steps in one list: block `b`'s are `starts[b]..starts[b + 1]`.
+    let mut starts = Vec::with_capacity(ir.blocks.len() + 1);
+    starts.push(0);
+    for block in &ir.blocks {
+        starts.push(starts[starts.len() - 1] + block.instructions.len());
+    }
+    let span = |position: usize| starts[position]..starts[position + 1];
+    let all_uses: Vec<Use> = ir
         .blocks
         .iter()
-        .map(|block| {
-            block
-                .instructions
-                .iter()
-                .map(|instruction| instruction_use(instruction, schema, root, convention))
-                .collect()
-        })
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction_use(instruction, schema, root, convention))
         .collect();
+    let uses = |position: usize| &all_uses[span(position)];
     let index: std::collections::HashMap<u64, usize> = ir
         .blocks
         .iter()
@@ -256,13 +290,13 @@ fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) ->
     let flags_back = |live: bool, step: &Use| step.flags_read || (live && !step.flags_written);
     // Whether what each instruction leaves in the register (or in the
     // flags) is read after it; `None` when the liveness does not settle.
-    let after = |step_back: &dyn Fn(bool, &Use) -> bool| -> Option<Vec<Vec<bool>>> {
+    let after = |step_back: &dyn Fn(bool, &Use) -> bool| -> Option<Vec<bool>> {
         let mut live_in = vec![false; ir.blocks.len()];
         let mut settled = false;
         for _ in 0..MAX_PASSES {
             let mut changed = false;
             for position in (0..ir.blocks.len()).rev() {
-                let live = uses[position]
+                let live = uses(position)
                     .iter()
                     .rev()
                     .fold(live_out_of(&live_in, position), step_back);
@@ -277,17 +311,16 @@ fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) ->
             }
         }
         settled.then(|| {
-            (0..ir.blocks.len())
-                .map(|position| {
-                    let mut live = live_out_of(&live_in, position);
-                    let mut after = vec![false; uses[position].len()];
-                    for (at, step) in uses[position].iter().enumerate().rev() {
-                        after[at] = live;
-                        live = step_back(live, step);
-                    }
-                    after
-                })
-                .collect()
+            let mut after = vec![false; all_uses.len()];
+            for position in 0..ir.blocks.len() {
+                let mut live = live_out_of(&live_in, position);
+                let block_after = &mut after[span(position)];
+                for (at, step) in uses(position).iter().enumerate().rev() {
+                    block_after[at] = live;
+                    live = step_back(live, step);
+                }
+            }
+            after
         })
     };
     let Some(live_after) = after(&register_back) else {
@@ -298,9 +331,13 @@ fn unused_at_returns(ir: &FunctionIr, convention: PairConvention, root: &str) ->
     };
     // Forward: whether every path brings such a value (`Some(true)`).
     let out_of = |position: usize, state: bool| {
-        uses[position]
+        uses(position)
             .iter()
-            .zip(live_after[position].iter().zip(&flags_after[position]))
+            .zip(
+                live_after[span(position)]
+                    .iter()
+                    .zip(&flags_after[span(position)]),
+            )
             .fold(state, |state, (step, (&read_after, &flags_read_after))| {
                 if step.defines {
                     !read_after && !(step.flags_written && flags_read_after)
@@ -519,8 +556,9 @@ pub(crate) fn written_returns(
     let root = convention.second_register();
     let schema = ir.schema_version;
     // Per instruction: `Some(true)` writes the register, `Some(false)` is
-    // a call, `None` neither.
-    let steps: Vec<Vec<Option<bool>>> = ir
+    // a call, `None` neither. A block passes on what its last such
+    // instruction says, or what it was entered with.
+    let last_steps: Vec<Option<bool>> = ir
         .blocks
         .iter()
         .map(|block| {
@@ -551,7 +589,7 @@ pub(crate) fn written_returns(
                     }
                     result
                 })
-                .collect()
+                .fold(None, |last, step| step.or(last))
         })
         .collect();
     let index: std::collections::HashMap<u64, usize> = ir
@@ -567,11 +605,7 @@ pub(crate) fn written_returns(
         reached[first] = true;
         work.push(first);
     }
-    let out_of = |block: usize, written: bool| {
-        steps[block]
-            .iter()
-            .fold(written, |written, step| step.unwrap_or(written))
-    };
+    let out_of = |block: usize, written: bool| last_steps[block].unwrap_or(written);
     while let Some(block) = work.pop() {
         let out = out_of(block, entry_in[block]);
         for successor in &ir.blocks[block].successors {
@@ -600,6 +634,94 @@ pub(crate) fn written_returns(
         }
     }
     (written, returns)
+}
+
+/// Whether every return of `ir` that the entry reaches holds, on every path
+/// to it, a value of the second register an instruction of the function
+/// wrote after its last call (a must-reach form of [`written_returns`]),
+/// and there is such a return.
+pub(crate) fn every_return_written(ir: &FunctionIr, convention: PairConvention) -> bool {
+    let root = convention.second_register();
+    let schema = ir.schema_version;
+    let last_steps: Vec<Option<bool>> = ir
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .instructions
+                .iter()
+                .map(|instruction| {
+                    let mut result = None;
+                    for effect in &instruction.effects {
+                        match effect {
+                            Effect::Call { .. } | Effect::AbiCall { .. } => result = Some(false),
+                            Effect::Opaque { .. } | Effect::BoundedOpaque { .. } => {}
+                            _ if keeps(effect, root) => {
+                                if result == Some(false) {
+                                    result = None;
+                                }
+                            }
+                            _ => {
+                                if writes_root(effect, schema, root) {
+                                    result = Some(true);
+                                }
+                            }
+                        }
+                    }
+                    result
+                })
+                .fold(None, |last, step| step.or(last))
+        })
+        .collect();
+    let index: std::collections::HashMap<u64, usize> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(position, block)| (block.start, position))
+        .collect();
+    let Some(&first) = index.get(&ir.entry) else {
+        return false;
+    };
+    // Reached blocks, and whether every path to a block's entry carries a
+    // written value: the greatest fixed point from "written" everywhere but
+    // the entry.
+    let mut reached = vec![false; ir.blocks.len()];
+    let mut entry_in = vec![true; ir.blocks.len()];
+    entry_in[first] = false;
+    reached[first] = true;
+    let mut work = vec![first];
+    while let Some(block) = work.pop() {
+        let out = last_steps[block].unwrap_or(entry_in[block]);
+        for successor in &ir.blocks[block].successors {
+            let Some(&next) = index.get(successor) else {
+                continue;
+            };
+            let met = if next == first {
+                false
+            } else {
+                entry_in[next] && out
+            };
+            if !reached[next] || met != entry_in[next] {
+                reached[next] = true;
+                entry_in[next] = met;
+                work.push(next);
+            }
+        }
+    }
+    let mut any = false;
+    for (position, block) in ir.blocks.iter().enumerate() {
+        let Some(last) = block.instructions.last() else {
+            continue;
+        };
+        if !reached[position] || !is_return(last) {
+            continue;
+        }
+        if !last_steps[position].unwrap_or(entry_in[position]) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 fn is_return(instruction: &crate::ir::InstructionIr) -> bool {
@@ -648,7 +770,20 @@ fn writes_root(effect: &Effect, schema: u32, root: &str) -> bool {
 
 /// What the evidence says (see the module documentation); `None` where it
 /// says the register holds no result.
-fn evidence(ir: &FunctionIr, callees: &dyn CalleeSource) -> Option<Evidence> {
+///
+/// `view.past_branches`: a caller's read of the register past its
+/// branches ([`SecondResult::ReadPastBranch`]) counts, as it does where
+/// every return of the function holds a value of the register the
+/// function wrote, under semantic profile bit 67. `view.extensions`: a read
+/// by an instruction only the extension decoder classifies
+/// ([`SecondResult::ReadThroughExtension`]) counts as the read it is, under
+/// semantic profile bit 69.
+fn evidence(
+    ir: &FunctionIr,
+    callees: &dyn CalleeSource,
+    call_boundaries: bool,
+    view: SecondResultView,
+) -> Option<Evidence> {
     let entry = ir.entry;
     if let Some(prototype) = callees.prototype(&Callee::Address(entry))
         && let Some(row) = protos::by_row_id(protos::RowId(prototype.row))
@@ -674,17 +809,134 @@ fn evidence(ir: &FunctionIr, callees: &dyn CalleeSource) -> Option<Evidence> {
         .map(|instruction| instruction.address)
         .collect();
     let own_jumps = |jumps: &[u64]| jumps.iter().all(|jump| own.contains(jump));
-    if callees
-        .unread_result(entry)
-        .is_some_and(|unread| own_jumps(&unread.jumps))
-    {
+    // The call-boundaries layer: callers outside the image may read what
+    // an exported function leaves in either register.
+    let outside = || call_boundaries && callees.exported_entry(entry);
+    if callees.unread_result(entry).is_some_and(|unread| {
+        own_jumps(&unread.jumps)
+            && !(call_boundaries
+                && (super::return_uses::called_outside(callees, entry, &unread.handed_on)
+                    || super::return_uses::rdx_forwarded_outside(callees, entry)))
+    }) {
         return None;
     }
-    match callees.second_result(entry).as_deref() {
+    match callees.second_result(entry, view).as_deref() {
         Some(SecondResult::Read { .. }) => Some(Evidence::Returned),
-        Some(SecondResult::Unread { jumps, .. }) if own_jumps(jumps) => None,
+        Some(SecondResult::ReadPastBranch { .. }) if view.past_branches => Some(Evidence::Returned),
+        Some(SecondResult::ReadThroughExtension { past_branch, .. })
+            if view.extensions && (!past_branch || view.past_branches) =>
+        {
+            Some(Evidence::Returned)
+        }
+        Some(SecondResult::Unread { jumps, .. }) if own_jumps(jumps) && !outside() => None,
+        Some(SecondResult::CallReaches { calls }) if view.call_reads => {
+            if calls
+                .iter()
+                .any(|&(_, callee)| reads_second_argument(callees, callee))
+            {
+                Some(Evidence::Returned)
+            } else {
+                Some(Evidence::Unknown)
+            }
+        }
+        Some(SecondResult::Overwritten { jumps, .. })
+            if view.call_reads && own_jumps(jumps) && !outside() =>
+        {
+            None
+        }
         _ => Some(Evidence::Unknown),
     }
+}
+
+/// `callees::objc_arc_runtime_prototype`'s reserved row.
+const RESERVED_ARC_ROW: u32 = u32::MAX - 1;
+/// `callees::darwin_runtime_prototype`'s reserved row.
+const RESERVED_DARWIN_ROW: u32 = u32::MAX - 2;
+
+/// Whether a direct call of `callee` reads X1 as an argument under AAPCS64:
+/// the callee's prototype takes two or more integer register arguments
+/// before any it cannot place (a structure, an array), or, with no
+/// prototype, its register summary has it read X1 before writing it
+/// (`CalleeSource::argument_reads`). A variadic callee's named
+/// parameters count; the arm64 Darwin convention passes the rest on the
+/// stack.
+pub(crate) fn reads_second_argument(callees: &dyn CalleeSource, callee: u64) -> bool {
+    if let Some(prototype) = callees.prototype(&Callee::Address(callee)) {
+        // The reserved rows of the documented runtime contracts (the
+        // Objective-C ARC entry points and the Darwin `libSystem` routines
+        // of `callees`) count integer and pointer parameters only.
+        if matches!(prototype.row, RESERVED_ARC_ROW | RESERVED_DARWIN_ROW) {
+            return prototype.parameters >= 2;
+        }
+        let Some(row) =
+            protos::by_row_id(protos::RowId(prototype.row)).filter(|row| !row.is_unprototyped())
+        else {
+            return false;
+        };
+        let mut integers = 0u32;
+        for param in row.params() {
+            match param.ty.resolved().kind() {
+                TypeKind::Int(kind) => {
+                    integers += if kind.bytes(DataModel::Lp64) == 16 {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                TypeKind::Bool
+                | TypeKind::Pointer { .. }
+                | TypeKind::Enum(_)
+                | TypeKind::Handle
+                | TypeKind::VaList
+                | TypeKind::Function(_) => integers += 1,
+                TypeKind::Float(_) => {}
+                _ => return false,
+            }
+            if integers >= 2 {
+                return true;
+            }
+        }
+        return false;
+    }
+    callees
+        .argument_reads(callee, CallConvention::Aapcs64)
+        .is_some_and(|mask| mask & 0b10 != 0)
+}
+
+/// Which [`SecondResult`] answers a profile reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SecondResultView {
+    /// The RDX forwarding check for [`SecondResult::Forwarded`] (bit 52).
+    pub call_boundaries: bool,
+    /// [`SecondResult::ReadPastBranch`] (semantic profile bit 67, where
+    /// every return of the function holds an X1 it wrote).
+    pub past_branches: bool,
+    /// [`SecondResult::ReadThroughExtension`] (semantic profile bit 69).
+    pub extensions: bool,
+    /// [`SecondResult::CallReaches`] and [`SecondResult::Overwritten`]
+    /// (semantic profile bit 72).
+    pub call_reads: bool,
+}
+
+/// What a callee source answers for `second_result`: `answer`, but no
+/// [`SecondResult::Forwarded`] without `view.call_boundaries` (bit 52), no
+/// [`SecondResult::ReadPastBranch`] without `view.past_branches` (semantic
+/// profile bit 67) and no [`SecondResult::ReadThroughExtension`] without
+/// `view.extensions` (bit 69), and no [`SecondResult::CallReaches`] or
+/// [`SecondResult::Overwritten`] without `view.call_reads` (bit 72), so a
+/// profile before the bit reads, and records, what it read before the
+/// answer existed.
+pub(crate) fn visible_second_result(
+    answer: Option<std::sync::Arc<SecondResult>>,
+    view: SecondResultView,
+) -> Option<std::sync::Arc<SecondResult>> {
+    answer.filter(|answer| match **answer {
+        SecondResult::Forwarded { .. } => view.call_boundaries,
+        SecondResult::ReadPastBranch { .. } => view.past_branches,
+        SecondResult::ReadThroughExtension { .. } => view.extensions,
+        SecondResult::CallReaches { .. } | SecondResult::Overwritten { .. } => view.call_reads,
+        _ => true,
+    })
 }
 
 /// Makes a built function partial where the pair it shows is not proven:
@@ -915,6 +1167,39 @@ pub enum SecondResult {
     /// it, on some path: the register holds a value the caller uses, which
     /// under the convention only the callee's result can be.
     Read { call: u64 },
+    /// A return in each listed caller can forward RDX from the call,
+    /// independently of RAX. This is no proof of a read. An exported
+    /// caller can have readers outside the image (x86-64, bit 52).
+    Forwarded { callers: Vec<u64> },
+    /// No call's straight code reads the register, but the code after the
+    /// call at `call`, followed past the conditional branches on their
+    /// fall-through path, reads it before writing it (AArch64 only). The
+    /// read may be of a join the path from the call does not use, so it
+    /// counts only with proof from the function itself (semantic profile
+    /// bit 67, `every_return_written`).
+    ReadPastBranch { call: u64 },
+    /// No call's code reads the register as the vendored decoder reads it,
+    /// but the code after the call at `call` reads it where the extension
+    /// decoder (`crate::aarch64_ext`) classifies an instruction the vendored
+    /// decoder rejects (FEAT_CPA's `addpt`, `subpt`, `maddpt`, `msubpt`, and
+    /// the FEAT_CSSC `smax`/`umin`/`abs`/`cnt`/`ctz` group); `past_branch`
+    /// as for [`SecondResult::ReadPastBranch`]. Seen only under semantic
+    /// profile bit 69 (AArch64 only).
+    ReadThroughExtension { call: u64, past_branch: bool },
+    /// No call's code reads X1 as the answers above say, but the straight
+    /// code after each call listed, `(call, callee)`, reaches a direct call
+    /// (`bl`) of `callee` before anything names X1: that call is handed the
+    /// callee's X1 as its second integer argument, which it reads when
+    /// [`reads_second_argument`] says so (AArch64 only; at most
+    /// [`MAX_REACHED_CALLS`] calls). Seen only under semantic profile bit 72.
+    CallReaches { calls: Vec<(u64, u64)> },
+    /// The straight code after every call (`bl`) writes X1 before anything
+    /// reads it, and nothing else may reach the entry: `jumps` are the only
+    /// other branches to it, no `adr` names it and no `adrp` its page
+    /// ([`A64Callers`]), and no pointer, relative offset, export or entry
+    /// point of the image names it (`A64Taken`, Mach-O only). Seen only
+    /// under semantic profile bit 72.
+    Overwritten { calls: Vec<u64>, jumps: Vec<u64> },
     /// Every call site overwrites the register on every path before
     /// reading it, and nothing else may reach the entry (x86-64 only, from
     /// the same address evidence as `return_uses::UnreadResult`).
@@ -931,12 +1216,86 @@ pub enum SecondResult {
 /// of each callee with few enough of them. What is kept is one row for each
 /// callee some caller of which reads X1 after the call.
 #[derive(Debug, Default)]
+#[allow(clippy::type_complexity)]
 pub struct A64Callers {
     /// `(target, call)` of each callee with at most
     /// [`super::return_uses::MAX_CALL_SITES`] calls, the code after one of
     /// which reads X1 before writing it: the first such call, by the
     /// address after it. Sorted by target.
     reading: Vec<(u64, u64)>,
+    /// `(target, call)` as `reading`, of each callee with no call in it
+    /// whose code after a call reads X1 past the conditional branches after
+    /// it, on their fall-through path, before writing it.
+    reading_past_branch: Vec<(u64, u64)>,
+    /// `(target, call, past_branch)` of each callee with no row in either
+    /// list above, the code after one of whose calls reads X1 where the
+    /// extension decoder classifies an instruction the vendored decoder
+    /// rejects ([`SecondResult::ReadThroughExtension`]).
+    reading_extension: Vec<(u64, u64, bool)>,
+    /// `(target, calls)` of each callee with no row in the lists above,
+    /// some of whose calls reach a direct call with X1 untouched
+    /// ([`SecondResult::CallReaches`]): `(call, callee)` of at most
+    /// [`MAX_REACHED_CALLS`] of them. Sorted by target.
+    reaching_call: Vec<(u64, Box<[(u64, u64)]>)>,
+    /// `(target, calls, jumps)` of each callee with no row in the lists
+    /// above, the straight code after every call of which writes X1 before
+    /// reading it, that no `adr` names and no `adrp` reaches the page of:
+    /// its calls and the other direct branches to it
+    /// ([`SecondResult::Overwritten`]). Sorted by target.
+    overwritten: Vec<(u64, Box<[u64]>, Box<[u64]>)>,
+}
+
+/// Calls one [`SecondResult::CallReaches`] answer lists.
+pub const MAX_REACHED_CALLS: usize = 8;
+
+/// What the straight code after a call does first with X1
+/// ([`Walker::x1_fate_after`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// An instruction writes the whole register before anything reads it.
+    Written,
+    /// A direct call (`bl`) of the target comes first.
+    Call(u64),
+    /// Anything else: a read, another transfer of control, an instruction
+    /// the reading does not classify, a failed read, the bound.
+    Other,
+}
+
+/// The target of a direct branch that is not a call at `at`: `b`, `b.cond`
+/// (and `bc.cond`), `cbz`, `cbnz`, `tbz` and `tbnz`; `None` for any other
+/// word.
+fn branch_target(at: u64, word: u32) -> Option<u64> {
+    let scaled = |bits: u32, width: u32| {
+        let shift = 32 - width;
+        i64::from(((bits << shift) as i32) >> shift) * 4
+    };
+    let offset = if word & 0xfc00_0000 == 0x1400_0000 {
+        scaled(word & 0x03ff_ffff, 26)
+    } else if word & 0xff00_0000 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+        scaled((word >> 5) & 0x7_ffff, 19)
+    } else if word & 0x7e00_0000 == 0x3600_0000 {
+        scaled((word >> 5) & 0x3fff, 14)
+    } else {
+        return None;
+    };
+    Some(at.wrapping_add_signed(offset))
+}
+
+/// What an `adr` at `at` names, or the page an `adrp` there names, as
+/// `(address, is_page)`; `None` for any other word.
+fn address_formed(at: u64, word: u32) -> Option<(u64, bool)> {
+    let page = match word & 0x9f00_0000 {
+        0x1000_0000 => false,
+        0x9000_0000 => true,
+        _ => return None,
+    };
+    let immediate = ((word >> 5) & 0x7_ffff) << 2 | (word >> 29) & 3;
+    let offset = i64::from(((immediate << 11) as i32) >> 11);
+    Some(if page {
+        ((at & !0xfff).wrapping_add_signed(offset << 12), true)
+    } else {
+        (at.wrapping_add_signed(offset), false)
+    })
 }
 
 /// Executable bytes one index reads.
@@ -1149,33 +1508,92 @@ impl<C: Code + ?Sized> Walker<'_, C> {
         Some(word)
     }
 
-    /// Whether the straight code from `start`, up to the first transfer
-    /// of control, reads X1 before anything writes it: on that one path
-    /// every run from the call reads the callee's X1. A read past a branch
-    /// may be of a join whose value on this path nothing uses (an undefined
-    /// input), so the reading stops there, as at a write, a call, an
-    /// instruction this reading does not classify, or the bound.
-    fn reads_x1_after(&self, start: u64) -> bool {
+    /// Whether the code from `start` reads X1 before anything writes it.
+    /// `Some(false)`: the straight code, up to the first transfer of
+    /// control, reads it, so on that one path every run from the call reads
+    /// the callee's X1. A read past a branch may be of a join whose value on
+    /// this path nothing uses (an undefined input): with `past_branches`
+    /// the reading continues at the fall-through of a conditional branch
+    /// (whose condition may itself read X1), and a read only past one is
+    /// `Some(true)`. It stops, `None`, at a write, any other transfer of
+    /// control, an instruction this reading does not classify, or the
+    /// bound.
+    ///
+    /// With `extensions` a word the extension decoder classifies
+    /// ([`extension_x1_access`]) is read as that decoder reads it, first,
+    /// as `crate::aarch64::decode_x1` does.
+    fn x1_read_after(&self, start: u64, past_branches: bool, extensions: bool) -> Option<bool> {
+        use iced_x86::FlowControl;
+        let mut address = start;
+        let mut branched = false;
+        for _ in 0..super::return_uses::MAX_STEPS {
+            let word = self.word_at(address)?;
+            if extensions
+                && let Some(access) = crate::aarch64_ext::decode(u32::from_le_bytes(word))
+                    .map(|ext| extension_x1_access(&ext))
+            {
+                match access {
+                    Access::Read => return Some(branched),
+                    Access::Write | Access::Unknown => return None,
+                    Access::None => {}
+                }
+                address = address.wrapping_add(4);
+                continue;
+            }
+            let instruction = crate::aarch64::decode(&word).ok()?;
+            match x1_access(&instruction) {
+                Access::Read => return Some(branched),
+                Access::Write | Access::Unknown => return None,
+                Access::None => {}
+            }
+            match crate::aarch64::flow(&instruction) {
+                Some(FlowControl::Next) => {}
+                Some(FlowControl::ConditionalBranch) if past_branches => branched = true,
+                _ => return None,
+            }
+            address = address.wrapping_add(4);
+        }
+        None
+    }
+
+    /// What the straight code from `start` does first with X1
+    /// ([`Fate`]), read as [`Self::x1_read_after`] reads it with the
+    /// extension decoder, up to the first transfer of control.
+    fn x1_fate_after(&self, start: u64) -> Fate {
         use iced_x86::FlowControl;
         let mut address = start;
         for _ in 0..super::return_uses::MAX_STEPS {
             let Some(word) = self.word_at(address) else {
-                return false;
+                return Fate::Other;
             };
+            let raw = u32::from_le_bytes(word);
+            if let Some(ext) = crate::aarch64_ext::decode(raw) {
+                match extension_x1_access(&ext) {
+                    Access::Write => return Fate::Written,
+                    Access::None => {
+                        address = address.wrapping_add(4);
+                        continue;
+                    }
+                    Access::Read | Access::Unknown => return Fate::Other,
+                }
+            }
+            if let Some(target) = bl_target(address, raw) {
+                return Fate::Call(target);
+            }
             let Ok(instruction) = crate::aarch64::decode(&word) else {
-                return false;
+                return Fate::Other;
             };
             match x1_access(&instruction) {
-                Access::Read => return true,
-                Access::Write | Access::Unknown => return false,
+                Access::Write => return Fate::Written,
                 Access::None => {}
+                Access::Read | Access::Unknown => return Fate::Other,
             }
             if crate::aarch64::flow(&instruction) != Some(FlowControl::Next) {
-                return false;
+                return Fate::Other;
             }
             address = address.wrapping_add(4);
         }
-        false
+        Fate::Other
     }
 }
 
@@ -1248,11 +1666,26 @@ impl A64Callers {
             base: lowest.saturating_sub(128 << 20),
             rows: Vec::new(),
         };
+        // And every address an `adr` forms, and every page an `adrp` does.
+        let mut formed: Vec<u64> = Vec::new();
+        let mut pages: Vec<u64> = Vec::new();
         let lengths = read_all(segments, &mut |_, _, _, address, word| {
             if let Some(target) = bl_target(address, word) {
                 targets.push(target);
+            } else if let Some((named, page)) = address_formed(address, word) {
+                if page {
+                    if pages.last() != Some(&named) {
+                        pages.push(named);
+                    }
+                } else {
+                    formed.push(named);
+                }
             }
         })?;
+        formed.sort_unstable();
+        formed.dedup();
+        pages.sort_unstable();
+        pages.dedup();
         let extents: Vec<(u64, u64)> = segments
             .iter()
             .zip(lengths)
@@ -1263,8 +1696,27 @@ impl A64Callers {
         // with few calls: the first call (by the address after it) whose
         // code reads X1 is the target's answer.
         let mut first: Vec<Option<u64>> = vec![None; few.len()];
+        // The first call whose code reads X1 only past a branch.
+        let mut first_past: Vec<Option<u64>> = vec![None; few.len()];
+        // The first call whose code reads X1 only as the extension decoder
+        // reads it, and whether only past a branch.
+        let mut first_extension: Vec<Option<(u64, bool)>> = vec![None; few.len()];
+        // What the straight code after each call does first with X1, for a
+        // target none of whose calls read it so far: the calls that write
+        // it, those that reach a direct call, and whether any does else.
+        let mut written: Vec<Vec<u64>> = vec![Vec::new(); few.len()];
+        let mut reached: Vec<Vec<(u64, u64)>> = vec![Vec::new(); few.len()];
+        let mut other = vec![false; few.len()];
+        // The direct branches to each target that are not calls.
+        let mut jumps: Vec<(usize, u64)> = Vec::new();
         if !few.is_empty() {
             read_all(&extents, &mut |segment, at, piece, address, word| {
+                if let Some(target) = branch_target(address, word) {
+                    if let Ok(index) = few.binary_search(&target) {
+                        jumps.push((index, address));
+                    }
+                    return;
+                }
                 let Some(target) = bl_target(address, word) else {
                     return;
                 };
@@ -1282,31 +1734,310 @@ impl A64Callers {
                     at,
                     piece,
                 };
-                if walker.reads_x1_after(next) {
-                    first[index] = Some(next);
+                match walker.x1_read_after(next, true, false) {
+                    Some(false) => first[index] = Some(next),
+                    Some(true) if first_past[index].is_none_or(|known| next < known) => {
+                        first_past[index] = Some(next);
+                    }
+                    Some(true) => {}
+                    None => {
+                        if let Some(past) = walker.x1_read_after(next, true, true)
+                            && first_extension[index].is_none_or(|(known, known_past)| {
+                                (past, next) < (known_past, known)
+                            })
+                        {
+                            first_extension[index] = Some((next, past));
+                        }
+                    }
+                }
+                if first[index].is_none() && !other[index] {
+                    let call = next.wrapping_sub(4);
+                    match walker.x1_fate_after(next) {
+                        Fate::Written => written[index].push(call),
+                        Fate::Call(callee) => {
+                            if reached[index].len() < MAX_REACHED_CALLS {
+                                reached[index].push((call, callee));
+                            }
+                        }
+                        Fate::Other => other[index] = true,
+                    }
                 }
             })?;
         }
+        jumps.sort_unstable();
+        let taken = |target: u64| {
+            formed.binary_search(&target).is_ok() || pages.binary_search(&(target & !0xfff)).is_ok()
+        };
+        let unanswered = |index: usize| {
+            first[index].is_none()
+                && first_past[index].is_none()
+                && first_extension[index].is_none()
+        };
+        let mut reaching_call = Vec::new();
+        let mut overwritten = Vec::new();
+        for (index, &target) in few.iter().enumerate() {
+            if !unanswered(index) {
+                continue;
+            }
+            if !reached[index].is_empty() {
+                let mut calls = std::mem::take(&mut reached[index]);
+                calls.sort_unstable();
+                reaching_call.push((target, calls.into_boxed_slice()));
+            } else if !other[index] && !written[index].is_empty() && !taken(target) {
+                let mut calls = std::mem::take(&mut written[index]);
+                calls.sort_unstable();
+                let start = jumps.partition_point(|&(at, _)| at < index);
+                let end = jumps.partition_point(|&(at, _)| at <= index);
+                let to: Box<[u64]> = jumps[start..end].iter().map(|&(_, site)| site).collect();
+                overwritten.push((target, calls.into_boxed_slice(), to));
+            }
+        }
+        reaching_call.shrink_to_fit();
+        overwritten.shrink_to_fit();
+        let mut reading_extension: Vec<(u64, u64, bool)> = few
+            .iter()
+            .zip(&first)
+            .zip(&first_past)
+            .zip(first_extension)
+            .filter(|(((_, straight), past), _)| straight.is_none() && past.is_none())
+            .filter_map(|(((&target, _), _), found)| {
+                let (next, past) = found?;
+                Some((target, next.wrapping_sub(4), past))
+            })
+            .collect();
+        reading_extension.shrink_to_fit();
+        let mut reading_past_branch: Vec<(u64, u64)> = few
+            .iter()
+            .zip(&first)
+            .zip(first_past)
+            .filter(|((_, straight), _)| straight.is_none())
+            .filter_map(|((&target, _), next)| Some((target, next?.wrapping_sub(4))))
+            .collect();
+        reading_past_branch.shrink_to_fit();
         let mut reading: Vec<(u64, u64)> = few
             .iter()
             .zip(first)
             .filter_map(|(&target, next)| Some((target, next?.wrapping_sub(4))))
             .collect();
         reading.shrink_to_fit();
-        Some(Self { reading })
+        Some(Self {
+            reading,
+            reading_past_branch,
+            reading_extension,
+            reaching_call,
+            overwritten,
+        })
     }
 
     /// [`SecondResult::Read`] when the code after some `bl` of the entry
     /// reads X1 before writing it and the entry has at most
-    /// [`super::return_uses::MAX_CALL_SITES`] of them; `None` otherwise.
+    /// [`super::return_uses::MAX_CALL_SITES`] of them;
+    /// [`SecondResult::ReadPastBranch`] when it does so only past the
+    /// conditional branches after the call; `None` otherwise.
     pub fn second_result(&self, entry: u64) -> Option<SecondResult> {
-        let at = self
-            .reading
-            .binary_search_by_key(&entry, |&(target, _)| target)
-            .ok()?;
-        Some(SecondResult::Read {
-            call: self.reading[at].1,
-        })
+        let find = |rows: &[(u64, u64)]| {
+            rows.binary_search_by_key(&entry, |&(target, _)| target)
+                .ok()
+                .map(|at| rows[at].1)
+        };
+        if let Some(call) = find(&self.reading) {
+            return Some(SecondResult::Read { call });
+        }
+        if let Some(call) = find(&self.reading_past_branch) {
+            return Some(SecondResult::ReadPastBranch { call });
+        }
+        if let Ok(at) = self
+            .reading_extension
+            .binary_search_by_key(&entry, |&(target, ..)| target)
+        {
+            let (_, call, past_branch) = self.reading_extension[at];
+            return Some(SecondResult::ReadThroughExtension { call, past_branch });
+        }
+        if let Ok(at) = self
+            .reaching_call
+            .binary_search_by_key(&entry, |(target, _)| *target)
+        {
+            return Some(SecondResult::CallReaches {
+                calls: self.reaching_call[at].1.to_vec(),
+            });
+        }
+        self.overwritten
+            .binary_search_by_key(&entry, |(target, ..)| *target)
+            .ok()
+            .map(|at| {
+                let (_, calls, jumps) = &self.overwritten[at];
+                SecondResult::Overwritten {
+                    calls: calls.to_vec(),
+                    jumps: jumps.to_vec(),
+                }
+            })
+    }
+}
+
+/// The code addresses an AArch64 Mach-O image may hand out other than by a
+/// direct call, read once from its bytes and its loader metadata, for
+/// [`SecondResult::Overwritten`]: every rebase target of its chained or
+/// opcode fixups (which must decode completely), and every 4-byte aligned
+/// code address that a 64-bit value, a 32-bit offset from the value's own
+/// address, or a 32-bit offset from the Mach-O header forms at any 4-byte
+/// aligned offset of its data segments other than `__LINKEDIT` and of its
+/// `__TEXT` sections that hold no instructions other than `__unwind_info`
+/// and `__eh_frame` (which name every function, and no caller), and its
+/// entry point. An export is asked of the symbol table per entry
+/// (`callee_reads`). A superset: a value that only looks like an address
+/// takes one more function out of the answers.
+#[derive(Debug, Default)]
+pub struct A64Taken {
+    addresses: Vec<u64>,
+}
+
+/// Bytes of data and non-instruction sections one [`A64Taken`] reads.
+const MAX_TAKEN_BYTES: u64 = 256 << 20;
+/// Rebase targets one [`A64Taken`] reads; more leave none.
+const MAX_TAKEN_REBASES: usize = 1 << 22;
+
+impl A64Taken {
+    /// The addresses of an AArch64 Mach-O image; `None` for any other
+    /// image, or when its fixups do not decode completely, a bound is
+    /// reached or a read fails.
+    pub fn build(image: &Image) -> Option<Self> {
+        if image.info.architecture != "aarch64" || image.info.format != "macho" {
+            return None;
+        }
+        let fixups = image.macho_fixups()?;
+        if !fixups.is_exhaustive() {
+            return None;
+        }
+        let code: Vec<(u64, u64)> = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .map(|segment| {
+                (
+                    segment.address,
+                    segment.address.saturating_add(segment.memory_size),
+                )
+            })
+            .collect();
+        let in_code = |address: u64| {
+            address.is_multiple_of(4)
+                && code
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&address))
+        };
+        let (pointers, truncated) = crate::macho_fixups::code_pointers(image, MAX_TAKEN_REBASES);
+        if truncated {
+            return None;
+        }
+        let mut addresses: Vec<u64> = pointers.iter().map(|pointer| pointer.target).collect();
+        // Every rebase, also one whose target the list of code pointers
+        // leaves out (a high byte, an address not known to start an
+        // instruction): its target may still be code.
+        for fixup in &fixups.fixups {
+            if let crate::macho_fixups::FixupTarget::Rebase { target, .. } = fixup.target
+                && in_code(target)
+            {
+                addresses.push(target);
+            }
+        }
+        addresses.extend(image.info.entry);
+        let base = fixups.image_base;
+        let mut total = 0u64;
+        let scan = |start: u64, bytes: &[u8], addresses: &mut Vec<u64>| {
+            let skip = (start.wrapping_neg() % 4) as usize;
+            let mut offset = skip;
+            while offset + 4 <= bytes.len() {
+                let at = start.wrapping_add(offset as u64);
+                let word =
+                    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"));
+                for named in [
+                    at.wrapping_add_signed(i64::from(word as i32)),
+                    base.wrapping_add(u64::from(word)),
+                ] {
+                    if in_code(named) {
+                        addresses.push(named);
+                    }
+                }
+                if offset + 8 <= bytes.len() {
+                    let value = u64::from_le_bytes(
+                        bytes[offset..offset + 8].try_into().expect("eight bytes"),
+                    );
+                    if in_code(value) {
+                        addresses.push(value);
+                    }
+                }
+                offset += 4;
+            }
+        };
+        for (index, segment) in image.info.segments.iter().enumerate() {
+            if segment.executable
+                || !segment.readable
+                || segment.name.as_deref() == Some("__LINKEDIT")
+            {
+                continue;
+            }
+            let backed = segment.file_size.min(segment.memory_size);
+            total = total.checked_add(backed)?;
+            if total > MAX_TAKEN_BYTES {
+                return None;
+            }
+            // Whole, so that a value across two reads is seen.
+            let mut bytes = Vec::with_capacity(backed as usize);
+            while (bytes.len() as u64) < backed {
+                let chunk = image
+                    .read_data_chunk(
+                        index,
+                        bytes.len() as u64,
+                        (backed - bytes.len() as u64).min(64 * 1024) as usize,
+                    )
+                    .ok()?;
+                if chunk.is_empty() {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            scan(segment.address, &bytes, &mut addresses);
+        }
+        for section in &fixups.sections {
+            const INSTRUCTIONS: u32 = 0x8000_0000 | 0x0000_0400;
+            if !in_code(section.address & !3)
+                || section.flags & INSTRUCTIONS != 0
+                || matches!(section.name.as_str(), "__unwind_info" | "__eh_frame")
+                || section.size == 0
+            {
+                continue;
+            }
+            total = total.checked_add(section.size)?;
+            if total > MAX_TAKEN_BYTES {
+                return None;
+            }
+            let mut bytes = vec![0u8; usize::try_from(section.size).ok()?];
+            let mut filled = 0usize;
+            while filled < bytes.len() {
+                let read = image
+                    .read_code_into(
+                        section.address.checked_add(filled as u64)?,
+                        &mut bytes[filled..],
+                    )
+                    .ok()?
+                    .len();
+                if read == 0 {
+                    return None;
+                }
+                filled += read;
+            }
+            scan(section.address, &bytes, &mut addresses);
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses.shrink_to_fit();
+        Some(Self { addresses })
+    }
+
+    /// Whether the image may hand out `entry` other than by a direct call.
+    pub fn contains(&self, entry: u64) -> bool {
+        self.addresses.binary_search(&entry).is_ok()
     }
 }
 
@@ -1345,6 +2076,24 @@ fn mention(operand: &Operand) -> Mention {
     }
 }
 
+/// Whether an A64 instruction may write X1: one that is not a transfer of
+/// control (`blr x1` or `cbz x1` only read it) and that [`x1_access`] says
+/// writes it or does not classify, or that names X1 first (the destination
+/// of the data-processing instructions, such as `eor x1, x1, x0`, which
+/// [`x1_access`] reports as the read it does first). A superset; it selects
+/// the graphs semantic profile bit 67 may change
+/// (`ir::graph_may_write_aarch64_x1`).
+pub(crate) fn may_write_x1(instruction: &Instruction) -> bool {
+    if crate::aarch64::flow(instruction) != Some(iced_x86::FlowControl::Next) {
+        return false;
+    }
+    match x1_access(instruction) {
+        Access::Write | Access::Unknown => true,
+        Access::None => false,
+        Access::Read => mention(&instruction.operands[0]) == Mention::Register,
+    }
+}
+
 /// What an A64 instruction does with X1. An address operand is read before
 /// anything is written; a store reads its data registers; a load writes
 /// its destination registers; `cbz`, `tbz` and the conditional compares
@@ -1352,6 +2101,35 @@ fn mention(operand: &Operand) -> Mention {
 /// write their first operand and read the others. `movk` and `bfm` keep
 /// the bits of X1 they do not write, which a later reader may ignore, and
 /// are not classified, as is any other instruction that names X1.
+/// What an instruction of the extension decoder (`crate::aarch64_ext`)
+/// does with X1: the FEAT_CPA and FEAT_CSSC data-processing instructions
+/// read their source registers and then write their destination (register
+/// 31 is SP for `addpt`'s and `subpt`'s Rd and Rn, XZR otherwise, never
+/// X1); every other one that is not known to leave X1 alone is not
+/// classified.
+pub(crate) fn extension_x1_access(ext: &crate::aarch64_ext::Ext) -> Access {
+    use crate::aarch64_ext::{Ext, MinMaxOperand};
+    let (reads, written): (Vec<u8>, u8) = match ext {
+        Ext::PointerAdd { rd, rn, rm, .. } => (vec![*rn, *rm], *rd),
+        Ext::PointerMultiplyAdd { rd, rn, rm, ra, .. } => (vec![*rn, *rm, *ra], *rd),
+        Ext::MinMax {
+            rd, rn, operand, ..
+        } => match operand {
+            MinMaxOperand::Register(rm) => (vec![*rn, *rm], *rd),
+            MinMaxOperand::Immediate(_) => (vec![*rn], *rd),
+        },
+        Ext::Count { rd, rn, .. } => (vec![*rn], *rd),
+        _ => return Access::Unknown,
+    };
+    if reads.contains(&1) {
+        Access::Read
+    } else if written == 1 {
+        Access::Write
+    } else {
+        Access::None
+    }
+}
+
 pub(crate) fn x1_access(instruction: &Instruction) -> Access {
     let mentions: [Mention; 4] = std::array::from_fn(|at| mention(&instruction.operands[at]));
     if mentions.iter().all(|mention| *mention == Mention::No) {

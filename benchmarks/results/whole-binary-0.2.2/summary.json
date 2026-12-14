@@ -1,0 +1,399 @@
+{
+  "totals": {
+    "0.2.1": {
+      "zword": {
+        "wall_s": 61.730468426,
+        "cpu_s": 62.489342,
+        "sum_peak_rss_kib": 333392,
+        "candidate_count": 74777,
+        "complete": 71740,
+        "partial": 3037,
+        "unsupported": 0,
+        "failed": 0,
+        "pending": 0,
+        "largest_peak_rss_kib": 75912
+      },
+      "borer": {
+        "wall_s": 281.001904932,
+        "cpu_s": 284.405374,
+        "sum_peak_rss_kib": 1447132,
+        "indexed": 72559,
+        "panics": 2,
+        "largest_peak_rss_kib": 391992
+      }
+    },
+    "0.2.2": {
+      "zword": {
+        "wall_s": 55.648325587,
+        "cpu_s": 56.059572,
+        "sum_peak_rss_kib": 305736,
+        "candidate_count": 74777,
+        "complete": 67221,
+        "partial": 7556,
+        "unsupported": 0,
+        "failed": 0,
+        "pending": 0,
+        "largest_peak_rss_kib": 70080
+      },
+      "borer": {
+        "wall_s": 294.738976267,
+        "cpu_s": 298.944108,
+        "sum_peak_rss_kib": 1451820,
+        "indexed": 72559,
+        "panics": 2,
+        "largest_peak_rss_kib": 391472
+      }
+    }
+  },
+  "zword_reduction_percent": {
+    "wall_s": 9.85274,
+    "cpu_s": 10.289387,
+    "sum_peak_rss_kib": 8.29534
+  },
+  "medians": [
+    {
+      "binary": "pe-x64-notepad.exe",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 0.500016543,
+          "cpu_s": 0.476175,
+          "peak_rss_kib": 40572,
+          "candidate_count": 522,
+          "complete": 505,
+          "partial": 17,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 2.494444486,
+          "cpu_s": 2.509025,
+          "peak_rss_kib": 116724,
+          "indexed": 523,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 0.45989036,
+          "cpu_s": 0.442893,
+          "peak_rss_kib": 37188,
+          "candidate_count": 522,
+          "complete": 505,
+          "partial": 17,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 2.599369194,
+          "cpu_s": 2.575009,
+          "peak_rss_kib": 120156,
+          "indexed": 523,
+          "panics": 0
+        }
+      }
+    },
+    {
+      "binary": "elf-x64-tar",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 1.246656236,
+          "cpu_s": 1.234357,
+          "peak_rss_kib": 26664,
+          "candidate_count": 1038,
+          "complete": 1006,
+          "partial": 32,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 3.995038063,
+          "cpu_s": 4.022306,
+          "peak_rss_kib": 81364,
+          "indexed": 820,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 1.093268117,
+          "cpu_s": 1.033386,
+          "peak_rss_kib": 24756,
+          "candidate_count": 1038,
+          "complete": 957,
+          "partial": 81,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 4.262608263,
+          "cpu_s": 4.247899,
+          "peak_rss_kib": 81240,
+          "indexed": 820,
+          "panics": 0
+        }
+      }
+    },
+    {
+      "binary": "macho-arm64-gofmt",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 4.012322072,
+          "cpu_s": 4.025529,
+          "peak_rss_kib": 30808,
+          "candidate_count": 3254,
+          "complete": 3060,
+          "partial": 194,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 13.40208026,
+          "cpu_s": 13.461834,
+          "peak_rss_kib": 105380,
+          "indexed": 3252,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 3.470297008,
+          "cpu_s": 3.482693,
+          "peak_rss_kib": 27728,
+          "candidate_count": 3254,
+          "complete": 3063,
+          "partial": 191,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 13.95538946,
+          "cpu_s": 14.115935,
+          "peak_rss_kib": 104816,
+          "indexed": 3252,
+          "panics": 0
+        }
+      }
+    },
+    {
+      "binary": "elf-a64-gofmt",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 4.060006154,
+          "cpu_s": 4.093341,
+          "peak_rss_kib": 28960,
+          "candidate_count": 3181,
+          "complete": 2896,
+          "partial": 285,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 13.663078271,
+          "cpu_s": 13.739035,
+          "peak_rss_kib": 95548,
+          "indexed": 3179,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 3.381392928,
+          "cpu_s": 3.39041,
+          "peak_rss_kib": 25856,
+          "candidate_count": 3181,
+          "complete": 2926,
+          "partial": 255,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 14.031144031,
+          "cpu_s": 14.166093,
+          "peak_rss_kib": 96392,
+          "indexed": 3179,
+          "panics": 0
+        }
+      }
+    },
+    {
+      "binary": "pe-x64-ntdll.dll",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 7.178362128,
+          "cpu_s": 7.266349,
+          "peak_rss_kib": 41264,
+          "candidate_count": 6351,
+          "complete": 5929,
+          "partial": 422,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 21.506060295,
+          "cpu_s": 21.676044,
+          "peak_rss_kib": 141916,
+          "indexed": 4690,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 6.243195765,
+          "cpu_s": 6.304189,
+          "peak_rss_kib": 39412,
+          "candidate_count": 6351,
+          "complete": 4369,
+          "partial": 1982,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 21.983390851,
+          "cpu_s": 22.260233,
+          "peak_rss_kib": 141788,
+          "indexed": 4690,
+          "panics": 0
+        }
+      }
+    },
+    {
+      "binary": "elf-x64-python3.12",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 13.475717268,
+          "cpu_s": 13.643007,
+          "peak_rss_kib": 44016,
+          "candidate_count": 12247,
+          "complete": 11112,
+          "partial": 1135,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 63.717216947,
+          "cpu_s": 64.648362,
+          "peak_rss_kib": 285704,
+          "indexed": 11882,
+          "panics": 2
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 11.909588042,
+          "cpu_s": 12.08185,
+          "peak_rss_kib": 38976,
+          "candidate_count": 12247,
+          "complete": 7915,
+          "partial": 4332,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 66.174192383,
+          "cpu_s": 67.306567,
+          "peak_rss_kib": 287104,
+          "indexed": 11882,
+          "panics": 2
+        }
+      }
+    },
+    {
+      "binary": "macho-arm64-BootabilityBrain",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 10.045288315,
+          "cpu_s": 10.196251,
+          "peak_rss_kib": 45196,
+          "candidate_count": 13905,
+          "complete": 13405,
+          "partial": 500,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 40.464582706,
+          "cpu_s": 40.93889,
+          "peak_rss_kib": 228504,
+          "indexed": 13952,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 9.606164345,
+          "cpu_s": 9.710491,
+          "peak_rss_kib": 41740,
+          "candidate_count": 13905,
+          "complete": 13743,
+          "partial": 162,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 42.500573753,
+          "cpu_s": 43.106207,
+          "peak_rss_kib": 228852,
+          "indexed": 13952,
+          "panics": 0
+        }
+      }
+    },
+    {
+      "binary": "pe-x64-shell32.dll",
+      "0.2.1": {
+        "zword": {
+          "wall_s": 21.21209971,
+          "cpu_s": 21.554333,
+          "peak_rss_kib": 75912,
+          "candidate_count": 34279,
+          "complete": 33827,
+          "partial": 452,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 121.759403904,
+          "cpu_s": 123.409878,
+          "peak_rss_kib": 391992,
+          "indexed": 34261,
+          "panics": 0
+        }
+      },
+      "0.2.2": {
+        "zword": {
+          "wall_s": 19.484529022,
+          "cpu_s": 19.61366,
+          "peak_rss_kib": 70080,
+          "candidate_count": 34279,
+          "complete": 33743,
+          "partial": 536,
+          "unsupported": 0,
+          "failed": 0,
+          "pending": 0
+        },
+        "borer": {
+          "wall_s": 129.232308332,
+          "cpu_s": 131.166165,
+          "peak_rss_kib": 391472,
+          "indexed": 34261,
+          "panics": 0
+        }
+      }
+    }
+  ]
+}

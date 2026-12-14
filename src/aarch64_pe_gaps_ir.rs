@@ -100,7 +100,7 @@ fn lanes(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     let element = |j: u32| memory_address(base, i64::from(j) * i64::from(lane / 8));
     let lane_slice = |j: u32, index: u8| Location::Register {
         slice: RegisterSlice {
-            root: format!("v{}", (first + j) % 32).into(),
+            root: crate::ir::aarch64_v((first + j) % 32),
             low_bit: index * lane,
             bits: lane,
         },
@@ -287,7 +287,7 @@ fn structure_shape(word: u32) -> Option<Shape> {
 fn vector(number: u32) -> Location {
     Location::Register {
         slice: RegisterSlice {
-            root: format!("v{}", number % 32).into(),
+            root: crate::ir::aarch64_v(number % 32),
             low_bit: 0,
             bits: 128,
         },

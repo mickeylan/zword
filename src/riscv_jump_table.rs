@@ -467,7 +467,7 @@ fn infer_guarded(
             index: index as u32,
             entry_address: table.checked_add(row_offset)?,
             file_offset: table_file_offset.checked_add(row_offset)?,
-            bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::hex(&row),
             target_address,
         });
     }

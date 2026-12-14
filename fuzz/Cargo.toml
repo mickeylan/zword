@@ -37,6 +37,7 @@ zip = { version = "9.7", default-features = false, features = ["deflate"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 nix = { version = "0.32", default-features = false, features = ["dir", "resource"] }
 
 [profile.release]
@@ -62,6 +63,20 @@ bench = false
 [[bin]]
 name = "deep_store_fault"
 path = "fuzz_targets/deep_store_fault.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "i64"
+path = "fuzz_targets/i64.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "i64_file"
+path = "fuzz_targets/i64_file.rs"
 test = false
 doc = false
 bench = false

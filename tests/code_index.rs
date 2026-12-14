@@ -636,7 +636,32 @@ fn unreached_gaps_that_decode_as_code_are_decoded_speculatively() -> Result<()> 
 #[cfg(windows)]
 #[test]
 fn public_local_code_index_pointer_or_leaf_is_never_reused() -> Result<()> {
+    // The installation registry is process-wide. Give this test its own
+    // private state even when the user's registry cannot be admitted.
+    const CHILD: &str = "ZWORD_CODE_INDEX_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let scratch = Scratch::new("code-index-state");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "public_local_code_index_pointer_or_leaf_is_never_reused",
+            ])
+            .env(CHILD, "1")
+            .env("ZWORD_STATE_DIR", scratch.0.join("state"))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
     let fixture = index(62, &[0xc3], &[("f", 0, 1)])?;
+    assert_eq!(
+        store::trust::origin(&fixture.root),
+        store::trust::Origin::Local
+    );
     let object = fixture
         .root
         .join("objects")

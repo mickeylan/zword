@@ -660,7 +660,10 @@ pub fn open_image(
         Ok(image) if image.resource_only() => Ok(OpenedImage::Unsupported(
             crate::pe_resources::RESOURCE_ONLY_MESSAGE.to_owned(),
         )),
-        Ok(image) => Ok(OpenedImage::Image(Box::new(image))),
+        Ok(mut image) => {
+            image.buffer_stored_macho_reads();
+            Ok(OpenedImage::Image(Box::new(image)))
+        }
         Err(error) if crate::image::unsupported_native_layout(&error) => {
             Ok(OpenedImage::Unsupported(format!("{error:#}")))
         }
@@ -1179,13 +1182,7 @@ fn publish_graph_and_decompilation(
     Option<decompile::pipeline::Output>,
 )> {
     let address = graph.entry;
-    let requested = decompile::profile::current();
-    let profile = if decompile::profile::has_macho_callee_candidates(&graph) {
-        let callees = decompile::callees::for_binary(root, binary_id, None);
-        decompile::profile::for_graph_with_callees(requested, &graph, callees.as_ref())
-    } else {
-        decompile::profile::for_graph(requested, &graph)
-    };
+    let profile = decompile::pipeline::current_profile_for_graph(root, binary_id, &graph);
     let staged = store::stage_function_unflushed(
         root,
         binary_id,
@@ -1195,11 +1192,7 @@ fn publish_graph_and_decompilation(
     let graph_id = staged.artifact_id().to_owned();
     drop(graph);
     let publish = || match decompile::pipeline::cached_current_for_graph(
-        root,
-        binary_id,
-        address,
-        &graph_id,
-        |_| Ok(profile),
+        root, binary_id, address, &graph_id, profile,
     ) {
         Ok(None) => {
             let (graph, semantics) = staged.sync_with(|graph| {
@@ -1761,9 +1754,28 @@ mod tests {
         prepared.sweep_id
     }
 
+    /// Every candidate of a v124 plan, as a store made before v138 holds it.
+    fn sweep_all_v124(root: &Path, binary_id: &str) -> String {
+        let limits = DiscoveryLimits {
+            max_scan_bytes: 0,
+            ..DiscoveryLimits::default()
+        };
+        let prepared = sweep::prepare_v124_sweep(root, binary_id, limits).unwrap();
+        while sweep::run_sweep_slice(root, binary_id, &prepared.sweep_id, 8)
+            .unwrap()
+            .pending
+            > 0
+        {}
+        prepared.sweep_id
+    }
+
     fn swept_entry(root: &Path, binary_id: &str, sweep_id: &str) -> FunctionMatch {
+        swept_at(root, binary_id, sweep_id, 0x1000)
+    }
+
+    fn swept_at(root: &Path, binary_id: &str, sweep_id: &str, address: u64) -> FunctionMatch {
         let query = FunctionQuery {
-            address: Some(0x1000),
+            address: Some(address),
             ..FunctionQuery::default()
         };
         find_functions(root, binary_id, sweep_id, &query, 0, 1, 1)
@@ -1873,7 +1885,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-unoptimized-dispatch-v1")
+                .ends_with("+reachable-disassembly-elf-signed-dispatch-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")
@@ -1955,6 +1967,151 @@ mod tests {
         );
         assert_eq!(reused.graph.analyzer_version, direct.graph.analyzer_version);
         assert_eq!(reused.decompilation.artifact.artifact_id, artifact);
+    }
+
+    /// `adjust_sample` in the switch regression fixture at `-O2` (`tests/fixtures/pe_clang_switch`).
+    const PE_SWITCH: u64 = 0x1_8000_1000;
+
+    /// New PE x64 sweeps (v185) analyze as one-function commands do: the
+    /// sweep reads the masked table of a Clang switch, its graph and
+    /// pseudocode are those the one-function command makes in a store that
+    /// holds no sweep, and that command reuses them.
+    #[test]
+    fn a_swept_pe_masked_switch_prints_as_the_one_function_command_prints_it() {
+        let code = crate::analysis::pe_dispatch_forms_tests::MASKED;
+        let direct_scratch = fixtures::Scratch::new("lookup-pe-switch-direct");
+        let direct_root = &direct_scratch.0;
+        let direct_id = import_fixture(direct_root, code);
+        let QuickOutcome::Decompiled(direct) =
+            decompile_at(direct_root, &direct_id, PE_SWITCH, 128, || {
+                open_image_in_store(direct_root, &direct_id)
+            })
+            .unwrap()
+        else {
+            panic!("PE x64 should be supported");
+        };
+        assert_eq!(direct.graph.status, "complete");
+        assert!(
+            direct
+                .graph
+                .analyzer_version
+                .ends_with("+reachable-disassembly-pe-signed-dispatch-v1")
+        );
+        let text: Vec<&str> = direct
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert!(
+            text.iter().any(|line| line.contains("switch (rcx & 7)")),
+            "{text:#?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("__jump_indirect")),
+            "{text:#?}"
+        );
+
+        let scratch = fixtures::Scratch::new("lookup-pe-switch-swept");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, code);
+        assert_eq!(binary_id, direct_id);
+        let sweep_id = sweep_all(root, &binary_id);
+        let swept = swept_at(root, &binary_id, &sweep_id, PE_SWITCH);
+        assert_eq!(swept.graph_status, Some(AnalysisStatus::Complete));
+        let artifact = swept
+            .decompilation_artifact_id
+            .clone()
+            .expect("the swept function has pseudocode");
+        let page =
+            decomp_store::read_decompilation_page(root, &binary_id, PE_SWITCH, &artifact, 0, 128)
+                .unwrap();
+        assert_eq!(
+            page.lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            text
+        );
+        let QuickOutcome::Decompiled(reused) =
+            decompile_at(root, &binary_id, PE_SWITCH, 128, || {
+                anyhow::bail!("a swept function must not be analyzed again")
+            })
+            .unwrap()
+        else {
+            panic!("swept function should decompile");
+        };
+        assert!(reused.graph.cached);
+        assert_eq!(
+            Some(&reused.graph.artifact_id),
+            swept.graph_artifact_id.as_ref()
+        );
+        assert_eq!(reused.graph.analyzer_version, direct.graph.analyzer_version);
+        assert_eq!(reused.decompilation.artifact.artifact_id, artifact);
+    }
+
+    /// A graph of a PE x64 sweep v124 is not the graph one-function commands
+    /// make, even where every indirect jump it met was resolved: they also
+    /// settle the calls that do not return over the direct-call graph
+    /// (`analysis::settles_pe_noreturn_closure`), and read the dispatch
+    /// forms of `analysis::dispatch_forms` where v124 left a jump
+    /// unresolved. The function is analyzed again under its own analyzer
+    /// id, and that graph is what later calls reuse.
+    #[test]
+    fn a_v124_swept_graph_is_analyzed_again() {
+        let scratch = fixtures::Scratch::new("lookup-pe-v124");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, crate::analysis::pe_dispatch_forms_tests::MASKED);
+        let sweep_id = sweep_all_v124(root, &binary_id);
+        // The new fixture links DllMainCRTStartup at RVA 0x1050. Pin the
+        // entry bytes as well as the graph so a relink cannot retarget this test.
+        let fixture = crate::analysis::pe_dispatch_forms_tests::MASKED;
+        let pe = u32::from_le_bytes(fixture[0x3c..0x40].try_into().unwrap()) as usize;
+        let entry_field = pe + 24 + 16;
+        let rva = u32::from_le_bytes(fixture[entry_field..entry_field + 4].try_into().unwrap());
+        assert_eq!(rva, 0x1050);
+        assert_eq!(&fixture[0x450..0x456], &[0xb8, 1, 0, 0, 0, 0xc3]);
+        let address = 0x1_8000_0000 + u64::from(rva);
+        let entry = swept_at(root, &binary_id, &sweep_id, address);
+        assert_eq!(entry.graph_status, Some(AnalysisStatus::Complete));
+        let QuickOutcome::Decompiled(kept) = decompile_at(root, &binary_id, address, 16, || {
+            open_image_in_store(root, &binary_id)
+        })
+        .unwrap() else {
+            panic!("swept function should decompile");
+        };
+        assert!(!kept.graph.cached);
+        assert_eq!(kept.graph.status, "complete");
+        assert_ne!(
+            Some(&kept.graph.artifact_id),
+            entry.graph_artifact_id.as_ref()
+        );
+        let swept = swept_at(root, &binary_id, &sweep_id, PE_SWITCH);
+        assert_eq!(swept.graph_status, Some(AnalysisStatus::Partial));
+        let QuickOutcome::Decompiled(fresh) =
+            decompile_at(root, &binary_id, PE_SWITCH, 128, || {
+                open_image_in_store(root, &binary_id)
+            })
+            .unwrap()
+        else {
+            panic!("PE x64 should be supported");
+        };
+        assert!(!fresh.graph.cached);
+        assert_eq!(fresh.graph.status, "complete");
+        assert_ne!(
+            Some(&fresh.graph.artifact_id),
+            swept.graph_artifact_id.as_ref()
+        );
+        let QuickOutcome::Decompiled(again) =
+            decompile_at(root, &binary_id, PE_SWITCH, 128, || {
+                anyhow::bail!("the fresh graph must be reused")
+            })
+            .unwrap()
+        else {
+            panic!("cached result should decompile");
+        };
+        assert!(again.graph.cached);
+        assert_eq!(again.graph.artifact_id, fresh.graph.artifact_id);
     }
 
     #[test]

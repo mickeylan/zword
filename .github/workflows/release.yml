@@ -265,6 +265,21 @@ jobs:
           fi
           rustc --version --verbose
           cargo --version
+      - name: Add swap for the whole-program compile
+        # The one-unit LTO compile of the engine peaks near 11 GiB of resident
+        # memory for AArch64 (7 GiB for x86-64). A runner with less memory
+        # stalls and is shut down. Swap changes build time, not the output.
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          free -m
+          swap=/mnt/zword-swap
+          sudo mkdir -p /mnt
+          sudo fallocate -l 16G "$swap" || sudo dd if=/dev/zero of="$swap" bs=1M count=16384 status=none
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -m
       # Train on the instrumented build and committed fixtures, then
       # compare the fixture results with a plain build.
       - name: Build profile-guided distribution
@@ -273,7 +288,8 @@ jobs:
           BUILD_ONLY: ${{ inputs.build_only }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           # Historical build-only scripts require a nonempty jobs array on macOS system Bash.
-          PGO_JOBS: ${{ runner.os == 'macOS' && '2' || '' }}
+          # One compiler at a time on Linux ARM64: see the swap step above.
+          PGO_JOBS: ${{ runner.os == 'macOS' && '2' || (matrix.target == 'aarch64-unknown-linux-gnu' && '1' || '') }}
           PGO_CHECK: "1"
           PGO_PYTHON: python
           # Official packages support glibc 2.34, which predates DT_RELR.

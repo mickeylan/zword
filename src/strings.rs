@@ -25,7 +25,13 @@ use crate::{
 pub const STRING_INDEX_SCHEMA_VERSION: u32 = 1;
 /// Identifies the scanner rules. A change to which bytes become rows needs a
 /// new profile so existing index IDs keep their original contents.
-pub const STRING_PROFILE: &str = "native-strings-v1";
+///
+/// v2 scans the bytes outside executable regions first and the executable
+/// regions after them with the rows that are left, so a large code section
+/// no longer fills the rows before read-only data is reached (issue #39),
+/// and each stored region says whether every run in it was stored. v1
+/// scanned in file order and stopped at the first run with no room.
+pub const STRING_PROFILE: &str = "native-strings-v2";
 pub const MAX_STRING_PAGE: usize = 256;
 pub const MAX_STRING_REFERENCE_STRINGS: usize = 32;
 /// Bound on `limit * max_references` for one string reference page, so the
@@ -34,8 +40,10 @@ pub const MAX_STRING_REFERENCE_ROWS: usize = 1024;
 pub const MIN_INDEXED_CHARS: usize = 4;
 /// Longer text is stored as a prefix. The byte length still covers the run.
 pub const MAX_TEXT_BYTES: usize = 256;
-const MAX_STRINGS: usize = 1_000_000;
-const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Rows of one index, of every kind together. Runs outside executable
+/// regions are stored first; runs inside them take the rows that are left.
+pub const MAX_STRINGS: usize = 1_000_000;
+pub const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_STORED_REGIONS: usize = 4096;
 const MAX_QUERY_BYTES: usize = 256;
 const ROWS_PER_CHUNK: usize = 1024;
@@ -121,8 +129,32 @@ pub struct StringCoverage {
     pub truncated_texts: usize,
     pub min_chars: usize,
     pub max_text_bytes: usize,
-    /// The row or scan budget stopped the scan before the end of the image.
+    /// The row or scan budget left runs out: the two offsets below say
+    /// which runs and from where.
     pub budget_limited: bool,
+    /// Every run outside executable regions (every evidence class but
+    /// `executable_region`) that starts before this file offset is stored.
+    /// Absent when all of them are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_complete_before_file_offset: Option<u64>,
+    /// Every run inside executable regions that starts before this file
+    /// offset is stored. These runs are scanned after all the others and
+    /// take the rows they leave. Absent when all of them are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_complete_before_file_offset: Option<u64>,
+    /// The budgets that left runs out, when `budget_limited`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounded_by: Vec<ScanBound>,
+}
+
+/// A budget of one string scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanBound {
+    /// [`MAX_STRINGS`] rows were stored.
+    MaxRows,
+    /// The image is larger than [`MAX_SCAN_BYTES`].
+    MaxScanBytes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +247,73 @@ pub struct StringPage {
     /// `total` then counts the matches in the rows scanned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<ScanStop>,
+    /// Set when the query names a section: whether the index holds every
+    /// run that starts in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section_coverage: Option<SectionCoverage>,
+}
+
+/// Whether a string index holds every run of the section or segment a
+/// query names.
+#[derive(Debug, Clone, Serialize)]
+pub struct SectionCoverage {
+    pub section: String,
+    /// Stored sections and segments with that name (a segment name also
+    /// selects the sections inside it).
+    pub regions: usize,
+    pub status: SectionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionStatus {
+    /// Every run that starts in the named regions is in the index.
+    Complete,
+    /// The scan left out runs that start in a named region.
+    Partial,
+    /// No section or segment of the image has the name.
+    NotFound,
+}
+
+const SECTION_PARTIAL: &str = "The string index left out runs that start in this section \
+     (coverage.data_complete_before_file_offset and \
+     coverage.executable_complete_before_file_offset give the file offsets they start from), so \
+     a string missing here is not evidence of absence. search_bytes (CLI: search-bytes \
+     --section NAME) reads every byte of the section.";
+const SECTION_NOT_FOUND: &str = "No indexed section or segment has this exact name.";
+
+/// The coverage of the section `query` names, from the stored regions.
+fn section_coverage(
+    query: &StringQuery,
+    regions: &[StoredRegion],
+    status: StringStatus,
+) -> Option<SectionCoverage> {
+    let wanted = query.section.as_ref()?;
+    let named: Vec<&StoredRegion> = regions
+        .iter()
+        .filter(|region| region.named(wanted))
+        .collect();
+    // An index from before per-region coverage is complete only as a whole.
+    let complete = |region: &&StoredRegion| {
+        region
+            .rows_complete
+            .unwrap_or(status == StringStatus::Complete)
+    };
+    let (status, note) = if named.is_empty() {
+        (SectionStatus::NotFound, Some(SECTION_NOT_FOUND))
+    } else if named.iter().all(complete) {
+        (SectionStatus::Complete, None)
+    } else {
+        (SectionStatus::Partial, Some(SECTION_PARTIAL))
+    };
+    Some(SectionCoverage {
+        section: wanted.clone(),
+        regions: named.len(),
+        status,
+        note,
+    })
 }
 
 /// Where a deadline stopped an exact search.
@@ -280,6 +379,17 @@ struct StoredRegion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     segment: Option<String>,
     section: bool,
+    /// Whether every run that starts in the region's file bytes was
+    /// stored. Absent in indexes built before profile v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rows_complete: Option<bool>,
+}
+
+impl StoredRegion {
+    /// A section filter selects a region by its own name or its segment's.
+    fn named(&self, wanted: &str) -> bool {
+        self.name == wanted || self.segment.as_deref() == Some(wanted)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -310,7 +420,9 @@ struct Row {
     nul_terminated: bool,
     truncated: bool,
     evidence: StringEvidence,
-    text: String,
+    /// Exact-size text: a million rows are held at once while an index is
+    /// built.
+    text: Box<str>,
 }
 
 impl Row {
@@ -373,7 +485,7 @@ impl Row {
                 4 => StringEvidence::UnmappedFileBytes,
                 _ => anyhow::bail!("invalid string row evidence"),
             },
-            text: std::str::from_utf8(&bytes[ROW_HEADER_BYTES..end])?.to_owned(),
+            text: std::str::from_utf8(&bytes[ROW_HEADER_BYTES..end])?.into(),
         };
         Ok((row, end))
     }
@@ -406,7 +518,7 @@ impl Row {
                 | (StringEvidence::UnmappedFileBytes, true) => Confidence::Medium,
                 _ => Confidence::Low,
             },
-            text: self.text.clone(),
+            text: self.text.to_string(),
             text_truncated: self.truncated,
         }
     }
@@ -439,9 +551,14 @@ struct Run {
 impl Run {
     fn accept(&mut self, at: u64, bytes: u64, c: char) {
         if !self.active {
+            // Keep the text buffer: most runs are too short to store, and
+            // a new buffer for each was an allocation per run.
+            let mut text = std::mem::take(&mut self.text);
+            text.clear();
             *self = Self {
                 active: true,
                 start: at,
+                text,
                 ..Self::default()
             };
         }
@@ -472,7 +589,8 @@ impl Run {
                     Encoding::Ascii
                 },
                 nul_terminated: nul,
-                text: std::mem::take(&mut self.text),
+                // An exact copy: a stored row holds no spare capacity.
+                text: self.text.as_str().to_owned(),
                 truncated: self.truncated,
             });
         }
@@ -498,6 +616,8 @@ pub(crate) struct Scanner {
     pending_len: usize,
     pending_need: usize,
     pending_range: (u8, u8),
+    /// Offset of the lead byte of the pending UTF-8 sequence.
+    pending_start: u64,
     wide: [Wide; 2],
     pub found: Vec<Found>,
 }
@@ -570,6 +690,7 @@ impl Scanner {
                 self.pending_len = 1;
                 self.pending_need = need;
                 self.pending_range = range;
+                self.pending_start = offset;
             }
             None => self.narrow.finish(byte == 0, false, &mut self.found),
         }
@@ -583,6 +704,32 @@ impl Scanner {
             machine.low = None;
             machine.run.finish(false, true, &mut self.found);
         }
+    }
+
+    /// After the bytes before `at` were pushed: the smallest offset at
+    /// which a run not yet in `found` may start. That is the start of an
+    /// open run, of a pending UTF-8 sequence, or of a UTF-16 unit whose
+    /// low byte was the last byte pushed.
+    fn earliest_open(&self, at: u64) -> u64 {
+        self.earliest_open_from(at, 0)
+    }
+
+    /// The lead bytes restore the scanner state at a range boundary, but
+    /// a run starting there belongs to a different range.
+    fn earliest_open_from(&self, at: u64, from: u64) -> u64 {
+        let mut first = at.saturating_sub(1);
+        if self.narrow.active && self.narrow.start >= from {
+            first = first.min(self.narrow.start);
+        }
+        if self.pending_need > 0 && self.pending_start >= from {
+            first = first.min(self.pending_start);
+        }
+        for machine in &self.wide {
+            if machine.run.active && machine.run.start >= from {
+                first = first.min(machine.run.start);
+            }
+        }
+        first
     }
 }
 
@@ -625,6 +772,7 @@ impl Resolver {
                     name: region.name.clone(),
                     segment: region.segment.clone(),
                     section,
+                    rows_complete: None,
                 });
                 let entry = (region.file_offset, end, index, region.clone());
                 if section {
@@ -679,16 +827,228 @@ impl Resolver {
         };
         (label, mapped, evidence)
     }
+
+    /// The file ranges below `limit` in which a run is classified as an
+    /// executable-region run, merged and in order. Between two adjacent
+    /// region boundaries the class does not change.
+    fn executable_ranges(&self, limit: u64) -> Vec<(u64, u64)> {
+        let mut points: Vec<u64> = self
+            .sections
+            .iter()
+            .chain(&self.segments)
+            .flat_map(|entry| [entry.0.min(limit), entry.1.min(limit)])
+            .collect();
+        points.sort_unstable();
+        points.dedup();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for pair in points.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if self.classify(start, false).2 != StringEvidence::ExecutableRegion {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some(last) if last.1 == start => last.1 = end,
+                _ => ranges.push((start, end)),
+            }
+        }
+        ranges
+    }
+
+    /// Mark each stored region with whether every run that starts in its
+    /// file bytes was stored.
+    fn mark_complete(&mut self, scan: &ScanRows) {
+        let mut complete = vec![true; self.stored.len()];
+        for (start, end, index, _) in self.sections.iter().chain(&self.segments) {
+            complete[*index as usize] = scan.range_complete(*start, *end);
+        }
+        for (region, complete) in self.stored.iter_mut().zip(complete) {
+            region.rows_complete = Some(complete);
+        }
+    }
+}
+
+/// Bytes read before a range so the scanner's state at the range matches
+/// one pass from the start of the image: a UTF-8 sequence is at most four
+/// bytes and a UTF-16 unit two, so a few bytes settle every state machine,
+/// and each run that starts in the range is found as that pass finds it.
+const RANGE_LEAD_BYTES: u64 = 16;
+/// Step of the reads past the end of a range that finish its open runs.
+const RANGE_TAIL_STEP: u64 = 4096;
+
+/// The rows of one scan and the runs it left out. Offsets are relative to
+/// the image (`Source` offsets).
+struct ScanRows {
+    rows: Vec<Row>,
+    scanned_bytes: u64,
+    /// The image bytes the scan could read: its size, or the byte budget.
+    limit: u64,
+    size: u64,
+    /// The executable ranges below `limit`. Everything else below `limit`
+    /// is data.
+    code: Vec<(u64, u64)>,
+    data_complete_before: Option<u64>,
+    code_complete_before: Option<u64>,
+    bounded_by: Vec<ScanBound>,
+}
+
+impl ScanRows {
+    /// Whether every run that starts in `[start, end)` was stored.
+    fn range_complete(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        if self.limit < self.size && end > self.limit {
+            return false;
+        }
+        let code_bytes = |from: u64, to: u64| -> u64 {
+            self.code
+                .iter()
+                .map(|&(start, end)| to.min(end).saturating_sub(from.max(start)))
+                .sum()
+        };
+        let missing_code = self.code_complete_before.is_some_and(|before| {
+            let from = start.max(before);
+            from < end && code_bytes(from, end) > 0
+        });
+        let missing_data = self.data_complete_before.is_some_and(|before| {
+            let from = start.max(before);
+            from < end && code_bytes(from, end) < end - from
+        });
+        !(missing_code || missing_data)
+    }
+}
+
+/// The parts of `[0, limit)` outside the sorted, disjoint `ranges`.
+fn gaps(ranges: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &(start, end) in ranges {
+        if at < start {
+            out.push((at, start));
+        }
+        at = at.max(end);
+    }
+    if at < limit {
+        out.push((at, limit));
+    }
+    out
+}
+
+fn lower(slot: &mut Option<u64>, offset: u64) {
+    *slot = Some(slot.map_or(offset, |old| old.min(offset)));
+}
+
+/// How the scan of one range ended.
+struct RangeScan {
+    /// Bytes of the range read.
+    scanned: u64,
+    /// The offset from which the range's runs are missing.
+    missing_from: Option<u64>,
+    /// A run found no room in the rows.
+    full: bool,
+}
+
+/// Store the found runs that start in `[start, end)`, in offset order.
+/// Returns the offset from which runs are missing when one finds no room.
+fn admit_found(
+    scanner: &mut Scanner,
+    at: u64,
+    (start, end): (u64, u64),
+    admit: &mut dyn FnMut(Found) -> bool,
+) -> Option<u64> {
+    scanner.found.sort_by_key(|item| item.offset);
+    let open = scanner.earliest_open(at);
+    for item in scanner.found.drain(..) {
+        if !(start..end).contains(&item.offset) {
+            continue;
+        }
+        let offset = item.offset;
+        if !admit(item) {
+            return Some(offset.min(open).max(start));
+        }
+    }
+    None
+}
+
+/// Scan the runs that start in `[start, end)`: read a few bytes before it
+/// (see [`RANGE_LEAD_BYTES`]), the range, and past its end until every run
+/// that started in it has ended, as one pass over the image would.
+fn scan_range(
+    source: &mut Source,
+    buffer: &mut [u8],
+    range: (u64, u64),
+    limit: u64,
+    settled_before: &mut u64,
+    admit: &mut dyn FnMut(Found) -> bool,
+) -> Result<RangeScan> {
+    let (start, end) = range;
+    let mut scanner = Scanner::default();
+    let mut at = start.saturating_sub(RANGE_LEAD_BYTES);
+    // At a byte cutoff v2 also reports a range as partial when a run
+    // from its lead bytes reaches the cutoff. For those images only, keep
+    // that check until an earlier range has already settled the run or
+    // recorded an earlier cutoff for this pass.
+    let from = if limit < source.size && start > *settled_before {
+        0
+    } else {
+        start
+    };
+    while at < limit && (at < end || scanner.earliest_open_from(at, from) < end) {
+        let room = if at < end {
+            end - at
+        } else {
+            (limit - at).min(RANGE_TAIL_STEP)
+        };
+        let want = room.min(buffer.len() as u64) as usize;
+        let read = source.read_into(at, &mut buffer[..want])?;
+        ensure!(read == want, "image ended during the string scan");
+        for (index, byte) in buffer[..read].iter().enumerate() {
+            scanner.push(at + index as u64, *byte);
+        }
+        at += read as u64;
+        if let Some(missing) = admit_found(&mut scanner, at, range, admit) {
+            return Ok(RangeScan {
+                scanned: at.min(end).saturating_sub(start),
+                missing_from: Some(missing),
+                full: true,
+            });
+        }
+    }
+    let mut done = RangeScan {
+        scanned: end - start,
+        missing_from: None,
+        full: false,
+    };
+    let open = scanner.earliest_open(at);
+    if at == limit && open < end {
+        if at >= source.size {
+            // The end of the image ends the open runs, as at the end of
+            // one pass.
+            scanner.finish();
+            if let Some(missing) = admit_found(&mut scanner, at, range, admit) {
+                done.missing_from = Some(missing);
+                done.full = true;
+            }
+        } else {
+            // The byte budget ended the scan inside open runs.
+            done.missing_from = Some(open.max(start));
+            // Later ranges cannot lower this pass's missing offset.
+            *settled_before = limit;
+        }
+    } else {
+        *settled_before = (*settled_before).max(open);
+    }
+    Ok(done)
 }
 
 /// Bounds of one scan. Tests lower them to reach the budget states.
 #[derive(Clone, Copy)]
-struct ScanLimits {
-    max_rows: usize,
-    max_bytes: u64,
+pub(crate) struct ScanLimits {
+    pub max_rows: usize,
+    pub max_bytes: u64,
 }
 
-const SCAN_LIMITS: ScanLimits = ScanLimits {
+pub(crate) const SCAN_LIMITS: ScanLimits = ScanLimits {
     max_rows: MAX_STRINGS,
     max_bytes: MAX_SCAN_BYTES,
 };
@@ -722,14 +1082,35 @@ pub fn build_with_snapshot(root: &Path, binary_id: &str, snapshot: &Path) -> Res
     build_with_limits(root, binary_id, snapshot, SCAN_LIMITS)
 }
 
-/// Everything one pass over an image produces before it is published.
+/// Which runs a full row budget left out, in file offsets of the rows.
+fn row_budget_warning(scan: &ScanRows, max_rows: usize, base: u64) -> String {
+    let code = scan.code_complete_before.map(|at| base + at);
+    match scan.data_complete_before.map(|at| base + at) {
+        Some(data) => {
+            let code = code.map_or_else(String::new, |code| {
+                format!(
+                    ", and so are the runs inside executable regions from file offset {code} on"
+                )
+            });
+            format!(
+                "the {max_rows} rows of the budget were full before every run outside executable \
+                 regions was stored, so those from file offset {data} on are missing{code}"
+            )
+        }
+        None => format!(
+            "the {max_rows} rows of the budget were full, so runs inside executable regions from \
+             file offset {} on are missing; every run outside them, scanned first, is stored",
+            code.unwrap_or(base + scan.limit)
+        ),
+    }
+}
+
+/// Everything one scan of an image produces before it is published.
 struct Scanned {
     layout: Option<Layout>,
     warnings: Vec<String>,
     regions: Vec<StoredRegion>,
-    rows: Vec<Row>,
-    scanned_bytes: u64,
-    budget_limited: bool,
+    scan: ScanRows,
 }
 
 /// Parse the layout and scan the bytes of one image. `Ok(None)` means the
@@ -750,26 +1131,31 @@ fn scan_image(source: &mut Source, limits: ScanLimits) -> Result<Option<Scanned>
     if let Some(layout) = &layout {
         warnings.extend(layout.warnings.iter().take(16).cloned());
     }
-    let resolver = Resolver::new(layout.as_ref(), &mut warnings);
-    let (rows, scanned_bytes, budget_limited) = scan(source, &resolver, limits)?;
-    if budget_limited {
+    let mut resolver = Resolver::new(layout.as_ref(), &mut warnings);
+    let scan = scan(source, &resolver, limits)?;
+    let base = source.base;
+    if scan.bounded_by.contains(&ScanBound::MaxScanBytes) {
         warnings.push(format!(
-            "the scan stopped at its budget of {} rows or {} bytes after {scanned_bytes} of {} \
-             bytes, so later strings are missing",
-            limits.max_rows, limits.max_bytes, source.size
+            "the scan stopped at its budget of {} bytes of {}, so strings from file offset {} \
+             on are missing",
+            limits.max_bytes,
+            source.size,
+            base + scan.limit
         ));
     }
+    if scan.bounded_by.contains(&ScanBound::MaxRows) {
+        warnings.push(row_budget_warning(&scan, limits.max_rows, base));
+    }
+    resolver.mark_complete(&scan);
     Ok(Some(Scanned {
         layout,
         warnings,
         regions: resolver.stored,
-        rows,
-        scanned_bytes,
-        budget_limited,
+        scan,
     }))
 }
 
-fn build_with_limits(
+pub(crate) fn build_with_limits(
     root: &Path,
     binary_id: &str,
     snapshot: &Path,
@@ -795,9 +1181,7 @@ fn build_with_limits(
         layout,
         warnings,
         regions,
-        rows,
-        scanned_bytes: scanned,
-        budget_limited,
+        scan,
     }) = scan_image(&mut source, limits)?
     else {
         return Ok(unsupported(
@@ -806,9 +1190,11 @@ fn build_with_limits(
              containers, materialize a member first.",
         ));
     };
+    let rows = scan.rows;
+    let budget_limited = !scan.bounded_by.is_empty();
     let mut coverage = StringCoverage {
         image_bytes: source.size,
-        scanned_bytes: scanned,
+        scanned_bytes: scan.scanned_bytes,
         strings: rows.len(),
         ascii: 0,
         utf8: 0,
@@ -822,6 +1208,11 @@ fn build_with_limits(
         min_chars: MIN_INDEXED_CHARS,
         max_text_bytes: MAX_TEXT_BYTES,
         budget_limited,
+        data_complete_before_file_offset: scan.data_complete_before.map(|at| source.base + at),
+        executable_complete_before_file_offset: scan
+            .code_complete_before
+            .map(|at| source.base + at),
+        bounded_by: scan.bounded_by,
     };
     for row in &rows {
         *match row.encoding {
@@ -875,58 +1266,91 @@ fn build_with_limits(
     .map(StringBuild::Built)
 }
 
-fn scan(
-    source: &mut Source,
-    resolver: &Resolver,
-    limits: ScanLimits,
-) -> Result<(Vec<Row>, u64, bool)> {
+/// Scan the image in two passes: the bytes outside executable regions in
+/// file order, then the executable regions with the rows that are left.
+/// Runs in code are mostly instruction bytes, so a large code section can
+/// no longer use up the rows before the image's data is reached. The rows
+/// are the ones a single pass in file order finds; only which of them are
+/// kept when the rows run out differs.
+fn scan(source: &mut Source, resolver: &Resolver, limits: ScanLimits) -> Result<ScanRows> {
     let limit = source.size.min(limits.max_bytes);
-    let mut scanner = Scanner::default();
-    let mut rows = Vec::new();
-    let mut buffer = vec![0_u8; 1024 * 1024];
-    let mut offset = 0_u64;
-    let mut budget_limited = source.size > limit;
+    let code = resolver.executable_ranges(limit);
+    let data = gaps(&code, limit);
     let base = source.base;
-    let drain = |found: &mut Vec<Found>, rows: &mut Vec<Row>| {
-        for item in found.drain(..) {
-            if rows.len() == limits.max_rows {
-                return false;
-            }
-            let (region, address, evidence) = resolver.classify(item.offset, item.nul_terminated);
-            rows.push(Row {
-                file_offset: base + item.offset,
-                address,
-                byte_length: u32::try_from(item.byte_length).unwrap_or(u32::MAX),
-                chars: item.chars,
-                region,
-                encoding: item.encoding,
-                nul_terminated: item.nul_terminated,
-                truncated: item.truncated,
-                evidence,
-                text: item.text,
-            });
+    let mut rows = Vec::new();
+    let mut admit = |item: Found| {
+        if rows.len() >= limits.max_rows {
+            return false;
         }
+        let (region, address, evidence) = resolver.classify(item.offset, item.nul_terminated);
+        rows.push(Row {
+            file_offset: base + item.offset,
+            address,
+            byte_length: u32::try_from(item.byte_length).unwrap_or(u32::MAX),
+            chars: item.chars,
+            region,
+            encoding: item.encoding,
+            nul_terminated: item.nul_terminated,
+            truncated: item.truncated,
+            evidence,
+            text: item.text.into_boxed_str(),
+        });
         true
     };
-    'scan: while offset < limit {
-        let want = buffer.len().min((limit - offset) as usize);
-        let read = source.read_into(offset, &mut buffer[..want])?;
-        ensure!(read == want, "image ended during the string scan");
-        for (index, byte) in buffer[..read].iter().enumerate() {
-            scanner.push(offset + index as u64, *byte);
-        }
-        offset += read as u64;
-        if !drain(&mut scanner.found, &mut rows) {
-            budget_limited = true;
-            break 'scan;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut scanned_bytes = 0;
+    let mut before = [None, None];
+    let mut bounded_by = Vec::new();
+    'passes: for (class, ranges) in [&data, &code].into_iter().enumerate() {
+        let mut settled_before = 0;
+        for &range in ranges {
+            let scan = scan_range(
+                source,
+                &mut buffer,
+                range,
+                limit,
+                &mut settled_before,
+                &mut admit,
+            )?;
+            scanned_bytes += scan.scanned;
+            if let Some(missing) = scan.missing_from {
+                lower(&mut before[class], missing);
+            }
+            if scan.full {
+                bounded_by.push(ScanBound::MaxRows);
+                // No later run of the pass, nor of the code pass after the
+                // data pass, has room either.
+                if class == 0
+                    && let Some(&(first, _)) = code.first()
+                {
+                    lower(&mut before[1], first);
+                }
+                break 'passes;
+            }
         }
     }
-    if !budget_limited {
-        scanner.finish();
-        budget_limited |= !drain(&mut scanner.found, &mut rows);
+    if source.size > limit {
+        bounded_by.push(ScanBound::MaxScanBytes);
+        for slot in &mut before {
+            lower(slot, limit);
+        }
     }
-    rows.sort_by_key(Row::key);
-    Ok((rows, offset, budget_limited))
+    drop(admit);
+    // Keys are unique (one narrow run and one UTF-16 run can start at an
+    // offset), so an in-place sort orders the rows as a stable one would,
+    // without a scratch copy of half of them.
+    rows.sort_unstable_by_key(Row::key);
+    let [data_complete_before, code_complete_before] = before;
+    Ok(ScanRows {
+        rows,
+        scanned_bytes,
+        limit,
+        size: source.size,
+        code,
+        data_complete_before,
+        code_complete_before,
+        bounded_by,
+    })
 }
 
 fn publish(root: &Path, mut manifest: Manifest, rows: &[Row]) -> Result<StringIndex> {
@@ -1199,9 +1623,10 @@ impl<'a> Matcher<'a> {
             regions: regions
                 .iter()
                 .map(|region| {
-                    query.section.as_ref().is_some_and(|wanted| {
-                        &region.name == wanted || region.segment.as_ref() == Some(wanted)
-                    })
+                    query
+                        .section
+                        .as_ref()
+                        .is_some_and(|wanted| region.named(wanted))
                 })
                 .collect(),
         }
@@ -1231,7 +1656,7 @@ impl<'a> Matcher<'a> {
             Some(needle) if self.whole && self.query.ignore_case => {
                 row.text.to_lowercase() == *needle
             }
-            Some(needle) if self.whole => row.text == *needle,
+            Some(needle) if self.whole => *row.text == **needle,
             Some(needle) if self.query.ignore_case => row.text.to_lowercase().contains(needle),
             Some(needle) => row.text.contains(needle),
         }
@@ -1340,6 +1765,7 @@ fn page_with(
         }
     }
     let next = offset + strings.len();
+    let section_coverage = section_coverage(query, &manifest.regions, manifest.metadata.status);
     Ok(StringPage {
         status: manifest.metadata.status,
         index: StringIndex {
@@ -1352,6 +1778,7 @@ fn page_with(
         next_offset: (next < total).then_some(next),
         strings,
         stopped,
+        section_coverage,
     })
 }
 
@@ -1531,6 +1958,7 @@ impl LoadedIndex {
             next_offset: (next < total).then_some(next),
             strings,
             stopped,
+            section_coverage: section_coverage(query, &self.regions, self.index.metadata.status),
         })
     }
 }
@@ -2062,7 +2490,7 @@ mod tests {
             nul_terminated: true,
             truncated: false,
             evidence: StringEvidence::UnmappedFileBytes,
-            text: "caf\u{e9} ok".to_owned(),
+            text: "caf\u{e9} ok".into(),
         };
         let mut bytes = Vec::new();
         row.encode(&mut bytes);
@@ -2809,6 +3237,7 @@ mod tests {
             }
             for bytes in damaged {
                 let length = bytes.len() as u64;
+                let single_pass = runs(&scan_bytes(&bytes));
                 let mut source = Source::from_bytes(bytes);
                 // Not being an image, or failing to parse, is fine. A panic,
                 // an out-of-file row, or an unbounded warning list is not.
@@ -2818,16 +3247,371 @@ mod tests {
                 scanned += 1;
                 assert!(result.warnings.len() <= 20, "{:?}", result.warnings);
                 assert!(result.regions.len() <= MAX_STORED_REGIONS);
-                assert_eq!(result.scanned_bytes, length);
-                for row in &result.rows {
+                assert_eq!(result.scan.scanned_bytes, length);
+                for row in &result.scan.rows {
                     assert!(row.file_offset + u64::from(row.byte_length) <= length);
                     assert!(
                         row.region == NO_REGION || (row.region as usize) < result.regions.len()
                     );
                 }
+                // Scanning data first and code second, each range on its
+                // own, finds the runs of one pass over the whole file.
+                assert_eq!(stored_runs(&result.scan.rows), single_pass);
+                assert!(
+                    result
+                        .regions
+                        .iter()
+                        .all(|region| region.rows_complete == Some(true))
+                );
             }
         }
         // Most single-field changes leave a file the scanner still accepts.
         assert!(scanned > 1000, "{scanned}");
+    }
+
+    type RunKey = (u64, u64, Encoding, bool, String);
+
+    fn runs(found: &[Found]) -> Vec<RunKey> {
+        let mut runs: Vec<RunKey> = found
+            .iter()
+            .map(|run| {
+                let text = run.text.clone();
+                (
+                    run.offset,
+                    run.byte_length,
+                    run.encoding,
+                    run.nul_terminated,
+                    text,
+                )
+            })
+            .collect();
+        runs.sort();
+        runs
+    }
+
+    fn stored_runs(rows: &[Row]) -> Vec<RunKey> {
+        let mut runs: Vec<RunKey> = rows
+            .iter()
+            .map(|row| {
+                let length = u64::from(row.byte_length);
+                let text = row.text.to_string();
+                (
+                    row.file_offset,
+                    length,
+                    row.encoding,
+                    row.nul_terminated,
+                    text,
+                )
+            })
+            .collect();
+        runs.sort();
+        runs
+    }
+
+    /// `count` NUL-terminated runs `"{prefix}{n:05}"`, one after another.
+    fn numbered(prefix: &str, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for n in 0..count {
+            bytes.extend_from_slice(format!("{prefix}{n:05}\0").as_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_run_started_in_the_lead_does_not_force_another_scan_to_eof() {
+        let mut source = Source::from_bytes(vec![b'A'; 96]);
+        // A read past the first tail chunk would fail. The long narrow
+        // run is owned by an earlier range. Only a final wide unit can
+        // still start here.
+        source.size = 1 << 20;
+        let limit = source.size;
+        let result = scan_range(
+            &mut source,
+            &mut [0; 32],
+            (32, 64),
+            limit,
+            &mut 0,
+            &mut |_| panic!("foreign row"),
+        )
+        .unwrap();
+        assert_eq!(result.missing_from, None);
+        assert_eq!(result.scanned, 32);
+    }
+
+    #[test]
+    fn a_byte_cutoff_keeps_the_first_partial_range_without_repeating_its_tail() {
+        let mut source = Source::from_bytes(vec![b'A'; 4097]);
+        let mut settled = 0;
+        let first = scan_range(
+            &mut source,
+            &mut [0; 32],
+            (32, 64),
+            4096,
+            &mut settled,
+            &mut |_| panic!("foreign row"),
+        )
+        .unwrap();
+        assert_eq!(first.missing_from, Some(32));
+        // The cutoff is known. The second range must not reread the
+        // remaining thousands of bytes to obtain the same bound.
+        let mut shorter = Source::from_bytes(vec![b'A'; 160]);
+        shorter.size = 4097;
+        let next = scan_range(
+            &mut shorter,
+            &mut [0; 32],
+            (96, 128),
+            4096,
+            &mut settled,
+            &mut |_| panic!("foreign row"),
+        )
+        .unwrap();
+        assert_eq!(next.scanned, 32);
+    }
+
+    #[test]
+    fn missing_section_note_only_describes_the_index() {
+        let query = StringQuery {
+            section: Some(".unindexed".to_owned()),
+            ..Default::default()
+        };
+        let result = section_coverage(&query, &[], StringStatus::Partial).unwrap();
+        assert_eq!(result.status, SectionStatus::NotFound);
+        assert_eq!(
+            result.note,
+            Some("No indexed section or segment has this exact name.")
+        );
+    }
+
+    /// Runs that cross a section boundary in either direction, in both
+    /// encodings, start in the section they start in, as in one pass.
+    #[test]
+    fn runs_across_region_boundaries_match_one_pass() {
+        // .text is 0x200 file bytes at 0x200. Its last bytes start a run
+        // that continues into .rdata, and a UTF-16 run ends .rdata's first
+        // unit after the boundary.
+        let mut text = vec![0xc3_u8; 0x200];
+        text[0x1f8..].copy_from_slice(b"crossesA");
+        let mut rdata = b"ndKeepsGoing\0".to_vec();
+        rdata.extend_from_slice(b"\0\0\0");
+        for unit in "wide in rdata".encode_utf16() {
+            rdata.extend_from_slice(&unit.to_le_bytes());
+        }
+        rdata.extend_from_slice(&[0, 0]);
+        let mut utf16_text = vec![0_u8; 0x200];
+        for (index, unit) in "wide crossing code".encode_utf16().enumerate() {
+            let at = 0x1f0 + 2 * index;
+            if at + 2 <= utf16_text.len() {
+                utf16_text[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        let mut wide_rdata = Vec::new();
+        for unit in "rest of the wide run".encode_utf16() {
+            wide_rdata.extend_from_slice(&unit.to_le_bytes());
+        }
+        wide_rdata.extend_from_slice(&[0, 0]);
+        for bytes in [
+            fixtures::pe64_sections(&text, &rdata),
+            fixtures::pe64_sections(&utf16_text, &wide_rdata),
+            fixtures::elf64(),
+            fixtures::macho64(),
+            fixtures::elf32(),
+        ] {
+            let single_pass = runs(&scan_bytes(&bytes));
+            let mut source = Source::from_bytes(bytes);
+            let scanned = scan_image(&mut source, SCAN_LIMITS).unwrap().unwrap();
+            assert_eq!(stored_runs(&scanned.scan.rows), single_pass);
+        }
+        let scratch = fixtures::Scratch::new("strings-boundary");
+        let (binary_id, index) = built(&scratch.0, &fixtures::pe64_sections(&text, &rdata));
+        let rows = all(&scratch.0, &binary_id, &index.index_id);
+        let crossing = by_text(&rows, "crossesAndKeepsGoing");
+        assert_eq!(crossing.section.as_deref(), Some(".text"));
+        assert_eq!(crossing.evidence, StringEvidence::ExecutableRegion);
+        assert_eq!(index.metadata.status, StringStatus::Complete);
+        assert!(index.metadata.coverage.bounded_by.is_empty());
+    }
+
+    /// Issue #39: the runs of a large code section used to fill the rows in
+    /// file order before the scan reached `.rdata`. Data is scanned first
+    /// now, and code takes the rows that are left.
+    #[test]
+    fn code_runs_give_way_to_data_runs_when_the_rows_run_out() {
+        let scratch = fixtures::Scratch::new("strings-code-gives-way");
+        let root = &scratch.0;
+        let mut text = vec![0xc3];
+        text.extend(numbered("code", 8));
+        let rdata = numbered("data", 3);
+        let bytes = fixtures::pe64_sections(&text, &rdata);
+        let binary_id = import_fixture(root, &bytes);
+        let snapshot = open_snapshot(root, &binary_id).unwrap();
+        let build = |max_rows| {
+            let StringBuild::Built(index) = build_with_limits(
+                root,
+                &binary_id,
+                &snapshot,
+                ScanLimits {
+                    max_rows,
+                    ..SCAN_LIMITS
+                },
+            )
+            .unwrap() else {
+                panic!("fixture should be supported");
+            };
+            index
+        };
+        // Each run is 10 bytes: "code00000\0". .text starts at 0x200 with
+        // `ret`, .rdata at 0x400.
+        let code_run = |n: u64| 0x201 + 10 * n;
+        let data_run = |n: u64| 0x400 + 10 * n;
+        let whole = build(MAX_STRINGS);
+        assert_eq!(whole.metadata.status, StringStatus::Complete);
+        // The section names in the headers, 3 runs of data and 8 of code.
+        assert_eq!(whole.metadata.coverage.strings, 13);
+        assert_eq!(whole.metadata.coverage.executable_region, 8);
+
+        // 2 header runs and 3 data runs, then the first code run.
+        let six = build(6);
+        let coverage = &six.metadata.coverage;
+        assert_eq!(six.metadata.status, StringStatus::Partial);
+        assert!(coverage.budget_limited);
+        assert_eq!(coverage.bounded_by, [ScanBound::MaxRows]);
+        assert_eq!(coverage.strings, 6);
+        assert_eq!(coverage.terminated_read_only_data, 3);
+        assert_eq!(coverage.executable_region, 1);
+        assert_eq!(coverage.data_complete_before_file_offset, None);
+        assert_eq!(
+            coverage.executable_complete_before_file_offset,
+            Some(code_run(1))
+        );
+        assert!(
+            six.metadata
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("inside executable regions")),
+            "{:?}",
+            six.metadata.warnings
+        );
+        let rows = all(root, &binary_id, &six.index_id);
+        assert_eq!(by_text(&rows, "data00002").file_offset, data_run(2));
+        assert_eq!(by_text(&rows, "code00000").file_offset, code_run(0));
+        assert!(rows.iter().all(|row| row.text != "code00001"));
+
+        // A section query says whether the section is whole in the index.
+        let section = |index: &StringIndex, name: &str| {
+            let query = StringQuery {
+                section: Some(name.to_owned()),
+                ..StringQuery::default()
+            };
+            let page = page(root, &binary_id, &index.index_id, &query, 0, 32).unwrap();
+            let loaded = load(root, &binary_id, &index.index_id).unwrap().unwrap();
+            let held = loaded.page(&query, 0, 32).unwrap();
+            assert_eq!(
+                serde_json::to_value(&held.section_coverage).unwrap(),
+                serde_json::to_value(&page.section_coverage).unwrap()
+            );
+            (page.total, page.section_coverage.unwrap())
+        };
+        let (total, rdata_coverage) = section(&six, ".rdata");
+        assert_eq!(total, 3);
+        assert_eq!(rdata_coverage.status, SectionStatus::Complete);
+        assert_eq!((rdata_coverage.regions, rdata_coverage.note), (1, None));
+        let (total, text_coverage) = section(&six, ".text");
+        assert_eq!(total, 1);
+        assert_eq!(text_coverage.status, SectionStatus::Partial);
+        assert!(text_coverage.note.unwrap().contains("search_bytes"));
+        let (total, missing) = section(&six, ".nothere");
+        assert_eq!(total, 0);
+        assert_eq!(missing.status, SectionStatus::NotFound);
+        let (_, whole_text) = section(&whole, ".text");
+        assert_eq!(whole_text.status, SectionStatus::Complete);
+        let unfiltered = page(
+            root,
+            &binary_id,
+            &six.index_id,
+            &StringQuery::default(),
+            0,
+            1,
+        )
+        .unwrap();
+        assert!(unfiltered.section_coverage.is_none());
+
+        // The data runs alone fill 3 rows: the third data run and every
+        // code run are missing.
+        let three = build(3);
+        let coverage = &three.metadata.coverage;
+        assert_eq!(coverage.strings, 3);
+        assert_eq!(coverage.executable_region, 0);
+        assert_eq!(coverage.data_complete_before_file_offset, Some(data_run(1)));
+        assert_eq!(coverage.executable_complete_before_file_offset, Some(0x200));
+        assert_eq!(section(&three, ".rdata").1.status, SectionStatus::Partial);
+        assert_eq!(section(&three, ".text").1.status, SectionStatus::Partial);
+    }
+
+    /// The same at the real row budget: a `.text` with more printable runs
+    /// than the index holds, then one string in `.rdata`.
+    #[test]
+    fn a_string_in_rdata_is_indexed_past_a_code_section_that_fills_the_rows() {
+        let scratch = fixtures::Scratch::new("strings-issue-39");
+        let root = &scratch.0;
+        let mut text = Vec::with_capacity(5 * (MAX_STRINGS + 1000));
+        for _ in 0..MAX_STRINGS + 1000 {
+            text.extend_from_slice(b"aaaa\0");
+        }
+        let bytes = fixtures::pe64_sections(&text, b"remote-debugging-port\0");
+        let rdata_offset = 0x200 + (text.len() as u64).next_multiple_of(0x200);
+        let path = fixtures::write(root, &bytes);
+        let binary_id = crate::store::snapshot_input(&path, root, 16 << 20)
+            .unwrap()
+            .binary_id;
+        let StringBuild::Built(index) = build(root, &binary_id).unwrap() else {
+            panic!("fixture should be supported");
+        };
+        let coverage = &index.metadata.coverage;
+        assert_eq!(index.metadata.profile, "native-strings-v2");
+        assert_eq!(index.metadata.status, StringStatus::Partial);
+        assert_eq!(coverage.strings, MAX_STRINGS);
+        assert_eq!(coverage.terminated_read_only_data, 1);
+        assert_eq!(coverage.data_complete_before_file_offset, None);
+        // Two section names in the headers and the .rdata string were
+        // stored first.
+        assert_eq!(coverage.executable_region, MAX_STRINGS - 3);
+        assert_eq!(
+            coverage.executable_complete_before_file_offset,
+            Some(0x200 + 5 * (MAX_STRINGS as u64 - 3))
+        );
+        let query = |section: Option<&str>| StringQuery {
+            contains: Some("remote-debugging-port".to_owned()),
+            section: section.map(str::to_owned),
+            ..StringQuery::default()
+        };
+        for section in [None, Some(".rdata")] {
+            let found = page(root, &binary_id, &index.index_id, &query(section), 0, 8).unwrap();
+            assert_eq!(found.total, 1);
+            let row = &found.strings[0];
+            assert_eq!(row.file_offset, rdata_offset);
+            assert_eq!(row.section.as_deref(), Some(".rdata"));
+            assert_eq!(row.evidence, StringEvidence::TerminatedReadOnlyData);
+        }
+        let in_rdata = page(
+            root,
+            &binary_id,
+            &index.index_id,
+            &query(Some(".rdata")),
+            0,
+            8,
+        )
+        .unwrap()
+        .section_coverage
+        .unwrap();
+        assert_eq!(in_rdata.status, SectionStatus::Complete);
+        let text_query = StringQuery {
+            section: Some(".text".to_owned()),
+            ..StringQuery::default()
+        };
+        let in_text = page(root, &binary_id, &index.index_id, &text_query, 0, 1)
+            .unwrap()
+            .section_coverage
+            .unwrap();
+        assert_eq!(in_text.status, SectionStatus::Partial);
     }
 }

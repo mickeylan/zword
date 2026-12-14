@@ -224,7 +224,10 @@ pub(super) fn screen(state: &Traversal<'_>, ranges: &[ExecutableRange], budget: 
                     }))
         });
         if !evidence.is_empty() {
-            let unwind = match state.image.macho_unwind_starts_for_inline_data() {
+            let unwind = match state
+                .image
+                .macho_unwind_starts_for_inline_data(state.macho_unwind_rows)
+            {
                 Ok(starts) => starts,
                 Err(_) => {
                     result.read_failed = true;
@@ -328,8 +331,10 @@ fn table_slots_target_executable_words(
                                             &bytes,
                                             target
                                         )
+                                        .with_arm64e_x1(state.image.is_arm64e_x1())
                                         .decode(),
                                         DecodedInstruction::Aarch64(Ok(_), WORD_BYTES)
+                                            | DecodedInstruction::Aarch64Ext(_)
                                     )
                                 }))
                 })

@@ -1,0 +1,107 @@
+{
+ "anchored_total": 0,
+ "annotations": {
+  "applied": true,
+  "note": "Values marked annotation were stated by a user or an agent and saved with the annotate tool; zword neither observed nor inferred them. Pass annotations false for the answer without them.",
+  "revision": 3,
+  "rows_annotated": 0
+ },
+ "binary_id": "fa99ce51da3a4a6f78970656029e3b9f63340c600aab105f155f5a7cff497504",
+ "indexed_total": 1,
+ "inside_run_total": 0,
+ "next": "Pass a functions[].address to decompile for pseudocode, or a functions[].sites[] address to instructions_at for the original bytes and instructions there. For a diagnostic string, inspect functions[].direct_callers and shared_direct_callees when present. The path from a caller to the code producing the condition may require several hops. A broad observed-value search is a fallback when graph links are missing. Pass the string address to xrefs for reference sites. Caller and callee links are inferred from decoded direct transfers and omit indirect calls.",
+ "next_offset": null,
+ "note": "String bytes and offsets are observed. That an instruction addressing a string uses it is inferred from the instruction's encoded operand. references_state none means no instruction encodes an address inside the string: a pointer table or computed address may still reach it. Rows with evidence reference_anchored are text read at an address a reference computes, ended at the next referenced address or a terminator (extent): the start is observed in the instruction, the end is inferred. Rows with evidence inside_run are matches deeper inside a long run than the index's 256-byte prefix: match.offset_in_run and run say where, run.concatenated_blob that several referenced strings are packed in the run without separators (inferred from the references), and functions with via pointer reach the match through pointer_slots, data words equal to its address (observed values; that they are pointers is inferred).",
+ "offset": 0,
+ "query": "usage: ls",
+ "reference_index": {
+  "completeness": {
+   "reasons": [
+    {
+     "reason": "function_index_partial"
+    }
+   ],
+   "state": "incomplete"
+  },
+  "data_reference_model": "AArch64: adr, literal loads, and adrp paired with add or a scaled load within 16 instructions",
+  "decode_limit_reached": false,
+  "function_index_completeness": {
+   "reasons": [
+    {
+     "reason": "warning",
+     "warning": "control flow has unresolved successors"
+    },
+    {
+     "reason": "warning",
+     "warning": "indirect calls have unresolved targets"
+    },
+    {
+     "reason": "warning",
+     "warning": "trap has unresolved successors"
+    },
+    {
+     "reason": "warning",
+     "warning": "undecoded gaps that decode as code were decoded speculatively"
+    },
+    {
+     "bytes": 1204,
+     "reason": "unreached_executable_bytes",
+     "why": "no decoded control flow, symbol or table reaches them: padding, inline data, or code reached only indirectly; functions there are not indexed"
+    }
+   ],
+   "state": "incomplete"
+  },
+  "functions_scanned": 133,
+  "index_id": "251438c095cf44aaa8084026bbfab64128202f47acec9fa176418a511c0534d2",
+  "kind": "quick_decode_scan",
+  "references": 767,
+  "row_limit_reached": false,
+  "status": "partial",
+  "unreadable_functions": 0
+ },
+ "status": "partial",
+ "string_index": {
+  "completeness": {
+   "state": "complete"
+  },
+  "image_bytes": 88672,
+  "index_id": "85bac9d287287145b6a4e13fd5ddd501bd9572e686aac50ffb9a775029f67cb4",
+  "profile": "native-strings-v2",
+  "scanned_bytes": 88672,
+  "status": "complete",
+  "strings": 407
+ },
+ "string_index_id": "85bac9d287287145b6a4e13fd5ddd501bd9572e686aac50ffb9a775029f67cb4",
+ "strings": [
+  {
+   "address": "0x100004e06",
+   "byte_length": 97,
+   "confidence": "high",
+   "encoding": "ascii",
+   "file_offset": 85510,
+   "functions": [
+    {
+     "address": "0x1000042ec",
+     "confidence": "runtime_table",
+     "end": "0x100004318",
+     "evidence": [
+      "macho_function_starts",
+      "direct_call"
+     ],
+     "extent": "next_start",
+     "sites": [
+      "0x100004308"
+     ]
+    }
+   ],
+   "references_state": "found",
+   "references_total": 1,
+   "references_truncated": false,
+   "section": "__cstring",
+   "segment": "__TEXT",
+   "text": "usage: ls [-@ABCFGHILOPRSTUWXabcdefghiklmnopqrstuvwxy1%%,] [--color=when] [-D format] [file ...]\n",
+   "text_truncated": false
+  }
+ ],
+ "total": 1
+}

@@ -19,8 +19,9 @@ python3 generate.py x86_64.thin arm64e.thin x1-universal.macho
 ld64.lld 18 writes `CPU_SUBTYPE_ARM64_ALL` for an arm64e link, so
 `generate.py` gives the thin headers of slices 1 and 2 the subtypes of their
 fat entries. Slice 2 is the arm64e image with only its subtype changed: it
-stands for a slice zword recognizes but does not analyze, not for a real
-arm64e.x1 image, of which none was available. `llvm-lipo-18 -info` lists
+stands for an arm64e.x1 slice whose code is arm64e's, so its rows and
+pseudocode are the arm64e slice's. It is not a real arm64e.x1 image, of
+which none was available when it was built; no real one is committed. `llvm-lipo-18 -info` lists
 the slices as `x86_64 arm64e unknown(16777228,12)`.
 
 SHA-256: `404baf8d95f74b55b2478d1a084a6f862b27d651f8209e09298e6e78152a0bc6`.

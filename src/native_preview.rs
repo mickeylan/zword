@@ -603,52 +603,12 @@ fn analyze_image(
         .take(8)
         .map(|message| message.chars().take(256).collect())
         .collect();
-    let profile = if ir::graph_has_modeled_dit(&graph) {
-        decompile::profile::aarch64_dit()
-    } else {
-        decompile::profile::native()
-    };
     // Read names from the preview's private image, without starting a
     // stored symbol scan or materializing an analysis artifact.
     let callees =
         callees.get_or_insert_with(|| decompile::callees::CalleeNames::build(image, None));
     let render = |callees: &decompile::callees::CalleeNames| {
-        let profile = decompile::profile::with_macho_arc(profile, &graph, callees);
-        let profile = decompile::profile::with_preview_aarch64_aes(profile, &graph, callees);
-        let profile = decompile::profile::with_x86_vex_extract(profile, &graph);
-        let profile = decompile::profile::with_x86_packed_convert(profile, &graph);
-        let profile = decompile::profile::with_pe_catch_continuation(profile, &graph);
-        let profile = decompile::profile::with_x86_float_values(profile, &graph);
-        let profile = decompile::profile::with_x86_carried_load(profile, &graph);
-        let profile = decompile::profile::with_i386_abi(profile, &graph);
-        let profile = decompile::profile::with_x86_guard_dispatch(profile, &graph);
-        let profile = decompile::profile::with_explicit_call_arguments(profile);
-        let profile = decompile::profile::with_aarch64_signed_add_for_graph(profile, &graph);
-        let profile = decompile::profile::with_precise_noreturn_for_graph(profile, &graph);
-        let profile = decompile::profile::with_library_types(profile);
-        let profile = decompile::profile::with_readable_text(profile);
-        let profile = decompile::profile::with_inferred_types(profile);
-        let profile = decompile::profile::with_readable_structure(profile);
-        let profile = decompile::profile::with_readable_declarations(profile);
-        let profile = decompile::profile::with_named_types(profile);
-        let profile = decompile::profile::with_exact_casts(profile);
-        let profile = decompile::profile::with_struct_types(profile);
-        let profile = decompile::profile::with_propagated_types(profile);
-        let profile = decompile::profile::with_callee_types(profile);
-        let profile = decompile::profile::with_array_types(profile);
-        let profile = decompile::profile::with_cast_types(profile);
-        let profile = decompile::profile::with_names(profile);
-        let profile = decompile::profile::with_return_types(profile);
-        let profile = decompile::profile::with_use_types(profile);
-        let profile = decompile::profile::with_mba_add(profile);
-        let profile = decompile::profile::with_pair_results(profile);
-        let profile = decompile::profile::with_valid_c(profile);
-        let profile = decompile::profile::with_source_structure(profile);
-        let profile = decompile::profile::with_source_returns(profile);
-        let profile = decompile::profile::with_unoptimized_switches(profile);
-        let profile = decompile::profile::with_mba_carry_add(profile);
-        let profile = decompile::profile::with_loads_read_once(profile);
-        let context = decompile::pipeline::Context::for_profile(profile);
+        let context = decompile::pipeline::Context::current();
         decompile::pipeline::run_with(&graph, &context, callees)
     };
     let output = if preview.storage == "transient" && preview.selection.is_none() {
@@ -1283,6 +1243,64 @@ mod tests {
                 .sum::<usize>(),
             128
         );
+    }
+
+    #[test]
+    fn native_preview_matches_current_for_a_system_v_double_result() -> Result<()> {
+        let mut bytes = crate::strings::fixtures::elf64();
+        // cvtsi2sd xmm0, edi; ret
+        bytes[0x100..0x105].copy_from_slice(&[0xf2, 0x0f, 0x2a, 0xc7, 0xc3]);
+        let entry = 0x400100;
+        let limits = PreviewLimits::default();
+        let mut preview = new_preview(
+            "a".repeat(64),
+            bytes.len() as u64,
+            "transient",
+            Some(entry),
+            limits,
+        );
+        let image = Image::open_snapshot_bytes(Path::new("double.elf"), bytes.into())?;
+        let mut callees = None;
+        analyze_image(
+            &image,
+            limits,
+            EvidenceBudget::single(),
+            &mut callees,
+            &mut preview,
+        )?;
+        let graph = analysis::analyze_function(
+            &image,
+            entry,
+            Limits {
+                max_instructions: limits.max_instructions,
+                max_blocks: 64,
+            },
+        )?;
+        let current = decompile::pipeline::run_with(
+            &graph,
+            &decompile::pipeline::Context::current(),
+            callees.as_ref().unwrap(),
+        )
+        .decompilation;
+        assert!(
+            current.text().contains("return /*double*/"),
+            "{}",
+            current.text()
+        );
+        assert_eq!(
+            preview
+                .lines
+                .iter()
+                .map(|line| &line.line.text)
+                .collect::<Vec<_>>(),
+            current
+                .lines
+                .iter()
+                .map(|line| &line.text)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(preview.decompilation_status, Some(current.status));
+        Ok(())
     }
 
     #[test]

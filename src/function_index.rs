@@ -206,8 +206,10 @@ pub mod evidence {
     /// An ARM32 `LDR PC, [PC, #imm]` in decoded code loads the entry from
     /// its literal (v134 discovery of an ARM32 ELF). Inferred.
     pub const LITERAL_BRANCH: u32 = 1 << 23;
+    /// An ARM32 load of a pooled pointer in a raw firmware sweep. Inferred.
+    pub const ARM32_LITERAL_POOL: u32 = 1 << 24;
 
-    pub(super) const NAMES: [(u32, &str); 24] = [
+    pub(super) const NAMES: [(u32, &str); 25] = [
         (IMAGE_ENTRY, "image_entry"),
         (UNWIND_TABLE, "unwind_table"),
         (SYMBOL, "symbol"),
@@ -232,6 +234,7 @@ pub mod evidence {
         (SWIFT_METADATA, "swift_metadata"),
         (USER_DEFINITION, "user_definition"),
         (LITERAL_BRANCH, "arm32_literal_branch"),
+        (ARM32_LITERAL_POOL, "arm32_literal_pool"),
     ];
 }
 
@@ -503,6 +506,19 @@ pub struct NameQuery {
 impl FunctionIndex {
     pub fn index_id(&self) -> &str {
         &self.loaded.id
+    }
+
+    /// Whether the old ARM32 discovery that understands tail jumps built
+    /// this index with its standard limits and only image-derived seeds.
+    pub(crate) fn is_arm32_tail_evidence_index(&self) -> bool {
+        self.header.format == "elf"
+            && self.header.architecture == "arm"
+            && matches!(
+                self.header.profile.as_str(),
+                ARM32_ELF_FUNCTION_INDEX_PROFILE | ARM32_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE
+            )
+            && self.header.discovery_limits == DISCOVERY_LIMITS
+            && self.header.user_definitions.is_none()
     }
 
     /// Whether this index was built before profile v15 for an ELF image
@@ -1207,6 +1223,7 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             CandidateEvidence::CodeReference { .. } => bits |= evidence::CODE_REFERENCE,
             CandidateEvidence::TailJump { .. } => bits |= evidence::TAIL_JUMP,
             CandidateEvidence::LiteralBranch { .. } => bits |= evidence::LITERAL_BRANCH,
+            CandidateEvidence::Arm32LiteralPool { .. } => bits |= evidence::ARM32_LITERAL_POOL,
             CandidateEvidence::MachoObjcTailStub { .. } => {
                 bits |= evidence::TAIL_JUMP | evidence::IMPORT_THUNK;
             }

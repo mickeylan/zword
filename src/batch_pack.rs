@@ -1948,15 +1948,16 @@ fn list(directory: &Path, fresh: bool) -> Result<Arc<Listing>> {
 }
 
 /// The addresses each container this process has loaded or published
-/// holds, sorted, by path: a container's name is the digest of its index,
-/// so what a name holds never changes. [`find`] passes over a container
-/// whose range covers an address it does not hold without opening it. A
-/// sweep that publishes rows out of address order writes containers whose
-/// ranges cover much of the binary; without this, each later candidate's
-/// lookup of its cached graph and text would open, verify and keep the
-/// index of every one of them.
+/// holds, sorted, by the digest its name carries: a container's name is the
+/// digest of its index, so what a name holds never changes. [`find`] passes
+/// over a container whose range covers an address it does not hold without
+/// opening it. A sweep that publishes rows out of address order writes
+/// containers whose ranges cover much of the binary; without this, each
+/// later candidate's lookup of its cached graph and text would open, verify
+/// and keep the index of every one of them. Keyed by the digest, the check
+/// of each such container is one lookup, under one lock for all of them.
 struct HeldAddresses {
-    by_path: std::collections::HashMap<PathBuf, Arc<[u64]>>,
+    by_digest: std::collections::HashMap<[u8; 32], Arc<[u64]>>,
     addresses: usize,
 }
 
@@ -1968,18 +1969,30 @@ fn held_addresses() -> &'static Mutex<HeldAddresses> {
     static HELD: std::sync::OnceLock<Mutex<HeldAddresses>> = std::sync::OnceLock::new();
     HELD.get_or_init(|| {
         Mutex::new(HeldAddresses {
-            by_path: std::collections::HashMap::new(),
+            by_digest: std::collections::HashMap::new(),
             addresses: 0,
         })
     })
 }
 
-/// Whether the container at `path` holds an entry at `address`, when this
-/// process has loaded its index.
-fn holds(path: &Path, address: u64) -> Option<bool> {
-    let held = held_addresses().lock().ok()?;
-    let addresses = held.by_path.get(path)?;
-    Some(addresses.binary_search(&address).is_ok())
+/// The containers of `containers` (a listing, by first address) whose range
+/// covers `address` and that may hold an entry there: all but those whose
+/// index this process has loaded or written and found without it.
+fn covering<'a>(containers: &'a [ContainerName], address: u64) -> Vec<&'a ContainerName> {
+    let covering = containers
+        .iter()
+        .take_while(|name| name.first <= address)
+        .filter(|name| name.last >= address);
+    match held_addresses().lock() {
+        Ok(held) => covering
+            .filter(|name| {
+                held.by_digest
+                    .get(&name.digest)
+                    .is_none_or(|addresses| addresses.binary_search(&address).is_ok())
+            })
+            .collect(),
+        Err(_) => covering.collect(),
+    }
 }
 
 fn remember_addresses(index: &ContainerIndex) {
@@ -1992,10 +2005,17 @@ fn remember_addresses(index: &ContainerIndex) {
 /// Remember the addresses the container at `path` holds: those of its
 /// loaded index, or of the entries this process wrote into it.
 fn remember_held(path: &Path, mut addresses: Vec<u64>) {
+    let Some(name) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(ContainerName::parse)
+    else {
+        return;
+    };
     let Ok(mut held) = held_addresses().lock() else {
         return;
     };
-    if held.by_path.contains_key(path) {
+    if held.by_digest.contains_key(&name.digest) {
         return;
     }
     addresses.sort_unstable();
@@ -2004,7 +2024,7 @@ fn remember_held(path: &Path, mut addresses: Vec<u64>) {
         return;
     }
     held.addresses += addresses.len();
-    held.by_path.insert(path.to_owned(), addresses.into());
+    held.by_digest.insert(name.digest, addresses.into());
 }
 
 fn index(path: PathBuf) -> Result<Arc<ContainerIndex>> {
@@ -2555,19 +2575,10 @@ pub(crate) fn find(
     loop {
         let mut found = Vec::new();
         let mut damaged = None;
-        for name in &listing.containers {
-            if name.first > address {
-                break;
-            }
-            if name.last < address {
-                continue;
-            }
+        // A container this process has read whose entries hold other
+        // addresses holds nothing for this one.
+        for name in covering(&listing.containers, address) {
             let path = directory.join(&name.file_name);
-            // A container this process has read whose entries hold another
-            // address: it holds nothing for this one.
-            if holds(&path, address) == Some(false) {
-                continue;
-            }
             let index = match index(path) {
                 Ok(index) => index,
                 Err(error) => {

@@ -14,7 +14,7 @@ use crate::decompile::calls::{CalleeSource, NoCallees};
 use crate::decompile::hir::{Function, IssueKind};
 use crate::decompile::pipeline::{GraphSideInfo, Output, SsaDocument, native};
 use crate::decompile::profile::{self, SemanticProfile};
-use crate::decompile::return_uses::CallerIndex;
+use crate::decompile::return_uses::{CallerIndex, UnreadResult};
 use crate::decompile::ssa_build::BuildOptions;
 use crate::ir::lift_function_for_schema;
 
@@ -104,10 +104,13 @@ struct Callers {
 }
 
 impl CalleeSource for Callers {
-    fn second_result(&self, address: u64) -> Option<Arc<SecondResult>> {
-        (address == ENTRY)
-            .then(|| self.second.clone().map(Arc::new))
-            .flatten()
+    fn second_result(&self, address: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
+        visible_second_result(
+            (address == ENTRY)
+                .then(|| self.second.clone().map(Arc::new))
+                .flatten(),
+            view,
+        )
     }
 }
 
@@ -216,6 +219,195 @@ fn sysv_mkpair() -> FunctionGraph {
     ])
 }
 
+/// h returns g's result, g returns the result of the function at ENTRY
+/// (optionally replacing its low half).
+/// The one local caller of h ignores its result. Only h is exported.
+struct Forwarders {
+    index: CallerIndex,
+    exported: bool,
+}
+
+impl Forwarders {
+    fn new(graph: &FunctionGraph, replace_low_half: bool) -> Self {
+        Self::with_reader(graph, replace_low_half, false)
+    }
+
+    fn with_reader(graph: &FunctionGraph, replace_low_half: bool, read_g: bool) -> Self {
+        let mut code: Vec<u8> = graph.blocks[0]
+            .instructions
+            .iter()
+            .flat_map(|insn| insn.bytes.as_slice())
+            .copied()
+            .collect();
+        let mut functions = vec![(ENTRY, ENTRY + code.len() as u64)];
+        for offset in [0x20, 0x40, 0x60] {
+            code.resize(offset, 0xcc);
+            code.extend_from_slice(&[0xe8, 0xdb, 0xff, 0xff, 0xff]); // call .-0x20
+            if offset == 0x60 || (offset == 0x20 && replace_low_half) {
+                code.extend_from_slice(&[0x31, 0xc0]); // xor eax, eax
+            }
+            code.push(0xc3);
+            functions.push((ENTRY + offset as u64, ENTRY + code.len() as u64));
+        }
+        if read_g {
+            code.resize(0x80, 0xcc);
+            // call g; mov rcx, rdx; ret
+            code.extend_from_slice(&[0xe8, 0x9b, 0xff, 0xff, 0xff, 0x48, 0x89, 0xd1, 0xc3]);
+            functions.push((ENTRY + 0x80, ENTRY + code.len() as u64));
+        }
+        let mut index = CallerIndex::scan(vec![(ENTRY, code)], &[], None, 0);
+        index.set_functions(functions);
+        assert_eq!(index.unread_result(ENTRY).is_some(), replace_low_half);
+        assert!(index.unread_result_handed_on(ENTRY).is_some());
+        Self {
+            index,
+            exported: true,
+        }
+    }
+}
+
+impl CalleeSource for Forwarders {
+    fn unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        self.index.unread_result(entry).map(Arc::new)
+    }
+
+    fn unread_result_handed_on(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        self.index.unread_result_handed_on(entry).map(Arc::new)
+    }
+
+    fn second_result(&self, entry: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
+        visible_second_result(self.index.second_result(entry).map(Arc::new), view)
+    }
+
+    fn exported_entry(&self, entry: u64) -> bool {
+        self.exported && entry == ENTRY + 0x40
+    }
+}
+
+#[test]
+fn exported_forwarder_keeps_rax_through_two_returns() {
+    let graph = sysv(&[&[0xb8, 42, 0, 0, 0], X86_RET]);
+    let callers = Forwarders::new(&graph, false);
+    let old = run_with(&graph, profile::before_call_boundaries(), &callers);
+    assert!(old.signature().starts_with("void "), "{}", old.text());
+    assert!(
+        old.text().contains("whose callers do (0x104a8)"),
+        "{}",
+        old.text()
+    );
+    let run = decompile(&graph, &callers);
+    assert_eq!(run.text(), decompile(&graph, &NoCallees).text());
+}
+
+#[test]
+fn exported_forwarder_keeps_the_possible_rdx_half() {
+    let graph = sysv_mkpair();
+    let run = decompile(&graph, &Forwarders::new(&graph, false));
+    assert_eq!(run.status(), DecompilationStatus::Partial, "{}", run.text());
+    assert_eq!(
+        run.pair_issues(),
+        [(IssueKind::SecondResultInRdx, ENTRY + 10)]
+    );
+    assert_eq!(run.text(), decompile(&graph, &NoCallees).text());
+}
+
+#[test]
+fn exported_forwarder_keeps_rdx_when_g_replaces_rax() {
+    let graph = sysv_mkpair();
+    let callers = Forwarders::new(&graph, true);
+    assert!(callers.unread_result(ENTRY).unwrap().handed_on.is_empty());
+    assert!(
+        callers
+            .second_result(ENTRY, SecondResultView::default())
+            .is_none()
+    );
+    assert_eq!(
+        callers.index.second_result(ENTRY),
+        Some(SecondResult::Forwarded {
+            callers: vec![ENTRY + 0x20]
+        })
+    );
+    let run = decompile(&graph, &callers);
+    assert_eq!(run.status(), DecompilationStatus::Partial, "{}", run.text());
+    assert_eq!(
+        run.pair_issues(),
+        [(IssueKind::SecondResultInRdx, ENTRY + 10)]
+    );
+    assert_eq!(run.text(), decompile(&graph, &NoCallees).text());
+}
+
+#[test]
+fn exported_forwarder_keeps_rdx_when_another_caller_reads_it() {
+    let graph = sysv_mkpair();
+    let callers = Forwarders::with_reader(&graph, true, true);
+    assert_eq!(
+        callers.index.second_result(ENTRY + 0x20),
+        Some(SecondResult::Read { call: ENTRY + 0x80 })
+    );
+    let run = decompile(&graph, &callers);
+    assert_eq!(run.status(), DecompilationStatus::Partial, "{}", run.text());
+    assert_eq!(run.text(), decompile(&graph, &NoCallees).text());
+}
+
+#[test]
+fn exported_forwarder_keeps_rdx_with_plt_export_names() {
+    use crate::decompile::elf_plt_exports::ElfPltExports;
+    use crate::decompile::pipeline::{Context, run_with};
+    let mut graph = sysv_mkpair();
+    let context = Context::for_profile(profile::current());
+    let expected = run_with(&graph, &context, &NoCallees).decompilation.text();
+    assert!(expected.contains("may be the second half"), "{expected}");
+    // The PLT naming wrapper must still consult the image's RDX evidence.
+    graph.warnings.push(
+        "plt export: stub 0x1050 jumps through slot 0x4000, bound to the symbol other, \
+         which this image defines at 0x2000"
+            .to_owned(),
+    );
+    for read_g in [false, true] {
+        let callers = Forwarders::with_reader(&graph, true, read_g);
+        let wrapped = ElfPltExports::for_graph(&graph, &callers).expect("PLT naming wrapper");
+        assert!(
+            wrapped
+                .second_result(ENTRY, SecondResultView::default())
+                .is_none()
+        );
+        assert_eq!(
+            run_with(&graph, &context, &callers).decompilation.text(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn exported_forwarder_keeps_xmm0_through_two_returns() {
+    // cvtsi2sd xmm0, edi; ret
+    let graph = sysv(&[&[0xf2, 0x0f, 0x2a, 0xc7], X86_RET]);
+    for replace_low_half in [false, true] {
+        let run = decompile(&graph, &Forwarders::new(&graph, replace_low_half));
+        assert!(run.text().contains("return /*double*/"), "{}", run.text());
+        assert_eq!(run.text(), decompile(&graph, &NoCallees).text());
+    }
+}
+
+#[test]
+fn a_private_forwarder_does_not_make_an_ignored_pair_a_result() {
+    let graph = sysv_mkpair();
+    for replace_low_half in [false, true] {
+        let mut callers = Forwarders::new(&graph, replace_low_half);
+        callers.exported = false;
+        let old = run_with(&graph, profile::before_call_boundaries(), &callers);
+        assert!(old.signature().starts_with("void "), "{}", old.text());
+        let run = decompile(&graph, &callers);
+        assert_eq!(
+            run.status(),
+            DecompilationStatus::Complete,
+            "{}",
+            run.text()
+        );
+        assert_eq!(run.text(), old.text());
+    }
+}
+
 /// The same for AArch64: add x8, x0, x0, lsl #1; eor x1, x1, x0;
 /// mov x0, x8; ret.
 fn aapcs_mkpair() -> FunctionGraph {
@@ -225,6 +417,17 @@ fn aapcs_mkpair() -> FunctionGraph {
 #[test]
 fn a_pair_a_caller_reads_is_shown_whole_on_system_v() {
     let run = decompile(&sysv_mkpair(), &read_by_a_caller());
+    let signature_line = run
+        .output
+        .decompilation
+        .lines
+        .iter()
+        .find(|line| line.text.starts_with("uint128_t "))
+        .unwrap();
+    let ty = &signature_line.tokens[0];
+    assert_eq!(ty.start, 0);
+    assert_eq!(ty.len as usize, "uint128_t".len());
+    assert_eq!(ty.basis, crate::decompile::origin::Basis::Assumed);
     let text = run.text();
     assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
     assert_eq!(run.pair_issues(), [], "{text}");
@@ -477,12 +680,20 @@ fn an_aarch64_caller_that_reads_x1_is_evidence() {
         index.second_result(0x10488),
         Some(SecondResult::Read { call: 0x10474 })
     );
-    // A caller that writes X1 first says nothing: mov x1, #0 after the bl.
+    // A caller that writes X1 first reads nothing: mov x1, #0 after the
+    // bl. With no other way in, every caller overwrites it, which only
+    // semantic profile bit 72 reads.
     let mut words = words;
     words[3] = 0xd280_0001;
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let index = A64Callers::scan(vec![(0x1046c, bytes)]);
-    assert_eq!(index.second_result(0x10488), None);
+    assert_eq!(
+        index.second_result(0x10488),
+        Some(SecondResult::Overwritten {
+            calls: vec![0x10474],
+            jumps: Vec::new(),
+        })
+    );
 }
 
 /// The index reads its code in pieces and keeps only its answers: a call,
@@ -829,4 +1040,444 @@ fn the_note_on_a_second_value_is_one_comment() {
         "{text}"
     );
     assert!(note.contains("0x5000"), "{text}");
+}
+
+/// `mkpair` in a Mach-O image.
+fn macho_mkpair() -> FunctionGraph {
+    let mut graph = aapcs_mkpair();
+    graph.format = "macho".to_owned();
+    graph
+}
+
+/// A caller in the image reads X1 only past the branches after its call.
+fn read_past_a_branch() -> Callers {
+    Callers {
+        second: Some(SecondResult::ReadPastBranch { call: 0x10474 }),
+    }
+}
+
+/// Under semantic profile bit 67, which a Mach-O arm64 graph that writes X1
+/// selects, a caller's read of X1 past its branches is evidence of the pair
+/// where every return holds an X1 the function wrote; below it, the read is
+/// no evidence and the value left in X1 is reported as before.
+#[test]
+fn a_read_of_x1_past_a_branch_is_evidence_under_bit_67() {
+    let graph = macho_mkpair();
+    assert!(profile::for_graph(profile::current(), &graph).has_x1_past_branches());
+    assert!(!profile::for_graph(profile::current(), &aapcs_mkpair()).has_x1_past_branches());
+    // A graph that only reads X1 keeps the profile below the bit.
+    let reads_only = self::graph(
+        "macho",
+        "aarch64",
+        &[
+            0x8b01_0000u32.to_le_bytes().to_vec(), // add x0, x0, x1
+            0xd63f_0020u32.to_le_bytes().to_vec(), // blr x1
+            0xd65f_03c0u32.to_le_bytes().to_vec(), // ret
+        ],
+    );
+    assert!(!profile::for_graph(profile::current(), &reads_only).has_x1_past_branches());
+    let run = decompile(&graph, &read_past_a_branch());
+    let text = run.text();
+    assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
+    assert_eq!(run.pair_issues(), [], "{text}");
+    assert!(run.signature().starts_with("uint128_t "), "{text}");
+    let below = profile::without_x1_past_branches(profile::current());
+    let before = run_with(&graph, below, &read_past_a_branch());
+    let text = before.text();
+    assert_eq!(before.status(), DecompilationStatus::Partial, "{text}");
+    assert_eq!(
+        before.pair_issues(),
+        [(IssueKind::SecondResultInX1, ENTRY + 12)],
+        "{text}"
+    );
+    assert!(before.signature().starts_with("uint64_t "), "{text}");
+}
+
+#[test]
+fn every_return_written_needs_a_write_after_the_last_call_on_every_path() {
+    use crate::decompile::ssa_build::tests::{
+        block, branch, call, compare, constant, function, read, write,
+    };
+    let ret = || Effect::Return { stack_pop_bytes: 0 };
+    let two_returns = |other: Vec<Effect>| {
+        function(vec![
+            block(
+                0,
+                &[2, 8],
+                vec![compare(read("x0"), constant(0)), branch(8, Some("ne"))],
+            ),
+            block(2, &[], vec![write("x1", constant(7)), ret()]),
+            block(8, &[], other),
+        ])
+    };
+    let both = two_returns(vec![write("x1", constant(1)), ret()]);
+    assert!(every_return_written(&both, PairConvention::Aapcs64));
+    let one = two_returns(vec![ret()]);
+    assert!(!every_return_written(&one, PairConvention::Aapcs64));
+    let clobbered = two_returns(vec![
+        write("x1", constant(1)),
+        call(CallConvention::Aapcs64, Some(0xa)),
+        ret(),
+    ]);
+    assert!(!every_return_written(&clobbered, PairConvention::Aapcs64));
+    // A write before the branch reaches both returns.
+    let before = function(vec![
+        block(
+            0,
+            &[2, 8],
+            vec![write("x1", constant(1)), branch(8, Some("ne"))],
+        ),
+        block(2, &[], vec![ret()]),
+        block(8, &[], vec![ret()]),
+    ]);
+    assert!(every_return_written(&before, PairConvention::Aapcs64));
+    // A loop back to the entry carries no write in.
+    let looped = function(vec![
+        block(0, &[4], vec![branch(4, None)]),
+        block(4, &[0, 8], vec![branch(0, Some("ne"))]),
+        block(8, &[], vec![ret()]),
+    ]);
+    assert!(!every_return_written(&looped, PairConvention::Aapcs64));
+    // No return, no proof.
+    let none = function(vec![block(0, &[], vec![write("x1", constant(1))])]);
+    assert!(!every_return_written(&none, PairConvention::Aapcs64));
+}
+
+/// The caller of `an_aarch64_caller_that_reads_x1_is_evidence` with a
+/// `cbz x0` between its call and its read of X1.
+#[test]
+fn an_aarch64_caller_that_reads_x1_past_a_branch_is_weaker_evidence() {
+    let words: [u32; 12] = [
+        0xa9bf_7bfd, // 1046c: stp x29, x30, [sp, #-0x10]!
+        0x9100_03fd, // mov x29, sp
+        0x9400_0005, // 10474: bl 0x10488
+        0xb400_0040, // cbz x0, 0x10480
+        0x8b01_0828, // 1047c: add x8, x1, x1, lsl #2
+        0xa8c1_7bfd, // 10480: ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ret
+        0x8b00_0408, // 10488: add x8, x0, x0, lsl #1
+        0xca00_0021, // eor x1, x1, x0
+        0xaa08_03e0, // mov x0, x8
+        0xd65f_03c0, // ret
+        0xd503_201f, // nop
+    ];
+    let scan = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        A64Callers::scan(vec![(0x1046c, bytes)])
+    };
+    assert_eq!(
+        scan(&words).second_result(0x10488),
+        Some(SecondResult::ReadPastBranch { call: 0x10474 })
+    );
+    // A write of X1 before the branch reads nothing: every caller
+    // overwrites it (bit 72).
+    let mut written = words;
+    written[3] = 0xd280_0001; // mov x1, #0
+    assert_eq!(
+        scan(&written).second_result(0x10488),
+        Some(SecondResult::Overwritten {
+            calls: vec![0x10474],
+            jumps: Vec::new(),
+        })
+    );
+    // A straight read is the stronger evidence.
+    let mut straight = words;
+    straight[3] = 0x8b01_0828;
+    assert_eq!(
+        scan(&straight).second_result(0x10488),
+        Some(SecondResult::Read { call: 0x10474 })
+    );
+}
+
+#[test]
+fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
+    let past = Some(Arc::new(SecondResult::ReadPastBranch { call: 0x10474 }));
+    let view = |past_branches, extensions| SecondResultView {
+        call_boundaries: false,
+        past_branches,
+        extensions,
+        call_reads: false,
+    };
+    assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
+    assert_eq!(visible_second_result(past.clone(), view(true, false)), past);
+    let read = Some(Arc::new(SecondResult::Read { call: 0x10474 }));
+    assert_eq!(
+        visible_second_result(read.clone(), view(false, false)),
+        read
+    );
+    // A read through an instruction only the extension decoder classifies
+    // is seen only under bit 69.
+    let extension = Some(Arc::new(SecondResult::ReadThroughExtension {
+        call: 0x10474,
+        past_branch: false,
+    }));
+    assert_eq!(
+        visible_second_result(extension.clone(), view(true, false)),
+        None
+    );
+    assert_eq!(
+        visible_second_result(extension.clone(), view(false, true)),
+        extension
+    );
+}
+
+/// A caller that reads X1 with `addpt` (FEAT_CPA), which the vendored
+/// decoder rejects, is evidence only as a read through the extension
+/// decoder (semantic profile bit 69); one that writes X1 with it says
+/// nothing.
+#[test]
+fn an_aarch64_caller_that_reads_x1_with_addpt_is_evidence_through_the_extension_decoder() {
+    let words: [u32; 10] = [
+        0xa9bf_7bfd, // 1046c: stp x29, x30, [sp, #-0x10]!
+        0x9100_03fd, // mov x29, sp
+        0x9400_0004, // 10474: bl 0x10484
+        0x9a01_2000, // addpt x0, x0, x1
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ret
+        0x8b00_0408, // 10484: add x8, x0, x0, lsl #1
+        0xca00_0021, // eor x1, x1, x0
+        0xaa08_03e0, // mov x0, x8
+        0xd65f_03c0, // ret
+    ];
+    assert!(crate::aarch64::decode(&words[3].to_le_bytes()).is_err());
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let index = A64Callers::scan(vec![(0x1046c, bytes)]);
+    assert_eq!(
+        index.second_result(0x10484),
+        Some(SecondResult::ReadThroughExtension {
+            call: 0x10474,
+            past_branch: false,
+        })
+    );
+    // addpt x1, x0, x2 writes X1 before anything reads it (bit 72).
+    let mut written = words;
+    written[3] = 0x9a02_2001;
+    let bytes: Vec<u8> = written.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let index = A64Callers::scan(vec![(0x1046c, bytes)]);
+    assert_eq!(
+        index.second_result(0x10484),
+        Some(SecondResult::Overwritten {
+            calls: vec![0x10474],
+            jumps: Vec::new(),
+        })
+    );
+    // maddpt x8, x9, x1, x7 reads it; subpt sp, sp, xzr names neither.
+    let ext = |word: u32| crate::aarch64_ext::decode(word).map(|ext| extension_x1_access(&ext));
+    assert_eq!(ext(0x9b61_1d28), Some(Access::Read));
+    assert_eq!(ext(0xda1f_37ff), Some(Access::None));
+}
+
+/// The caller of `an_aarch64_caller_that_reads_x1_is_evidence` with words
+/// at 0x10478 (after its call) and 0x1047c, and the callee from 0x10490.
+fn reaching_caller(after: [u32; 2]) -> Vec<u8> {
+    let words: [u32; 13] = [
+        0xa9bf_7bfd, // 1046c: stp x29, x30, [sp, #-0x10]!
+        0x9100_03fd, // mov x29, sp
+        0x9400_0007, // 10474: bl 0x10490
+        after[0],    // 10478
+        after[1],    // 1047c
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ret
+        0xd503_201f, // nop
+        0xd503_201f, // 1048c: nop
+        0x8b00_0408, // 10490: add x8, x0, x0, lsl #1
+        0xca00_0021, // eor x1, x1, x0
+        0xaa08_03e0, // mov x0, x8
+        0xd65f_03c0, // ret
+    ];
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// Under semantic profile bit 72 the index also answers for a callee none
+/// of whose calls reads X1: where the straight code after a call reaches a
+/// direct call with X1 untouched, that call and its callee
+/// (`CallReaches`); where every call writes X1 first and no `adr` names
+/// the entry and no `adrp` its page, the calls and the other branches to
+/// it (`Overwritten`).
+#[test]
+fn an_aarch64_index_answers_reached_calls_and_overwrites() {
+    let scan = |bytes: Vec<u8>| A64Callers::scan(vec![(0x1046c, bytes)]);
+    // mov x0, #1; bl 0x10488: X1 untouched up to the call of 0x10488.
+    let index = scan(reaching_caller([0xd280_0020, 0x9400_0003]));
+    assert_eq!(
+        index.second_result(0x10490),
+        Some(SecondResult::CallReaches {
+            calls: vec![(0x10474, 0x10488)],
+        })
+    );
+    // mov x1, #0 first: overwritten.
+    let index = scan(reaching_caller([0xd280_0001, 0x9400_0003]));
+    assert_eq!(
+        index.second_result(0x10490),
+        Some(SecondResult::Overwritten {
+            calls: vec![0x10474],
+            jumps: Vec::new(),
+        })
+    );
+    // adr x2, 0x10490 names the entry: no answer.
+    let adr = 0x1000_0000 | (0x14 >> 2) << 5 | 2;
+    let index = scan(reaching_caller([0xd280_0001, adr]));
+    assert_eq!(index.second_result(0x10490), None);
+    // adrp x2 of its page: no answer.
+    let index = scan(reaching_caller([0xd280_0001, 0x9000_0002]));
+    assert_eq!(index.second_result(0x10490), None);
+    // A branch to the entry is listed as one of its jumps: b 0x10490 at
+    // 0x1047c, after the write.
+    let index = scan(reaching_caller([0xd280_0001, 0x1400_0005]));
+    assert_eq!(
+        index.second_result(0x10490),
+        Some(SecondResult::Overwritten {
+            calls: vec![0x10474],
+            jumps: vec![0x1047c],
+        })
+    );
+    // An instruction that reads X1, or a transfer of control, first: no
+    // answer (cbz x0 at 0x10478).
+    let index = scan(reaching_caller([0xb400_0040, 0xd280_0001]));
+    assert_eq!(index.second_result(0x10490), None);
+}
+
+#[test]
+fn branch_targets_and_formed_addresses_are_decoded() {
+    assert_eq!(branch_target(0x1000, 0x1400_0004), Some(0x1010)); // b
+    assert_eq!(branch_target(0x1000, 0x17ff_ffff), Some(0xffc)); // b .-4
+    assert_eq!(branch_target(0x1000, 0x5400_0080), Some(0x1010)); // b.eq
+    assert_eq!(branch_target(0x1000, 0xb4ff_ffe0), Some(0xffc)); // cbz x0
+    assert_eq!(branch_target(0x1000, 0x3600_0080), Some(0x1010)); // tbz w0, #0
+    assert_eq!(branch_target(0x1000, 0x9400_0004), None); // bl
+    assert_eq!(branch_target(0x1000, 0xd61f_0200), None); // br x16
+    assert_eq!(address_formed(0x1000, 0x1000_0082), Some((0x1010, false))); // adr x2
+    assert_eq!(address_formed(0x1000, 0x10ff_ffe2), Some((0xffc, false))); // adr x2, .-4
+    assert_eq!(address_formed(0x1234, 0xb000_0002), Some((0x2000, true))); // adrp x2, +1
+    assert_eq!(address_formed(0x1234, 0xf0ff_ffe2), Some((0x0, true))); // adrp x2, -1
+    assert_eq!(address_formed(0x1000, 0x9100_0000), None); // add
+}
+
+/// The image's evidence about [`ENTRY`] for bit 72, and the register
+/// summary of the callee its caller reaches.
+struct Reached {
+    second: SecondResult,
+    reads: u32,
+}
+
+impl CalleeSource for Reached {
+    fn second_result(&self, address: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
+        visible_second_result(
+            (address == ENTRY).then(|| Arc::new(self.second.clone())),
+            view,
+        )
+    }
+
+    fn argument_reads(&self, address: u64, _convention: CallConvention) -> Option<u32> {
+        (address == 0x9000).then_some(self.reads)
+    }
+}
+
+/// Under semantic profile bit 72, which a Mach-O arm64 graph that writes X1
+/// selects, a call that the caller reaches with X1 untouched is evidence
+/// of the pair when its callee's register summary reads X1, and X1 that
+/// every caller overwrites is no result; below the bit both leave the
+/// value in X1 reported as before.
+#[test]
+fn reached_calls_and_overwrites_are_evidence_under_bit_72() {
+    let graph = macho_mkpair();
+    assert!(profile::for_graph(profile::current(), &graph).has_call_reads());
+    assert!(!profile::for_graph(profile::current(), &aapcs_mkpair()).has_call_reads());
+    let below = profile::without_call_reads(profile::current());
+    let reaches = |reads| Reached {
+        second: SecondResult::CallReaches {
+            calls: vec![(0x10474, 0x9000)],
+        },
+        reads,
+    };
+    let run = decompile(&graph, &reaches(0b11));
+    let text = run.text();
+    assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
+    assert_eq!(run.pair_issues(), [], "{text}");
+    assert!(run.signature().starts_with("uint128_t "), "{text}");
+    let before = run_with(&graph, below, &reaches(0b11));
+    let partial = before.text();
+    assert_eq!(before.status(), DecompilationStatus::Partial, "{partial}");
+    assert_eq!(
+        before.pair_issues(),
+        [(IssueKind::SecondResultInX1, ENTRY + 12)],
+        "{partial}"
+    );
+    assert!(before.signature().starts_with("uint64_t "), "{partial}");
+    // A callee that reads X0 only is no evidence either way.
+    let run = decompile(&graph, &reaches(0b01));
+    assert_eq!(run.text(), partial);
+    assert_eq!(run.status(), DecompilationStatus::Partial);
+    let overwritten = |jumps| Reached {
+        second: SecondResult::Overwritten {
+            calls: vec![0x10474],
+            jumps,
+        },
+        reads: 0,
+    };
+    let run = decompile(&graph, &overwritten(Vec::new()));
+    let text = run.text();
+    assert_eq!(run.status(), DecompilationStatus::Complete, "{text}");
+    assert_eq!(run.pair_issues(), [], "{text}");
+    assert!(run.signature().starts_with("uint64_t "), "{text}");
+    assert!(!text.contains("x1"), "{text}");
+    assert_eq!(
+        run_with(&graph, below, &overwritten(Vec::new())).text(),
+        partial
+    );
+    // A branch to the entry from outside the function may be a tail call
+    // whose caller reads X1: no evidence.
+    let run = decompile(&graph, &overwritten(vec![0x1047c]));
+    assert_eq!(run.text(), partial);
+}
+
+/// The reserved rows of the runtime contracts count their parameters; a
+/// prototype from the database counts its integer and pointer parameters
+/// in order, and without one the callee's register summary decides.
+#[test]
+fn a_second_argument_is_read_by_prototype_or_summary() {
+    use crate::decompile::calls::{Callee, Prototype};
+    struct Proto(Option<Prototype>, Option<u32>);
+    impl CalleeSource for Proto {
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            (*callee == Callee::Address(0x9000))
+                .then_some(self.0)
+                .flatten()
+        }
+        fn argument_reads(&self, _address: u64, _convention: CallConvention) -> Option<u32> {
+            self.1
+        }
+    }
+    let reserved = |row, parameters| {
+        Proto(
+            Some(Prototype {
+                parameters,
+                variadic: false,
+                row,
+            }),
+            Some(0b11),
+        )
+    };
+    assert!(reads_second_argument(&reserved(u32::MAX - 2, 2), 0x9000));
+    assert!(!reads_second_argument(&reserved(u32::MAX - 2, 0), 0x9000));
+    assert!(reads_second_argument(&reserved(u32::MAX - 1, 2), 0x9000));
+    let posix = |name| {
+        let row =
+            crate::decompile::protos::lookup_exact(crate::decompile::protos::Family::Posix, name)
+                .unwrap();
+        Proto(
+            Some(Prototype {
+                parameters: row.param_count() as u8,
+                variadic: row.is_variadic(),
+                row: row.row_id().0,
+            }),
+            Some(0b11),
+        )
+    };
+    // A prototype decides over the summary.
+    assert!(reads_second_argument(&posix("memmove"), 0x9000));
+    assert!(!reads_second_argument(&posix("strlen"), 0x9000));
+    assert!(reads_second_argument(&Proto(None, Some(0b11)), 0x9000));
+    assert!(!reads_second_argument(&Proto(None, Some(0b01)), 0x9000));
+    assert!(!reads_second_argument(&Proto(None, None), 0x9000));
 }

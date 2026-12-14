@@ -25,8 +25,7 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
-use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::by_value::ByValue;
 use super::calls::CalleeSource;
@@ -361,27 +360,21 @@ pub(crate) struct Uses {
 /// used, and the names the text already gives a meaning.
 pub(crate) type Hook<'a> = &'a dyn Fn(ValueId, u64, u16, Uses, &Reserved<'_>) -> Option<Shown>;
 
-/// The names the text of a function already gives a meaning
-/// (`reserved_names`), worked out the first time a name is checked: most
-/// functions print no name that needs the check.
+/// The names the text of a function already gives a meaning: the C words of
+/// [`RESERVED_WORDS`] and the names of the function's variables.
 pub(crate) struct Reserved<'f> {
     function: &'f Function,
-    names: OnceCell<HashSet<String>>,
 }
 
 impl<'f> Reserved<'f> {
     fn new(function: &'f Function) -> Self {
-        Self {
-            function,
-            names: OnceCell::new(),
-        }
+        Self { function }
     }
 
     /// Whether the text already gives `name` a meaning.
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.names
-            .get_or_init(|| reserved_names(self.function))
-            .contains(name)
+        RESERVED_WORDS.contains(&name)
+            || (0..self.function.vars.len()).any(|var| self.function.var_is(var as u16, name))
     }
 }
 
@@ -647,7 +640,8 @@ fn classify(function: &Function, users: &ByValue<User>, id: ValueId) -> Uses {
     let mut uses = Uses::default();
     let narrow = function.value(id).bits == 32;
     // (value, widened to 64 bits, read straight from the constant)
-    let mut stack = vec![(id, !narrow, true)];
+    let mut stack: smallvec::SmallVec<[(ValueId, bool, bool); 8]> =
+        smallvec::smallvec![(id, !narrow, true)];
     let mut visited: IdSet<(ValueId, bool)> = IdSet::default();
     let mut steps = 0;
     while let Some((current, wide, direct)) = stack.pop() {
@@ -968,70 +962,62 @@ pub(crate) fn identifier(name: &str) -> bool {
         && !name.starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// Names the text already gives a meaning: C keywords and type names, the
-/// function's register names, and the forms of its variables, parameters,
-/// labels and unknown values.
-fn reserved_names(function: &Function) -> HashSet<String> {
-    const WORDS: &[&str] = &[
-        "auto",
-        "break",
-        "case",
-        "char",
-        "const",
-        "continue",
-        "default",
-        "do",
-        "double",
-        "else",
-        "enum",
-        "extern",
-        "float",
-        "for",
-        "goto",
-        "if",
-        "inline",
-        "int",
-        "long",
-        "register",
-        "restrict",
-        "return",
-        "short",
-        "signed",
-        "sizeof",
-        "static",
-        "struct",
-        "switch",
-        "typedef",
-        "union",
-        "unsigned",
-        "void",
-        "volatile",
-        "while",
-        "bool",
-        "true",
-        "false",
-        "flags_t",
-        "uint8_t",
-        "uint16_t",
-        "uint32_t",
-        "uint64_t",
-        "uint128_t",
-        "int8_t",
-        "int16_t",
-        "int32_t",
-        "int64_t",
-        "uintptr_t",
-        "intptr_t",
-        "size_t",
-        "NULL",
-        "memory",
-    ];
-    let mut names: HashSet<String> = WORDS.iter().map(|&word| word.to_owned()).collect();
-    for var in 0..function.vars.len() {
-        names.insert(function.var_name(var as u16));
-    }
-    names
-}
+/// The C keywords and type names a text gives a meaning of its own (see
+/// [`Reserved`]).
+const RESERVED_WORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "bool",
+    "true",
+    "false",
+    "flags_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "uint128_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uintptr_t",
+    "intptr_t",
+    "size_t",
+    "NULL",
+    "memory",
+];
 
 /// Whether a name is one of the generated forms (`v12`, `sub_401000`,
 /// `stack_28`, `L_401000`, `unknown_...`, `undefined_...`).

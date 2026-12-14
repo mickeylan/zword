@@ -72,9 +72,11 @@ The retry is bounded to 15 bytes and rejects incomplete/overlong forms.
 ## Upstream integration identities
 
 The local pre-integration DOS identities collided with published upstream
-0.2.1 identities. Integration keeps upstream identities unchanged and maps
+0.2.1/0.2.2 identities. Integration keeps upstream identities unchanged and maps
 local DOS schema 61–104 to 62–105, profile 83–126 to 86–129, and sweep
-v126–v136 to v138–v148. Symbolic stage ordering is unchanged. Historical
+v126–v136 to v1000–v1010. The intermediate local v138–v148 keys also collide
+with upstream 0.2.2 and are not retained as DOS keys. Symbolic stage ordering
+is unchanged. Historical
 schema/profile numbers in development comments describe the pre-integration
 stages; the named constants are authoritative. Stored artifacts using the old
 local-only numeric identities are not automatically migrated and must not be

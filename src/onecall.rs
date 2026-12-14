@@ -1262,6 +1262,41 @@ impl<'a> Session<'a> {
         Ok(Ok(index))
     }
 
+    /// The function index when this process or the store has one. It is
+    /// never built here.
+    fn stored_functions(&self) -> Result<Option<Arc<FunctionIndex>>> {
+        if let Some(index) = self.loaded.get() {
+            return Ok(Some(index.clone()));
+        }
+        if let Some(cache) = self.cache
+            && let Some(index) = IndexCache::get(&cache.functions, self.binary_id)
+            && function_index::definitions_current(self.root, self.binary_id, &index.header)?
+        {
+            return Ok(Some(index));
+        }
+        Ok(match function_index::load(self.root, self.binary_id)? {
+            function_index::Stored::Ready(index) => Some(Arc::new(index)),
+            function_index::Stored::Absent | function_index::Stored::Damaged(_) => None,
+        })
+    }
+
+    /// The reference index of `index` when this process or the store has
+    /// one. It is never built here.
+    fn stored_references(&self, index: &FunctionIndex) -> Result<Option<Arc<QuickRefs>>> {
+        if let Some(cache) = self.cache
+            && let Some(refs) = IndexCache::get(&cache.references, self.binary_id)
+            && refs.header.function_index_id == index.index_id()
+        {
+            return Ok(Some(refs));
+        }
+        Ok(
+            match quick_refs::load(self.root, self.binary_id, index.index_id())? {
+                quick_refs::Stored::Ready(refs) => Some(Arc::new(refs)),
+                quick_refs::Stored::Absent | quick_refs::Stored::Damaged(_) => None,
+            },
+        )
+    }
+
     /// Drop the function index this process keeps for the binary after the
     /// user's function definitions changed: the next use loads or rebuilds
     /// it. (A kept reference index names the function index it was built
@@ -1745,6 +1780,86 @@ fn refs_summary(refs: &QuickRefs) -> Value {
         "completeness": reference_index_completeness(refs),
     })
 }
+
+/// The string index an answer searched, with how completely it covers the
+/// image.
+fn string_index_summary(index: &strings::StringIndex) -> Value {
+    let coverage = &index.metadata.coverage;
+    json!({
+        "index_id": index.index_id,
+        "profile": index.metadata.profile,
+        "status": index.metadata.status,
+        "strings": coverage.strings,
+        "image_bytes": coverage.image_bytes,
+        "scanned_bytes": coverage.scanned_bytes,
+        "completeness": string_index_completeness(&index.metadata),
+    })
+}
+
+/// [`function_index_completeness`] for a string index: the budget that
+/// left runs out, and from which file offset each kind of run is missing.
+pub fn string_index_completeness(metadata: &strings::StringMetadata) -> Value {
+    let coverage = &metadata.coverage;
+    let mut bounded_by: Vec<&str> = coverage
+        .bounded_by
+        .iter()
+        .map(|bound| match bound {
+            strings::ScanBound::MaxRows => "max_rows",
+            strings::ScanBound::MaxScanBytes => "max_scan_bytes",
+        })
+        .collect();
+    // An index from before profile v2 records only that a budget was hit.
+    if coverage.budget_limited && bounded_by.is_empty() {
+        bounded_by.push("max_rows");
+    }
+    let mut reasons = Vec::new();
+    if let Some(offset) = coverage.data_complete_before_file_offset {
+        reasons.push(json!({
+            "reason": "data_runs_missing",
+            "from_file_offset": offset,
+            "why": "runs outside executable regions that start at or after this file offset \
+                    are not in the index",
+        }));
+    }
+    if let Some(offset) = coverage.executable_complete_before_file_offset {
+        reasons.push(json!({
+            "reason": "executable_runs_missing",
+            "from_file_offset": offset,
+            "why": "runs inside executable regions, mostly instruction bytes, are scanned \
+                    after all the others and take the rows they leave: those that start at or \
+                    after this file offset are not in the index",
+        }));
+    }
+    if metadata.format == "unknown" {
+        reasons.push(json!({
+            "reason": "layout_not_parsed",
+            "why": "the image layout could not be parsed, so rows carry file offsets only",
+        }));
+    }
+    let state = match metadata.status {
+        strings::StringStatus::Complete => "complete",
+        strings::StringStatus::Partial if !bounded_by.is_empty() => "bounded",
+        strings::StringStatus::Partial => "incomplete",
+    };
+    let mut out = json!({ "state": state });
+    if !bounded_by.is_empty() {
+        out["bounded_by"] = json!(bounded_by);
+        out["limits"] = json!({
+            "max_rows": strings::MAX_STRINGS,
+            "max_scan_bytes": strings::MAX_SCAN_BYTES,
+        });
+    }
+    if state != "complete" && !reasons.is_empty() {
+        out["reasons"] = json!(reasons);
+    }
+    out
+}
+
+/// Appended to the note of an empty string answer whose index is partial.
+const PARTIAL_STRING_INDEX_NOTE: &str = " The string index is partial \
+    (string_index.completeness says which runs it left out), so no match is not evidence that \
+    the text is absent: search_bytes with the text's bytes (CLI: search-bytes) reads every \
+    byte.";
 
 fn status_of(complete: bool) -> &'static str {
     if complete { "complete" } else { "partial" }
@@ -2789,8 +2904,9 @@ fn list_function_rows(index: &FunctionIndex, listing: &FunctionListing) -> Resul
 
 const UNRESOLVED_BODY: &str = "The address lies inside the proposed function's indexed range. \
     Its recovered instructions leave this address uncovered, so function ownership is unresolved.";
-const KNOWN_START: &str = "If you independently know that the requested address starts a function, \
-    use --assume-entry (CLI) or assume_entry: true (MCP) with decompile.";
+const KNOWN_START: &str = "The address may hold data, such as a table. Check what refers to it \
+    (xrefs) and its bytes (read-native-bytes on the CLI, read_native_bytes over MCP). If they show \
+    that it starts a function, use --assume-entry (CLI) or assume_entry: true (MCP) with decompile.";
 
 fn probe_body(session: &Session<'_>, function: &Function, address: u64) -> Result<bool> {
     let image = || {
@@ -4367,6 +4483,13 @@ fn find_string_impl(
             .collect()
     };
     let string_status = page.status;
+    let string_summary = string_index_summary(&page.index);
+    // An empty answer from a partial string index says so (issue #39).
+    let partial_strings_note = if string_status == strings::StringStatus::Partial {
+        PARTIAL_STRING_INDEX_NOTE
+    } else {
+        ""
+    };
     let mut known_strings = strings_known(&page.strings);
     let index = stage!(session.functions(1, 3));
     let known = |_: Option<&PartialRows>| {
@@ -4397,7 +4520,7 @@ fn find_string_impl(
     let mut room = limit - page.strings.len().min(limit);
     let mut anchored = anchored_string_matches(&refs, search, offset.saturating_sub(total), room);
     let scope = string_scope(session);
-    let empty = |complete, note| {
+    let empty = |complete, note: &str| {
         let mut answer = json!({
             "status": status_of(complete),
             "binary_id": session.binary_id,
@@ -4407,8 +4530,9 @@ fn find_string_impl(
             "next_offset": Value::Null,
             "strings": [],
             "string_index_id": string_index_id,
+            "string_index": string_summary,
             "reference_index": refs_summary(&refs),
-            "note": note,
+            "note": format!("{note}{partial_strings_note}"),
         });
         if let Some(scope) = &scope {
             answer["string_scope"] = scope.clone();
@@ -4737,6 +4861,7 @@ fn find_string_impl(
         "next_offset": next_offset,
         "strings": rows.into_iter().map(|(row, _, _)| row).collect::<Vec<_>>(),
         "string_index_id": string_index_id,
+        "string_index": string_summary,
         "reference_index": refs_summary(&refs),
         "note": "String bytes and offsets are observed. That an instruction addressing a \
                  string uses it is inferred from the instruction's encoded operand. \
@@ -5753,7 +5878,107 @@ pub fn decompile(
     subject: &Subject,
     options: DecompileOptions,
 ) -> Result<Value> {
-    decompile_function(session, subject, options, false)
+    let mut result = decompile_function(session, subject, options, false)?;
+    // Only the caller vouches for an assumed entry. The image entry and a PE
+    // export are known starts and do not come through here.
+    if result["address_match"] == "assumed_entry"
+        && let Some(Ok(entry)) = result["address"].as_str().map(debugger::parse_hex)
+        && let Some(graph) = result["graph"]["artifact_id"].as_str()
+        && let Ok(Some(warning)) = assumed_entry_warning(session, entry, graph)
+    {
+        result["entry_warning"] = json!(warning);
+    }
+    Ok(result)
+}
+
+/// Most call targets outside the program that an entry warning names.
+const MAX_OUTSIDE_CALLS_LISTED: usize = 4;
+
+/// Why an assumed entry may be data: no known code reaches it, or its code
+/// calls addresses that hold no code. Data often decodes as instructions
+/// without an error, so the status alone does not show it. `None` when the
+/// function index has a start there, when known code reaches it, or when no
+/// saved index exists and every call target holds code. This reads saved
+/// indexes and builds none, because an assumed entry is the fast path of a
+/// cold store. Without a saved reference index the warning says that
+/// references were not checked instead of claiming that none exist. In one
+/// image of a dyld shared cache, direct calls to other images are ordinary
+/// and are not a reason.
+fn assumed_entry_warning(
+    session: &Session<'_>,
+    entry: u64,
+    graph_artifact_id: &str,
+) -> Result<Option<String>> {
+    let index = session.stored_functions()?;
+    let mut references_checked = false;
+    if let Some(index) = &index {
+        if index.at_entry(entry).is_some() {
+            return Ok(None);
+        }
+        if let Some(refs) = session.stored_references(index)? {
+            if refs
+                .range(entry, entry.saturating_add(1))
+                .any(|ordinal| refs.row(ordinal).kind.is_transfer())
+            {
+                return Ok(None);
+            }
+            references_checked = true;
+        }
+        if let Containing::Inside(function) = index.containing(entry)
+            && probe_body(session, &function, entry)?
+        {
+            return Ok(None);
+        }
+    }
+    // Best effort: without the graph or the image the other reason stands.
+    let mut outside = Vec::new();
+    if let Ok((graph, _)) = store::load_function_graph(
+        session.root,
+        session.binary_id,
+        entry,
+        Some(graph_artifact_id),
+        65_536,
+        4_096,
+    ) && !graph.call_targets.is_empty()
+        && let Ok(Ok((_, image))) = session.kept_image()
+        && !image.is_dyld_cache_image()
+    {
+        outside = graph.call_targets;
+        outside.retain(|&target| !image.is_executable_address(target));
+        outside.sort_unstable();
+        outside.dedup();
+    }
+    let mut reasons = Vec::new();
+    if index.is_some() {
+        reasons.push(if references_checked {
+            "Zword found no function start at this address and no code that reaches it."
+        } else {
+            "Zword found no function start at this address, and no recovered function covers it. \
+             References to it were not checked: no reference index is saved."
+        });
+    }
+    let outside_reason;
+    if !outside.is_empty() {
+        let listed: Vec<_> = outside
+            .iter()
+            .take(MAX_OUTSIDE_CALLS_LISTED)
+            .map(|&target| hex(target))
+            .collect();
+        outside_reason = format!(
+            "Decoded calls go to addresses that hold no code of this program ({} in all): {}.",
+            outside.len(),
+            listed.join(", ")
+        );
+        reasons.push(&outside_reason);
+    }
+    Ok((!reasons.is_empty()).then(|| {
+        format!(
+            "{} This may be data decoded as code. Check the references to the address (xrefs) and \
+             its bytes before you rely on the pseudocode. Code reached only through a pointer \
+             looks the same.",
+            reasons.join(" ")
+        )
+    }))
 }
 
 fn decompile_function(
@@ -5805,13 +6030,14 @@ fn decompile_function(
                         if let Some(message) = lookup::armv7_macho_entry_issue(image, address) {
                             return Ok(session.unsupported(&message));
                         }
-                        let mut result = decompile(
+                        let mut result = decompile_function(
                             session,
                             &Subject::Address(address),
                             DecompileOptions {
                                 assume_entry: true,
                                 ..options
                             },
+                            false,
                         )?;
                         if result["address_match"] == "assumed_entry" {
                             result["address_match"] = json!("entry");
@@ -6101,6 +6327,12 @@ fn decompile_function(
         )?;
     }
     let next_offset = (full || at < line_count).then_some(at);
+    // The unwind-parts layer's header, in the first lines of the text.
+    let unwind = if options.offset == 0 {
+        crate::decompile::unwind_parts::Header::read(returned.iter().map(|line| line.text.as_str()))
+    } else {
+        Default::default()
+    };
     *session.returned.borrow_mut() = Some(Arc::new(ReturnedLines {
         entry,
         artifact_id: artifact.artifact_id.clone(),
@@ -6161,6 +6393,44 @@ fn decompile_function(
         result["decompilation"]["function_end"] = json!({
             "paths": function_ends,
             "note": "A path ends at a call whose fallthrough is another function's by the image's own tables (a symbol or unwind row starts there, the declared range ends with the call, or no executable byte follows). Nothing proves that the callee does not return: the call does not return there, or control continues outside this function. The function is partial for it.",
+        });
+    }
+    // The unwind-parts layer's header (code the unwind tables describe that
+    // the text does not show): the reply names each reason the function is
+    // partial, beside the header the text carries.
+    match (unwind.pads, unwind.shown) {
+        (Some(Some(count)), shown) => {
+            result["decompilation"]["landing_pads"] = json!({
+                "not_shown": count,
+                "shown": shown.unwrap_or(0),
+                "note": "The function's exception table names landing pads: code the unwinder enters when a call in a guarded range raises (catch clauses, cleanups that run destructors and resume unwinding). Those not shown are missing from the text, which shows only the paths on which no call raises; the function is partial for them. The header lines give the table, the pads, why each is not shown and the call-site ranges.",
+            });
+        }
+        (Some(None), _) => {
+            result["decompilation"]["landing_pads"] = json!({
+                "not_shown": Value::Null,
+                "note": "The function's unwind row names an exception table that was not read; the landing pads it may name are not shown. The function is partial for it.",
+            });
+        }
+        (None, Some(shown)) => {
+            result["decompilation"]["landing_pads"] = json!({
+                "not_shown": 0,
+                "shown": shown,
+                "note": "The function's exception table names landing pads: code the unwinder enters when a call in a guarded range raises. Each is shown after the body as a routine of its own (landing_pad_<address>), with the entry state the unwinder gives it in the comment lines in front of it.",
+            });
+        }
+        (None, None) => {}
+    }
+    if let Some(at) = unwind.x87_result {
+        result["decompilation"]["x87_result"] = json!({
+            "return": hex(at),
+            "note": "The function returns with a value on the x87 register stack: a long double result in st(0) under the System V x86-64 ABI. The decompiler does not model the x87 stack, so the text shows no such result (its return type may read void). The function is partial for it.",
+        });
+    }
+    if let Some(owner) = unwind.part_of {
+        result["decompilation"]["unwind_part"] = json!({
+            "part_of": owner.map(hex),
+            "note": "The unwind tables describe this code as a part of another function, split from it (a .cold part, or an x64 chained unwind part), which runs in that function's frame. Decompiled alone from its own start, registers and stack slots it reads before writing hold that function's values, not arguments. The function is partial and its confidence is low; the header lines give the observed unwind evidence. Decompile part_of for the function it belongs to.",
         });
     }
     // The return-types layer dropped the function's result because every
@@ -6576,6 +6846,9 @@ mod brief {
         if full["reference_index"]["status"] == "partial" {
             sources.push("reference_index");
         }
+        if full["string_index"]["status"] == "partial" {
+            sources.push("string_index");
+        }
         if sources.is_empty() {
             sources.push(if tool == Tool::FindString {
                 "string_index"
@@ -6597,6 +6870,7 @@ mod brief {
                 "preparing",
                 "retry",
                 "main_inference",
+                "entry_warning",
                 "image_entry",
                 "pe_export",
                 "complete_text",
@@ -6661,6 +6935,9 @@ mod brief {
                         "note",
                         "returns",
                         "function_end",
+                        "landing_pads",
+                        "unwind_part",
+                        "x87_result",
                         "unmodeled_instructions",
                         "unmodeled_instruction_count",
                     ],
@@ -7020,6 +7297,7 @@ mod brief {
             for (source, key) in [
                 ("function_index", "index"),
                 ("reference_index", "reference_index"),
+                ("string_index", "string_index"),
             ] {
                 if partial.contains(&source)
                     && let Some(completeness) = full[key].get("completeness")
@@ -7028,20 +7306,47 @@ mod brief {
                     reasons.insert(source.into(), completeness.clone());
                 }
             }
-            if partial.contains(&"decompilation")
-                && let Some(ends) = full["decompilation"].get("function_end")
-            {
-                reasons.insert(
-                    "decompilation".into(),
-                    json!({
-                        "state": "incomplete",
-                        "reasons": [{
-                            "reason": "function_end",
-                            "paths": ends["paths"],
-                            "why": ends["note"],
-                        }],
-                    }),
-                );
+            if partial.contains(&"decompilation") {
+                let mut listed = Vec::new();
+                if let Some(ends) = full["decompilation"].get("function_end") {
+                    listed.push(json!({
+                        "reason": "function_end",
+                        "paths": ends["paths"],
+                        "why": ends["note"],
+                    }));
+                }
+                if let Some(pads) = full["decompilation"].get("landing_pads")
+                    && pads["not_shown"] != 0
+                {
+                    listed.push(json!({
+                        "reason": "landing_pads",
+                        "not_shown": pads["not_shown"],
+                        "why": pads["note"],
+                    }));
+                }
+                if let Some(result) = full["decompilation"].get("x87_result") {
+                    listed.push(json!({
+                        "reason": "x87_result",
+                        "return": result["return"],
+                        "why": result["note"],
+                    }));
+                }
+                if let Some(part) = full["decompilation"].get("unwind_part") {
+                    listed.push(json!({
+                        "reason": "unwind_part",
+                        "part_of": part["part_of"],
+                        "why": part["note"],
+                    }));
+                }
+                if !listed.is_empty() {
+                    reasons.insert(
+                        "decompilation".into(),
+                        json!({
+                            "state": "incomplete",
+                            "reasons": listed,
+                        }),
+                    );
+                }
             }
             if !reasons.is_empty() {
                 out.insert("partial_reasons".into(), Value::Object(reasons));
@@ -7302,6 +7607,18 @@ mod tests {
             })?;
             Ok((snapshot, image))
         }
+    }
+
+    // A cold index build and all later calls on the session share one
+    // deadline. Allow for slow runners when checking decompilation results.
+    fn decompile_session<'a>(
+        root: &'a Path,
+        binary_id: &'a str,
+        open: &'a dyn Fn() -> Result<(PathBuf, OpenedImage)>,
+    ) -> Session<'a> {
+        let mut session = Session::new(root, binary_id, open);
+        session.budget = Budget::new(Some(60_000));
+        session
     }
 
     #[test]
@@ -8271,7 +8588,7 @@ mod tests {
         bytes[0x100..0x108].copy_from_slice(&[0x31, 0xff, 0xe8, 0x09, 0, 0, 0, 0xc3]);
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
-        let session = Session::new(root, &binary_id, &open);
+        let session = decompile_session(root, &binary_id, &open);
         let full = decompile(
             &session,
             &Subject::Name("main".to_owned()),
@@ -8375,7 +8692,7 @@ mod tests {
         bytes[0x10a..0x110].copy_from_slice(&[0xb8, 41, 0, 0, 0, 0xc3]);
         let binary_id = import_fixture(root, &bytes);
         let open = opener(root, &binary_id);
-        let session = Session::new(root, &binary_id, &open);
+        let session = decompile_session(root, &binary_id, &open);
         let interior = function_at(&session, 0x400107).unwrap();
         assert_eq!(interior["match"], "body", "{interior}");
         assert_eq!(interior["function"]["extent"], "declared");
@@ -8509,6 +8826,127 @@ mod tests {
         assert!(find_string(&session(), &search("Hello", false), 3, 1, 8).is_err());
         let end = find_string(&session(), &search("Hello", false), 2, 1, 8).unwrap();
         assert_eq!(end["strings"], json!([]));
+    }
+
+    /// Issue #39: an empty answer from a partial string index says that it
+    /// is partial and why, in the full and the brief answer, instead of a
+    /// bare "No string matches".
+    #[test]
+    fn find_string_reports_the_coverage_of_a_partial_string_index() {
+        let scratch = fixtures::Scratch::new("onecall-partial-strings");
+        let root = &scratch.0;
+        let mut rdata = Vec::new();
+        for text in ["first-data-run", "second-data-run", "remote-debugging-port"] {
+            rdata.extend_from_slice(text.as_bytes());
+            rdata.push(0);
+        }
+        // `ret`, then a run in code.
+        let bytes = fixtures::pe64_sections(b"\xc3codeword\0", &rdata);
+        let binary_id = import_fixture(root, &bytes);
+        let snapshot = store::open_snapshot(root, &binary_id).unwrap();
+        // Three rows: the two section names in the headers and the first
+        // .rdata run. The later .rdata runs and the code run are left out.
+        let strings::StringBuild::Built(index) = strings::build_with_limits(
+            root,
+            &binary_id,
+            &snapshot,
+            strings::ScanLimits {
+                max_rows: 3,
+                ..strings::SCAN_LIMITS
+            },
+        )
+        .unwrap() else {
+            panic!("the fixture is supported");
+        };
+        assert_eq!(index.metadata.status, strings::StringStatus::Partial);
+        let rdata_offset = 0x400;
+        let second = rdata_offset + "first-data-run\0".len() as u64;
+        assert_eq!(
+            index.metadata.coverage.data_complete_before_file_offset,
+            Some(second)
+        );
+        let open = opener(root, &binary_id);
+        let session = Session::new(root, &binary_id, &open);
+        let search = StringSearch {
+            text: "remote-debugging-port".to_owned(),
+            ignore_case: false,
+            exact: false,
+        };
+        let answer = find_string(&session, &search, 0, 8, 8).unwrap();
+        assert_eq!(answer["status"], "partial", "{answer}");
+        assert_eq!(answer["total"], 0);
+        assert_eq!(answer["string_index_id"], index.index_id);
+        let summary = &answer["string_index"];
+        assert_eq!(summary["index_id"], index.index_id);
+        assert_eq!(summary["status"], "partial");
+        assert_eq!(summary["strings"], 3);
+        let completeness = &summary["completeness"];
+        assert_eq!(completeness["state"], "bounded");
+        assert_eq!(completeness["bounded_by"], json!(["max_rows"]));
+        assert_eq!(completeness["limits"]["max_rows"], strings::MAX_STRINGS);
+        assert_eq!(
+            completeness["reasons"],
+            json!([
+                {
+                    "reason": "data_runs_missing",
+                    "from_file_offset": second,
+                    "why": "runs outside executable regions that start at or after this file \
+                            offset are not in the index",
+                },
+                {
+                    "reason": "executable_runs_missing",
+                    "from_file_offset": 0x200,
+                    "why": "runs inside executable regions, mostly instruction bytes, are \
+                            scanned after all the others and take the rows they leave: those \
+                            that start at or after this file offset are not in the index",
+                },
+            ])
+        );
+        let note = answer["note"].as_str().unwrap();
+        assert!(note.starts_with("No string matches."), "{note}");
+        assert!(note.contains("The string index is partial"), "{note}");
+        assert!(note.contains("search_bytes"), "{note}");
+        let mcp = find_string_with_substrings(&session, &search, 0, 8, 8).unwrap();
+        assert_eq!(mcp, answer);
+        let brief = shaped(Tool::FindString, Detail::Brief, answer.clone(), false);
+        assert!(
+            brief["partial"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("string_index")),
+            "{brief}"
+        );
+        assert_eq!(brief["partial_reasons"]["string_index"], *completeness);
+        assert_eq!(brief["note"], answer["note"]);
+        assert!(brief.get("string_index").is_none());
+        // An exact search says the same.
+        let exact = StringSearch {
+            exact: true,
+            ..search.clone()
+        };
+        let answer = find_string_with_substrings(&session, &exact, 0, 8, 8).unwrap();
+        assert_eq!(answer["total"], 0, "{answer}");
+        assert!(
+            answer["note"]
+                .as_str()
+                .unwrap()
+                .contains("The string index is partial"),
+            "{answer}"
+        );
+        // A string that is in the index is found, and the answer still
+        // names the partial index.
+        let found = StringSearch {
+            text: "first-data-run".to_owned(),
+            ..search
+        };
+        let answer = find_string(&session, &found, 0, 8, 8).unwrap();
+        assert_eq!(answer["total"], 1, "{answer}");
+        assert_eq!(answer["string_index"]["status"], "partial");
+        let brief = shaped(Tool::FindString, Detail::Brief, answer, false);
+        assert_eq!(
+            brief["partial_reasons"]["string_index"]["state"], "bounded",
+            "{brief}"
+        );
     }
 
     #[test]
@@ -9536,7 +9974,7 @@ mod tests {
         let root = &scratch.0;
         let binary_id = import_fixture(root, &pe);
         let open = opener(root, &binary_id);
-        let session = || Session::new(root, &binary_id, &open);
+        let session = || decompile_session(root, &binary_id, &open);
         let decompiled = |address| {
             decompile(
                 &session(),
@@ -9563,6 +10001,124 @@ mod tests {
         let primary = decompiled(0x1_4000_1002);
         assert_eq!(primary["address"], "0x140001000", "{primary}");
         assert!(primary.get("unwind_fragment").is_none(), "{primary}");
+        // Under the unwind-parts layer the fragment decompiled alone is
+        // partial, with the lowest confidence, under a header that names
+        // the primary from the chained record; its own code stays.
+        assert_eq!(start["status"], "partial", "{start}");
+        assert_eq!(
+            start["decompilation"]["unwind_part"]["part_of"],
+            "0x140001000"
+        );
+        assert_eq!(start["decompilation"]["confidence"]["min"], "low");
+        let text = start["pseudocode"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "// unwind part: code split from the function at 0x140001000, decompiled alone from 0x140001006"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("UNW_FLAG_CHAININFO"), "{text}");
+        assert!(text.contains("primary RUNTIME_FUNCTION 0x140001000..0x140001006"));
+        assert!(text.contains("sub_140001006("), "{text}");
+        let brief = shaped(Tool::Decompile, Detail::Brief, start.clone(), false);
+        assert_eq!(
+            brief["partial_reasons"]["decompilation"]["reasons"][0]["reason"], "unwind_part",
+            "{brief}"
+        );
+        assert_eq!(
+            brief["decompilation"]["unwind_part"]["part_of"],
+            "0x140001000"
+        );
+        // The primary is no part.
+        assert!(primary["decompilation"].get("unwind_part").is_none());
+    }
+
+    /// The review's ELF shapes (`unwind_parts::tests::elf_with_parts`):
+    /// a function whose landing pad the text does not show, and a `.cold`
+    /// part decompiled from its own start, are partial with the reason in
+    /// the reply and the header in the text; the function the part belongs
+    /// to is not.
+    #[test]
+    fn elf_landing_pads_and_cold_parts_are_partial_under_a_header() {
+        use crate::decompile::unwind_parts::tests as parts;
+        let scratch = fixtures::Scratch::new("onecall-unwind-parts");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &parts::elf_with_parts());
+        let open = opener(root, &binary_id);
+        let session = || decompile_session(root, &binary_id, &open);
+        let decompiled = |address| {
+            decompile(
+                &session(),
+                &Subject::Address(address),
+                DecompileOptions::default(),
+            )
+            .unwrap()
+        };
+        // The landing pad is shown after the body, as a routine of its own.
+        let guarded = decompiled(parts::GUARDED);
+        assert_eq!(guarded["decompilation"]["landing_pads"]["not_shown"], 0);
+        assert_eq!(guarded["decompilation"]["landing_pads"]["shown"], 1);
+        let text = guarded["pseudocode"].as_str().unwrap();
+        assert!(
+            text.starts_with("// landing pads shown after the body: 1 (0x401008 cleanup)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "// landing pad 0x401008: code of this function that only the unwinder enters"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("landing_pad_401008("), "{text}");
+        let brief = shaped(Tool::Decompile, Detail::Brief, guarded.clone(), false);
+        assert_eq!(
+            brief["decompilation"]["landing_pads"]["shown"], 1,
+            "{brief}"
+        );
+        let reasons = &brief["partial_reasons"]["decompilation"]["reasons"];
+        assert!(
+            reasons.as_array().is_none_or(|reasons| reasons
+                .iter()
+                .all(|reason| reason["reason"] != "landing_pads")),
+            "{brief}"
+        );
+        let cold = decompiled(parts::CHECK_RANGE_COLD);
+        assert_eq!(cold["address"], "0x401030", "{cold}");
+        assert_eq!(cold["status"], "partial", "{cold}");
+        assert_eq!(cold["decompilation"]["unwind_part"]["part_of"], "0x401020");
+        assert_eq!(cold["decompilation"]["confidence"]["min"], "low");
+        let text = cold["pseudocode"].as_str().unwrap();
+        assert!(text.contains("DW_CFA_def_cfa rbp+16"), "{text}");
+        assert!(text.contains("0xffffffff"), "{text}");
+        let owner = decompiled(parts::CHECK_RANGE);
+        assert!(
+            owner["decompilation"].get("unwind_part").is_none(),
+            "{owner}"
+        );
+        assert!(
+            owner["decompilation"].get("landing_pads").is_none(),
+            "{owner}"
+        );
+        // A long double left in st(0) at the return is a reason too.
+        let load = decompiled(parts::LOAD);
+        assert_eq!(load["status"], "partial", "{load}");
+        assert_eq!(load["decompilation"]["x87_result"]["return"], "0x40105e");
+        let brief = shaped(Tool::Decompile, Detail::Brief, load.clone(), false);
+        assert!(
+            brief["partial_reasons"]["decompilation"]["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons
+                    .iter()
+                    .any(|reason| reason["reason"] == "x87_result")),
+            "{brief}"
+        );
+        // LLVM's shape: the cold part is named by the table of the function
+        // whose pad it holds.
+        let cold = decompiled(parts::SPLIT_COLD);
+        assert_eq!(
+            cold["decompilation"]["unwind_part"]["part_of"], "0x401048",
+            "{cold}"
+        );
     }
 
     #[test]
@@ -10472,7 +11028,7 @@ mod tests {
         let root = &scratch.0;
         let binary_id = import_fixture(root, &fixtures::elf64_code(&code));
         let open = opener(root, &binary_id);
-        let session = Session::new(root, &binary_id, &open);
+        let session = decompile_session(root, &binary_id, &open);
         let answer = decompile(
             &session,
             &Subject::Address(0x1000),
@@ -10522,7 +11078,7 @@ mod tests {
         let root = &scratch.0;
         let binary_id = import_fixture(root, &fixtures::elf64_code(&[0x0f, 0x01, 0xd1, 0xc3]));
         let open = opener(root, &binary_id);
-        let session = Session::new(root, &binary_id, &open);
+        let session = decompile_session(root, &binary_id, &open);
         let answer = decompile(
             &session,
             &Subject::Address(0x1000),

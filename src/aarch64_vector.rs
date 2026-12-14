@@ -20,7 +20,7 @@ pub(super) fn lift_aes(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     let rd = word & 31;
     let rn = (word >> 5) & 31;
     let slice = |number| RegisterSlice {
-        root: format!("v{number}").into(),
+        root: crate::ir::aarch64_v(number),
         low_bit: 0,
         bits: VECTOR_BITS,
     };
@@ -312,7 +312,7 @@ fn read_gpr_lane(number: u32, bits: u8) -> Value {
     Value::Read {
         location: Box::new(Location::Register {
             slice: RegisterSlice {
-                root: format!("x{number}").into(),
+                root: crate::ir::aarch64_x(number),
                 low_bit: 0,
                 bits,
             },
@@ -348,7 +348,7 @@ fn vector(number: u32, bits: u8) -> Location {
 fn vector_lane(number: u32, index: u8, bits: u8) -> Location {
     Location::Register {
         slice: RegisterSlice {
-            root: format!("v{number}").into(),
+            root: crate::ir::aarch64_v(number),
             low_bit: index * bits,
             bits,
         },

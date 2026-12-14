@@ -160,6 +160,11 @@ fn fuzz_cli_paths(data: &[u8]) -> Result<(), String> {
     let nested = imports.join("sub");
     let store_root = imports.join("store");
     fs::create_dir_all(&nested).map_err(|error| error.to_string())?;
+    // The sentinel makes this a nonempty store before admission. Keep
+    // it private even when the Windows temporary folder is shared.
+    #[cfg(windows)]
+    zword::windows_path_trust::windows_profile::create_private_directory(&store_root)
+        .map_err(|error| error.to_string())?;
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt;
@@ -167,8 +172,9 @@ fn fuzz_cli_paths(data: &[u8]) -> Result<(), String> {
         builder.mode(0o700);
         builder
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let builder = fs::DirBuilder::new();
+    #[cfg(not(windows))]
     builder
         .create(&store_root)
         .map_err(|error| error.to_string())?;

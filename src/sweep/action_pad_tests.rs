@@ -95,6 +95,21 @@ impl Store {
         )
     }
 
+    /// A plan of `name`'s newest key, as new sweeps planned it.
+    fn prepare_newest(&self, name: &str) -> Result<SweepProgress> {
+        prepare_sweep_profile(
+            &self.root,
+            &self.binary_id,
+            DiscoveryLimits::default(),
+            newest_key(profile(name)),
+            Some(&self.snapshot),
+            || {
+                ImageSource::resolve_in_store(&self.root, &self.snapshot)
+                    .map(SweepPlanImage::Stored)
+            },
+        )
+    }
+
     fn finish(&self, sweep: &str) -> Result<SweepProgress> {
         loop {
             let progress = run_sweep_slice(&self.root, &self.binary_id, sweep, 32)?;
@@ -478,13 +493,13 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         let store = Store::import(&bytes);
         let old = store.prepare_as(system)?;
         let default = prepare_sweep(&store.root, &store.binary_id, limits)?;
-        // Both plan v117 now (v111 and v110 before), with the discovery
-        // of v136; those keep their ids.
+        // Both plan v183 now (v181 and earlier sweeps before), with the
+        // discovery of v143; those keep their ids.
         assert_eq!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &newest_key(profile(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE))
+                &newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE))
             )?
         );
         assert_ne!(
@@ -493,12 +508,21 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         );
         let interrupted = run_sweep_slice(&store.root, &store.binary_id, &old.sweep_id, 2)?;
         assert!(interrupted.pending > 0);
+        let previous = store.prepare_newest(MACHO_SIMD_CONVERSIONS_SWEEP_PROFILE)?;
+        assert_ne!(previous.sweep_id, default.sweep_id);
+        assert_eq!(store.finish(&previous.sweep_id)?.failed, 0);
         assert_eq!(store.finish(&default.sweep_id)?.failed, 0);
         assert_eq!(store.finish(&old.sweep_id)?.failed, 0);
         let old_rows = store.rows(&old.sweep_id)?;
         let current_rows = store.rows(&default.sweep_id)?;
         let old_row = &old_rows[&GUARDED];
+        let previous_rows = store.rows(&previous.sweep_id)?;
+        let previous_row = &previous_rows[&GUARDED];
         let current_row = &current_rows[&GUARDED];
+        assert_ne!(
+            previous_row.graph_artifact_id,
+            current_row.graph_artifact_id
+        );
         assert_ne!(old_row.graph_artifact_id, current_row.graph_artifact_id);
 
         store.make_writable();
@@ -506,13 +530,110 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         batch_pack::clear_caches();
         assert_eq!(store.graph(old_row)?.analyzer_version, V32);
         assert_eq!(
+            store.graph(previous_row)?.analyzer_version,
+            concat!(
+                identity_version!(),
+                "+reachable-disassembly-dylinker-tables-v1"
+            )
+        );
+        assert_eq!(
             store.graph(current_row)?.analyzer_version,
-            concat!(identity_version!(), "+reachable-disassembly-v43")
+            concat!(
+                identity_version!(),
+                "+reachable-disassembly-branch-proofs-v1"
+            )
         );
         let offline = prepare_sweep(&store.root, &store.binary_id, limits)?;
         assert_eq!(offline.sweep_id, default.sweep_id);
     }
     assert!(MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v96"));
     assert!(THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v97"));
+    Ok(())
+}
+
+/// The fixture with its second compact unwind row (`_only_from_catch`,
+/// frame encoding) moved onto the first row's function offset: a run of
+/// two rows at `_main`, as a linker writes for an alias, of which the last
+/// governs.
+fn aliased_unwind_rows() -> Vec<u8> {
+    let mut bytes = FIXTURE.to_vec();
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let half = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
+    // `__TEXT,__unwind_info` at file offset 0x70c; its one second-level
+    // page is compressed, at 0x5c in the section, for functions from 0x4e0.
+    let section = 0x70c;
+    assert_eq!(word(&bytes, section), 1);
+    assert_eq!(word(&bytes, section + 0x2c + 4), 0x5c);
+    let page = section + 0x5c;
+    assert_eq!(word(&bytes, page), 3);
+    let row = page + half(&bytes, page + 4) + 4;
+    assert_eq!(word(&bytes, row), (2 << 24) | (0x518 - 0x4e0));
+    bytes[row..row + 4].copy_from_slice(&(2_u32 << 24).to_le_bytes());
+    bytes
+}
+
+/// v148 reads a compact unwind run as libunwind does, where v117 refused
+/// the whole index and left every function partial; an index without runs
+/// gives both profiles the same graphs under their own analyzer names.
+#[test]
+fn v148_reads_aliased_unwind_rows_and_v117_keeps_its_partial_graphs() -> Result<()> {
+    let strict = "Mach-O exception cleanup metadata: invalid compact-unwind function ordering \
+                  or personality index";
+    let summary = |page: &crate::store::FunctionPage| {
+        (
+            page.status.clone(),
+            page.warnings.clone(),
+            page.instruction_count,
+            page.block_count,
+            serde_json::to_value(&page.blocks).unwrap(),
+            serde_json::to_value(&page.exception_cleanup).unwrap(),
+        )
+    };
+    let mut graphs = Vec::new();
+    for bytes in [FIXTURE.to_vec(), aliased_unwind_rows()] {
+        let store = Store::import(&bytes);
+        let earlier = store.prepare_newest(MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE)?;
+        let current = store.prepare_newest(MACHO_UNWIND_ROWS_SWEEP_PROFILE)?;
+        assert_eq!(store.finish(&earlier.sweep_id)?.failed, 0);
+        assert_eq!(store.finish(&current.sweep_id)?.failed, 0);
+        let earlier_rows = store.rows(&earlier.sweep_id)?;
+        let current_rows = store.rows(&current.sweep_id)?;
+        let mut pair = Vec::new();
+        for (rows, analyzer) in [
+            (&earlier_rows, "+reachable-disassembly-v43"),
+            (&current_rows, "+reachable-disassembly-macho-unwind-rows-v1"),
+        ] {
+            let page = store.graph(&rows[&GUARDED])?;
+            assert!(page.analyzer_version.ends_with(analyzer));
+            pair.push(summary(&page));
+        }
+        graphs.push((pair, earlier_rows, current_rows));
+    }
+    let (plain, aliased) = (&graphs[0], &graphs[1]);
+    // Without runs, v117 and v148 make the same graph.
+    assert_eq!(plain.0[0], plain.0[1]);
+    assert!(!plain.0[1].1.iter().any(|warning| warning == strict));
+    // With the run, v117 refuses the index: `_guarded` loses its cleanup
+    // evidence and is partial; v148 keeps the graph it makes without the
+    // run, `_guarded`'s own rows being unchanged.
+    assert!(aliased.0[0].1.iter().any(|warning| warning == strict));
+    assert_eq!(aliased.0[0].0, serde_json::json!("partial"));
+    assert_eq!(aliased.0[1], plain.0[1]);
+    // Every function v117 found keeps a row under v148, and none of
+    // v148's rows carries the refusal.
+    for address in aliased.1.keys() {
+        assert!(aliased.2.contains_key(address), "{address:#x}");
+    }
+    let store = Store::import(&aliased_unwind_rows());
+    let current = store.prepare_newest(MACHO_UNWIND_ROWS_SWEEP_PROFILE)?;
+    store.finish(&current.sweep_id)?;
+    for row in store.rows(&current.sweep_id)?.values() {
+        let page = store.graph(row)?;
+        assert!(
+            !page.warnings.iter().any(|warning| warning == strict),
+            "{:#x}",
+            row.address
+        );
+    }
     Ok(())
 }

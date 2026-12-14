@@ -112,5 +112,5 @@ fig.text(0.04, 0.095, "\n".join(textwrap.wrap(data["footnote"], 205)), fontsize=
          va="top", linespacing=1.45)
 if data.get("draft_note"):
     fig.text(0.96, 0.962, data["draft_note"], fontsize=10, color=TOOLS[0][2], ha="right", va="top")
-fig.savefig(out, dpi=150, facecolor="white")
+fig.savefig(out, dpi=150, facecolor="white", metadata={"Software": None})
 print("wrote", out)

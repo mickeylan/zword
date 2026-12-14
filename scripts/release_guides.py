@@ -23,6 +23,7 @@ GUIDES = (
     "docs/benchmark-results.md",
     "docs/cli-reference.md",
     "docs/dyld-shared-cache.md",
+    "docs/engineering-notes-0.2.2.md",
     "docs/install.md",
     "docs/kernelcache.md",
     "docs/library-signatures.md",
@@ -31,6 +32,7 @@ GUIDES = (
     "docs/pseudocode-semantics.md",
     "docs/quickstart-agents.md",
     "docs/quickstart.md",
+    "docs/release-0.2.2.md",
     "examples/mcp/README.md",
 )
 GUIDE_SUPPORT_FILES = (

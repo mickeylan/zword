@@ -29,21 +29,25 @@ pub(crate) enum Profile {
     V1,
     V2,
     V3,
+    V4,
+    V5,
 }
 
 impl Profile {
-    pub(crate) const CURRENT: Self = Self::V3;
+    pub(crate) const CURRENT: Self = Self::V5;
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::V1 => "cil_pseudocode-v1",
             Self::V2 => "cil_pseudocode-v2",
             Self::V3 => "cil_pseudocode-v3",
+            Self::V4 => "cil_pseudocode-v4",
+            Self::V5 => "cil_pseudocode-v5",
         }
     }
 
     pub(crate) fn from_name(name: &str) -> Result<Self> {
-        [Self::V1, Self::V2, Self::V3]
+        [Self::V1, Self::V2, Self::V3, Self::V4, Self::V5]
             .into_iter()
             .find(|profile| profile.name() == name)
             .context("unsupported CIL sweep profile")
@@ -54,6 +58,8 @@ impl Profile {
             Self::V1 => 1,
             Self::V2 => 2,
             Self::V3 => 3,
+            Self::V4 => 4,
+            Self::V5 => 5,
         }
     }
 
@@ -62,6 +68,12 @@ impl Profile {
             Self::V1 => "inferred instruction-level CIL pseudocode v1 with bounded stack analysis",
             Self::V2 => "inferred instruction-level CIL pseudocode v2 with bounded stack analysis",
             Self::V3 => "inferred instruction-level CIL pseudocode v3 with bounded stack analysis",
+            Self::V4 => {
+                "inferred instruction-level CIL pseudocode v4 with bounded stack analysis and metadata symbol names"
+            }
+            Self::V5 => {
+                "inferred instruction-level CIL pseudocode v5 with bounded stack analysis and checked metadata operands"
+            }
         }
     }
 
@@ -268,7 +280,9 @@ pub(crate) fn build_pseudocode_batch_with_snapshot(
                         })?;
                     if let Some(bytes) = input.bytes.as_deref() {
                         shared(&mut || {
-                            parsed.get_or_init(|| PseudocodeInput::parse(bytes));
+                            parsed.get_or_init(|| {
+                                PseudocodeInput::parse(bytes, profile == Profile::V5)
+                            });
                         })?;
                     }
                     Ok(input.render(metadata, &parsed, profile))
@@ -421,10 +435,15 @@ impl VerifiedSnapshot {
                 .push("CIL input exceeds the 64 MiB pseudocode budget".into());
             return Vec::new();
         };
-        match parsed.get_or_init(|| PseudocodeInput::parse(bytes)) {
+        match parsed.get_or_init(|| PseudocodeInput::parse(bytes, profile == Profile::V5)) {
             Ok(input) => match input.method(metadata.token) {
                 Ok((method, signature)) => {
                     let context = (profile != Profile::V1).then_some(input);
+                    if context.is_none() && input.take_signature_limit() {
+                        metadata
+                            .diagnostics
+                            .push(cil_pseudocode::SIGNATURE_LIMIT.into());
+                    }
                     return render(bytes, method, signature, metadata, context, profile);
                 }
                 Err(error) => record_error(metadata, &error),
@@ -478,7 +497,14 @@ fn render(
             .push("CIL code interval lies outside the snapshot".into());
         return Vec::new();
     };
-    let analysis = cil_pseudocode::render(code, &body, signature, context, profile == Profile::V3);
+    let analysis = cil_pseudocode::render(
+        code,
+        &body,
+        signature,
+        context,
+        matches!(profile, Profile::V3 | Profile::V4 | Profile::V5),
+        matches!(profile, Profile::V4 | Profile::V5),
+    );
     metadata.status = analysis.status.to_string();
     if method.body_status == "partial" && metadata.status == "complete" {
         metadata.status = "partial".to_owned();
@@ -638,7 +664,7 @@ pub fn page(
         artifact_id,
         Profile::CURRENT,
     );
-    for profile in [Profile::V2, Profile::V1] {
+    for profile in [Profile::V4, Profile::V3, Profile::V2, Profile::V1] {
         if !opened.as_ref().is_err_and(|error| {
             error
                 .downcast_ref::<io::Error>()

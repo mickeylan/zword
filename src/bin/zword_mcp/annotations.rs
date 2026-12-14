@@ -109,6 +109,8 @@ pub(crate) struct ListAnnotationsRequest {
     pub address: Option<String>,
     /// Only this key.
     pub key: Option<String>,
+    /// Only keys starting with this text, case-sensitive (e.g. bookmark.).
+    pub key_prefix: Option<String>,
     /// History of one entry (kind and address or key).
     #[serde(default)]
     pub history: bool,

@@ -6,6 +6,17 @@ use std::io::{self, Write};
 pub(super) const DEFAULT_REPLY_BYTES: usize = 16 * 1024;
 pub(super) const MIN_REPLY_BYTES: usize = 1024;
 pub(super) const MAX_REPLY_BYTES: usize = 1536 * 1024;
+/// The `status` (and `error`) of a reply that returned no rows because the
+/// next whole record does not fit `max_reply_bytes`. Such a reply is a tool
+/// error (`isError: true`) and never a page: it carries no rows and no
+/// `next_offset`, so a client that pages until `next_offset` is null cannot
+/// read it as an empty last page.
+pub(super) const BUDGET_TOO_SMALL: &str = "reply_budget_too_small";
+/// When a client leaves `max_reply_bytes` unset and the first record of a
+/// function graph page (one basic block with all its instructions) does not
+/// fit `DEFAULT_REPLY_BYTES`, the reader returns that one record alone if
+/// it fits this many bytes. Larger records still need an explicit budget.
+pub(super) const DEFAULT_SINGLE_RECORD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(super) struct ReplyBudgetExceeded {
@@ -49,19 +60,45 @@ fn json_size(value: &Value) -> Result<usize> {
     Ok(size.0)
 }
 
+#[cfg(test)]
 pub(super) fn fit_offset_page(
-    mut page: Value,
+    page: Value,
     rows_key: &str,
     offset: usize,
     budget: usize,
 ) -> Result<Value> {
+    fit_offset_page_or_one(page, rows_key, offset, budget, budget)
+}
+
+#[cfg(test)]
+pub(super) fn fit_offset_page_or_one(
+    mut page: Value,
+    rows_key: &str,
+    offset: usize,
+    budget: usize,
+    single_row_budget: usize,
+) -> Result<Value> {
+    fit_page_in_place(&mut page, rows_key, offset, budget, single_row_budget)?;
+    Ok(page)
+}
+
+/// Keep the longest prefix within budget. A larger single-row budget
+/// allows exactly one oversized record. On a budget refusal restore the
+/// original rows and cursor so a reader can defer optional metadata.
+pub(super) fn fit_page_in_place(
+    page: &mut Value,
+    rows_key: &str,
+    offset: usize,
+    budget: usize,
+    single_row_budget: usize,
+) -> Result<()> {
     ensure!(rows_key != "next_offset", "invalid paginated row field");
     let mut rows = page
         .get_mut(rows_key)
         .and_then(Value::as_array_mut)
         .map(std::mem::take)
         .with_context(|| format!("missing paginated {rows_key} array"))?;
-    let complete_metadata_size = json_size(&page)?;
+    let complete_metadata_size = json_size(page)?;
     if rows.is_empty() {
         ensure!(
             complete_metadata_size <= budget,
@@ -71,7 +108,7 @@ pub(super) fn fit_offset_page(
                 budget,
             }
         );
-        return Ok(page);
+        return Ok(());
     }
 
     offset
@@ -81,7 +118,7 @@ pub(super) fn fit_offset_page(
         .as_object_mut()
         .context("expected paginated JSON object")?
         .insert("next_offset".to_owned(), Value::from(0));
-    let cut_metadata_size = json_size(&page)? - 1;
+    let cut_metadata_size = json_size(page)? - 1;
     let mut rows_size = 0;
     let mut most_rows_that_fit = 0;
     let mut first_row_size = usize::MAX;
@@ -102,7 +139,7 @@ pub(super) fn fit_offset_page(
     }
 
     let complete_size = complete_metadata_size + rows_size;
-    if complete_size <= budget {
+    if complete_size <= budget || most_rows_that_fit == 0 {
         page[rows_key] = Value::Array(rows);
         if let Some(cursor) = original_cursor {
             page["next_offset"] = cursor;
@@ -111,21 +148,26 @@ pub(super) fn fit_offset_page(
                 .context("expected paginated JSON object")?
                 .remove("next_offset");
         }
-        return Ok(page);
-    }
-
-    ensure!(
-        most_rows_that_fit != 0,
-        ReplyBudgetExceeded {
-            offset,
-            required_bytes: first_row_size.min(complete_size),
-            budget,
+        if complete_size <= budget {
+            return Ok(());
         }
-    );
+        let required_bytes = first_row_size.min(complete_size);
+        ensure!(
+            required_bytes <= single_row_budget,
+            ReplyBudgetExceeded {
+                offset,
+                required_bytes,
+                budget,
+            }
+        );
+        // The exact size of the smallest page: fitting again at that size
+        // keeps the one row (or the complete single-row page).
+        return fit_page_in_place(page, rows_key, offset, required_bytes, required_bytes);
+    }
     rows.truncate(most_rows_that_fit);
     page[rows_key] = Value::Array(rows);
     page["next_offset"] = Value::from(offset + most_rows_that_fit);
-    Ok(page)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -202,6 +244,37 @@ mod tests {
         assert_eq!(exceeded.offset, 99);
         assert_eq!(exceeded.required_bytes, required);
         assert_eq!(exceeded.budget, required - 1);
+    }
+
+    #[test]
+    fn a_single_row_budget_returns_only_the_first_row_at_its_exact_size() -> Result<()> {
+        let first = json!({"x": "a".repeat(3000)});
+        let original = json!({"offset": 7, "rows": [first, false, true], "next_offset": null});
+        let expected = json!({"offset": 7, "rows": [first], "next_offset": 8});
+        let required = encoded_len(&expected);
+        // Too small for the first row even with the allowance: refused.
+        let error =
+            fit_offset_page_or_one(original.clone(), "rows", 7, 1024, required - 1).unwrap_err();
+        let exceeded = error.downcast_ref::<ReplyBudgetExceeded>().unwrap();
+        assert_eq!(exceeded.required_bytes, required);
+        assert_eq!(exceeded.budget, 1024);
+        // Within the allowance: that row alone, never more rows.
+        let page = fit_offset_page_or_one(original.clone(), "rows", 7, 1024, 64 * 1024)?;
+        assert_eq!(page, expected);
+        assert_eq!(encoded_len(&page), required);
+        // A budget the rows fit is unchanged by the allowance.
+        let big = encoded_len(&original);
+        assert_eq!(
+            fit_offset_page_or_one(original.clone(), "rows", 7, big, 64 * 1024)?,
+            original
+        );
+        // A single terminal row comes back complete, cursor and all.
+        let terminal = json!({"offset": 9, "rows": [first], "artifact_id": "pin"});
+        assert_eq!(
+            fit_offset_page_or_one(terminal.clone(), "rows", 9, 1024, 64 * 1024)?,
+            terminal
+        );
+        Ok(())
     }
 
     #[test]

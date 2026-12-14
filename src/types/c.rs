@@ -962,6 +962,7 @@ impl Attrs {
         FieldAttr {
             align: self.align,
             packed: self.packed,
+            align_capped: false,
         }
     }
 }
@@ -1854,6 +1855,25 @@ impl<'a> Parser<'a> {
         let (fields, mut fattrs) = self.members()?;
         self.expect_punct("}")?;
         self.attributes_opt(&mut attrs)?;
+        if let Some(n) = self.pack
+            && !layout::is_windows(self.abi)
+        {
+            // GCC caps a member's `aligned` at the pack value, except on a
+            // zero-width bitfield; MSVC's `__declspec(align)` wins over it.
+            // A bitfield whose `aligned` was above the pack value still
+            // aligns the struct to the pack value but is not moved for it.
+            for (f, a) in fields.iter().zip(fattrs.iter_mut()) {
+                if matches!(f.bits, Some((_, 0))) {
+                    continue;
+                }
+                if let Some(x) = a.align
+                    && x > n
+                {
+                    a.align = Some(n);
+                    a.align_capped = true;
+                }
+            }
+        }
         let pack = match (attrs.packed, self.pack) {
             // GCC: `packed` with a pack value in force packs the ordinary
             // members to 1 while bitfields keep min(natural, pack). The model

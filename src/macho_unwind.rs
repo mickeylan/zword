@@ -66,6 +66,26 @@ pub(crate) struct CallSite {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// How the rows of a second-level page must be ordered.
+///
+/// A linker writes one row per atom, and an address with several symbols
+/// (`_memcmp`, `_bcmp` and `__platform_memcmp` in macOS 27's dyld, an
+/// alias of hand-written code) has a row per symbol at one function offset.
+/// `objdump --unwind-info` and `dyld_info -unwind` list such runs, and
+/// libunwind's lookup (`UnwindCursor::getInfoFromCompactEncodingSection`)
+/// finds the entry `e` with `offset(e) <= pc < offset(e + 1)`: the last row
+/// of a run governs its address, and the rows before it cover no byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowOrder {
+    /// Strictly increasing offsets: a page with a run of equal offsets is
+    /// refused, with the whole index. Every analyzer and discovery rule
+    /// before sweep v148 reads the index so.
+    Strict,
+    /// Nondecreasing offsets, read as libunwind reads them: each run of
+    /// equal offsets is its last row. Offsets that decrease are refused.
+    Libunwind,
+}
+
 struct FirstLevel {
     function_offset: u32,
     page: usize,
@@ -79,6 +99,7 @@ struct UnwindRow {
 
 struct CompactIndex<'a> {
     bytes: &'a [u8],
+    order: RowOrder,
     first_level: Vec<FirstLevel>,
     common: Range<usize>,
     personalities: Range<usize>,
@@ -135,6 +156,7 @@ fn second_level(
     next: u32,
     common: &[u8],
     personality_count: usize,
+    order: RowOrder,
 ) -> Result<Vec<UnwindRow>, &'static str> {
     let kind = word(bytes, 0)?;
     let (header, entry_stride) = match kind {
@@ -182,15 +204,35 @@ fn second_level(
                 .ok_or("compact-unwind function offset overflow")?;
             (function_offset, encoding)
         };
-        if function_offset < first
-            || function_offset >= next
-            || !function_offset.is_multiple_of(4)
-            || rows.last().map_or(function_offset != first, |last| {
-                function_offset <= last.function_offset
-            })
-            || ((encoding & PERSONALITY_MASK) >> 28) as usize > personality_count
+        let personality = ((encoding & PERSONALITY_MASK) >> 28) as usize;
+        if order == RowOrder::Strict {
+            if function_offset < first
+                || function_offset >= next
+                || !function_offset.is_multiple_of(4)
+                || rows.last().map_or(function_offset != first, |last| {
+                    function_offset <= last.function_offset
+                })
+                || personality > personality_count
+            {
+                return Err("invalid compact-unwind function ordering or personality index");
+            }
+        } else if function_offset < first || function_offset >= next {
+            return Err("compact-unwind row is outside its first-level index range");
+        } else if !function_offset.is_multiple_of(4) {
+            return Err("unaligned compact-unwind function offset");
+        } else if rows.last().map_or(function_offset != first, |last| {
+            function_offset < last.function_offset
+        }) {
+            return Err("compact-unwind function offsets decrease within a page");
+        } else if personality > personality_count {
+            return Err("compact-unwind personality index exceeds the personality array");
+        }
+        // The last row of a run at one offset governs it (`RowOrder`).
+        if let Some(last) = rows.last_mut()
+            && last.function_offset == function_offset
         {
-            return Err("invalid compact-unwind function ordering or personality index");
+            last.encoding = encoding;
+            continue;
         }
         rows.push(UnwindRow {
             function_offset,
@@ -214,7 +256,7 @@ fn check_section(image_base: u64, section: Section<'_>) -> Result<(), &'static s
     Ok(())
 }
 
-fn read_index(bytes: &[u8]) -> Result<CompactIndex<'_>, &'static str> {
+fn read_index(bytes: &[u8], order: RowOrder) -> Result<CompactIndex<'_>, &'static str> {
     if word(bytes, 0)? != 1 {
         return Err("unsupported compact-unwind version");
     }
@@ -272,6 +314,7 @@ fn read_index(bytes: &[u8]) -> Result<CompactIndex<'_>, &'static str> {
 
     Ok(CompactIndex {
         bytes,
+        order,
         first_level,
         common,
         personalities,
@@ -280,9 +323,12 @@ fn read_index(bytes: &[u8]) -> Result<CompactIndex<'_>, &'static str> {
 }
 
 impl CompactIndex<'_> {
-    fn visit_rows(
+    /// The rows of every second-level page, with the first-level rows that
+    /// bound the page. The index ordering and each page are checked; the
+    /// LSDA descriptors are not read.
+    fn visit_pages(
         &self,
-        mut visit: impl FnMut(&UnwindRow, u32, Option<usize>) -> Result<(), &'static str>,
+        mut visit: impl FnMut(&FirstLevel, &FirstLevel, &[UnwindRow]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let bytes = self.bytes;
         for pair in self.first_level.windows(2) {
@@ -309,7 +355,19 @@ impl CompactIndex<'_> {
                 next.function_offset,
                 &bytes[self.common.clone()],
                 self.personalities.len() / 4,
+                self.order,
             )?;
+            visit(here, next, &rows)?;
+        }
+        Ok(())
+    }
+
+    fn visit_rows(
+        &self,
+        mut visit: impl FnMut(&UnwindRow, u32, Option<usize>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let bytes = self.bytes;
+        self.visit_pages(|here, next, rows| {
             let mut descriptors = bytes
                 .get(here.lsda_index..next.lsda_index)
                 .ok_or("compact-unwind LSDA index is out of bounds")?
@@ -336,8 +394,8 @@ impl CompactIndex<'_> {
             if descriptors.next().is_some() {
                 return Err("unmatched or conflicting compact-unwind LSDA descriptor");
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -346,12 +404,36 @@ impl CompactIndex<'_> {
 pub(crate) fn function_starts(
     image_base: u64,
     compact: Section<'_>,
+    order: RowOrder,
 ) -> Result<BTreeSet<u64>, &'static str> {
     check_section(image_base, compact)?;
     let mut starts = BTreeSet::new();
-    read_index(compact.bytes)?.visit_rows(|row, _, _| {
+    read_index(compact.bytes, order)?.visit_rows(|row, _, _| {
         if row.encoding != 0 && row.encoding & NOT_FUNCTION_START == 0 {
             starts.insert(image_address(image_base, row.function_offset)?);
+        }
+        Ok(())
+    })?;
+    Ok(starts)
+}
+
+/// Nonzero compact-unwind function-entry rows, read from the index and its
+/// second-level pages alone. [`function_starts`] also requires every LSDA
+/// descriptor to agree with its row, which the owners of cleanup code need;
+/// a row starts a function whether or not its descriptor can be matched.
+/// The caller checks the executable mapping of each address.
+pub(crate) fn function_row_starts(
+    image_base: u64,
+    compact: Section<'_>,
+    order: RowOrder,
+) -> Result<BTreeSet<u64>, &'static str> {
+    check_section(image_base, compact)?;
+    let mut starts = BTreeSet::new();
+    read_index(compact.bytes, order)?.visit_pages(|_, _, rows| {
+        for row in rows {
+            if row.encoding != 0 && row.encoding & NOT_FUNCTION_START == 0 {
+                starts.insert(image_address(image_base, row.function_offset)?);
+            }
         }
         Ok(())
     })?;
@@ -366,6 +448,7 @@ pub(crate) fn parse(
     compact: Section<'_>,
     lsda: Section<'_>,
     typed: bool,
+    order: RowOrder,
 ) -> Result<BTreeMap<u64, Owner>, &'static str> {
     for section in [compact, lsda] {
         check_section(image_base, section)?;
@@ -378,7 +461,7 @@ pub(crate) fn parse(
         return Err("overlapping Mach-O unwind sections");
     }
     let bytes = compact.bytes;
-    let index = read_index(bytes)?;
+    let index = read_index(bytes, order)?;
     let mut owners = BTreeMap::new();
     index.visit_rows(|row, end, descriptor| {
         let Some(descriptor) = descriptor else {
@@ -632,6 +715,14 @@ mod tests {
     }
 
     fn read(compact: &[u8], lsda: &[u8]) -> Result<BTreeMap<u64, Owner>, &'static str> {
+        read_as(compact, lsda, RowOrder::Strict)
+    }
+
+    fn read_as(
+        compact: &[u8],
+        lsda: &[u8],
+        order: RowOrder,
+    ) -> Result<BTreeMap<u64, Owner>, &'static str> {
         parse(
             BASE,
             Section {
@@ -645,7 +736,198 @@ mod tests {
                 bytes: lsda,
             },
             true,
+            order,
         )
+    }
+
+    fn section(bytes: &[u8]) -> Section<'_> {
+        Section {
+            address: BASE + 0x200,
+            file_offset: 0x8200,
+            bytes,
+        }
+    }
+
+    /// An index of one second-level page holding `rows` (function offset,
+    /// encoding), regular or compressed, with the LSDA descriptors `lsdas`
+    /// (function offset, LSDA offset), the layout of `compact`: one common
+    /// encoding (0x0200_0000) and one personality.
+    fn index_with(compressed: bool, rows: &[(u32, u32)], lsdas: &[(u32, u32)]) -> Vec<u8> {
+        let page = 60 + 8 * lsdas.len();
+        let mut bytes = vec![0; page];
+        for (index, value) in [1, 28, 1, 32, 1, 36, 2, 0x0200_0000, 0x400]
+            .into_iter()
+            .enumerate()
+        {
+            put32(&mut bytes, index * 4, value);
+        }
+        for (row, value) in [rows[0].0, page as u32, 60, 0x300, 0, page as u32]
+            .into_iter()
+            .enumerate()
+        {
+            put32(&mut bytes, 36 + row * 4, value);
+        }
+        for (index, &(function, lsda)) in lsdas.iter().enumerate() {
+            put32(&mut bytes, 60 + index * 8, function);
+            put32(&mut bytes, 64 + index * 8, lsda);
+        }
+        let mut body = vec![0; 12];
+        put32(&mut body, 0, if compressed { 3 } else { 2 });
+        let header = if compressed { 12 } else { 8 };
+        put16(&mut body, 4, header as u16);
+        put16(&mut body, 6, rows.len() as u16);
+        body.truncate(header);
+        if compressed {
+            let mut locals: Vec<u32> = Vec::new();
+            for &(function, encoding) in rows {
+                let index = if encoding == 0x0200_0000 {
+                    0
+                } else {
+                    let local = locals.iter().position(|&known| known == encoding);
+                    1 + local.unwrap_or_else(|| {
+                        locals.push(encoding);
+                        locals.len() - 1
+                    })
+                };
+                body.extend(((index as u32) << 24 | (function - rows[0].0)).to_le_bytes());
+            }
+            put16(&mut body, 8, (header + 4 * rows.len()) as u16);
+            put16(&mut body, 10, locals.len() as u16);
+            body.extend(locals.iter().flat_map(|local| local.to_le_bytes()));
+        } else {
+            for &(function, encoding) in rows {
+                body.extend(function.to_le_bytes());
+                body.extend(encoding.to_le_bytes());
+            }
+        }
+        bytes.extend(body);
+        bytes
+    }
+
+    const CLEANUP: u32 = 0x5400_000f;
+    const FRAME: u32 = 0x0200_0000;
+
+    #[test]
+    fn index_with_builds_the_compact_fixture() {
+        for compressed in [false, true] {
+            let built = index_with(
+                compressed,
+                &[(0x100, CLEANUP), (0x120, FRAME)],
+                &[(0x100, 0x300)],
+            );
+            assert_eq!(
+                read(&built, &LSDA).unwrap(),
+                read(&compact(compressed), &LSDA).unwrap()
+            );
+        }
+    }
+
+    /// A run of rows at one function offset, as an alias of hand-written
+    /// code has (`_memcmp`, `_bcmp` and `__platform_memcmp` in macOS 27's
+    /// dyld): the strict order refuses the whole index, and libunwind's
+    /// order reads the run as its last row, which governs the address and
+    /// owns its LSDA, with the next distinct offset as its end.
+    #[test]
+    fn libunwind_order_reads_a_run_of_rows_at_one_offset_as_its_last_row() {
+        for compressed in [false, true] {
+            let starts = |bytes: &[u8], order| function_row_starts(BASE, section(bytes), order);
+            let cleanup = |bytes: &[u8], order| function_starts(BASE, section(bytes), order);
+            let run = index_with(
+                compressed,
+                &[(0x100, CLEANUP), (0x120, 0), (0x120, FRAME), (0x140, 0)],
+                &[(0x100, 0x300)],
+            );
+            let strict = "invalid compact-unwind function ordering or personality index";
+            assert_eq!(starts(&run, RowOrder::Strict), Err(strict));
+            assert_eq!(cleanup(&run, RowOrder::Strict), Err(strict));
+            assert_eq!(read(&run, &LSDA), Err(strict));
+            let both = BTreeSet::from([BASE + 0x100, BASE + 0x120]);
+            assert_eq!(starts(&run, RowOrder::Libunwind), Ok(both.clone()));
+            assert_eq!(cleanup(&run, RowOrder::Libunwind), Ok(both));
+            let owners = read_as(&run, &LSDA, RowOrder::Libunwind).unwrap();
+            assert_eq!(owners.len(), 1);
+            let owner = &owners[&(BASE + 0x100)];
+            assert_eq!((owner.start, owner.end), (BASE + 0x100, BASE + 0x120));
+            assert_eq!(owner.status.as_ref().unwrap().rows.len(), 3);
+
+            // The last row governs: a run that ends in a row without
+            // unwind information starts no function there.
+            let last_empty = index_with(
+                compressed,
+                &[(0x100, CLEANUP), (0x120, FRAME), (0x120, 0)],
+                &[(0x100, 0x300)],
+            );
+            assert_eq!(
+                starts(&last_empty, RowOrder::Libunwind),
+                Ok(BTreeSet::from([BASE + 0x100]))
+            );
+
+            // The LSDA belongs to the run's last row, as libunwind finds it.
+            let owned_last = index_with(
+                compressed,
+                &[(0x100, FRAME), (0x100, CLEANUP), (0x120, FRAME)],
+                &[(0x100, 0x300)],
+            );
+            let owners = read_as(&owned_last, &LSDA, RowOrder::Libunwind).unwrap();
+            let owner = &owners[&(BASE + 0x100)];
+            assert_eq!((owner.start, owner.end), (BASE + 0x100, BASE + 0x120));
+            assert!(owner.status.is_ok());
+            let owned_first = index_with(
+                compressed,
+                &[(0x100, CLEANUP), (0x100, FRAME), (0x120, FRAME)],
+                &[(0x100, 0x300)],
+            );
+            assert_eq!(
+                read_as(&owned_first, &LSDA, RowOrder::Libunwind),
+                Err("compact-unwind LSDA descriptor disagrees with its function row")
+            );
+        }
+    }
+
+    /// Libunwind's order still refuses what libunwind could not read, each
+    /// with its own reason, and reads an index without runs as the strict
+    /// order does.
+    #[test]
+    fn libunwind_order_refuses_malformed_rows_precisely_and_agrees_elsewhere() {
+        for compressed in [false, true] {
+            let starts = |rows: &[(u32, u32)]| {
+                function_row_starts(
+                    BASE,
+                    section(&index_with(compressed, rows, &[])),
+                    RowOrder::Libunwind,
+                )
+            };
+            assert_eq!(
+                starts(&[(0x100, FRAME), (0x140, FRAME), (0x120, FRAME)]),
+                Err("compact-unwind function offsets decrease within a page")
+            );
+            assert_eq!(
+                starts(&[(0x100, FRAME), (0x122, FRAME)]),
+                Err("unaligned compact-unwind function offset")
+            );
+            assert_eq!(
+                starts(&[(0x100, FRAME), (0x120, 0x2000_0000 | FRAME)]),
+                Err("compact-unwind personality index exceeds the personality array")
+            );
+            if !compressed {
+                assert_eq!(
+                    starts(&[(0x100, FRAME), (0x300, FRAME)]),
+                    Err("compact-unwind row is outside its first-level index range")
+                );
+            }
+            for order in [RowOrder::Strict, RowOrder::Libunwind] {
+                let bytes = compact(compressed);
+                assert_eq!(
+                    read_as(&bytes, &LSDA, order),
+                    read(&bytes, &LSDA),
+                    "{order:?}"
+                );
+                assert_eq!(
+                    function_starts(BASE, section(&bytes), order),
+                    function_starts(BASE, section(&bytes), RowOrder::Strict)
+                );
+            }
+        }
     }
 
     #[test]
@@ -658,6 +940,7 @@ mod tests {
                     file_offset: 0x8200,
                     bytes,
                 },
+                RowOrder::Strict,
             )
         };
         for compressed in [false, true] {
@@ -673,6 +956,35 @@ mod tests {
             }
             put32(&mut bytes, 60, 0x104); // LSDA descriptor owner disagrees.
             assert!(starts(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn function_row_starts_do_not_depend_on_the_lsda_descriptors() {
+        let rows = |bytes: &[u8]| {
+            function_row_starts(
+                BASE,
+                Section {
+                    address: BASE + 0x200,
+                    file_offset: 0x8200,
+                    bytes,
+                },
+                RowOrder::Strict,
+            )
+        };
+        for compressed in [false, true] {
+            let mut bytes = compact(compressed);
+            let both = BTreeSet::from([BASE + 0x100, BASE + 0x120]);
+            assert_eq!(rows(&bytes).unwrap(), both);
+            put32(&mut bytes, 60, 0x104); // LSDA descriptor owner disagrees.
+            assert_eq!(rows(&bytes).unwrap(), both);
+            // A row that is no function start is still left out, and a
+            // page that is not in order still fails.
+            let encoding = if compressed { 28 } else { 88 };
+            put32(&mut bytes, encoding, 0x0200_0000 | NOT_FUNCTION_START);
+            assert_eq!(rows(&bytes).unwrap(), BTreeSet::from([BASE + 0x100]));
+            put32(&mut bytes, 36, 0x400); // First-level rows out of order.
+            assert!(rows(&bytes).is_err());
         }
     }
 
@@ -821,6 +1133,7 @@ mod tests {
                 bytes: &[],
             },
             true,
+            RowOrder::Strict,
         )
         .unwrap();
         assert_eq!(owners[&(BASE + 0x100)].lsda_file_offset, None);

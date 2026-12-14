@@ -1031,7 +1031,10 @@ impl Printer<'_> {
             Step::Elements(elements) => {
                 let shown = self.function.value(address);
                 let text = if elements < 0 {
-                    format!("-{}", literal(u128::from(elements.unsigned_abs())))
+                    ShortText::formatted(format_args!(
+                        "-{}",
+                        literal(u128::from(elements.unsigned_abs()))
+                    ))
                 } else {
                     literal(elements as u128)
                 };

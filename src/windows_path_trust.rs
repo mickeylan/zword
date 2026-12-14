@@ -207,19 +207,38 @@ pub mod windows_profile {
         Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), len) }.to_vec())
     }
 
-    fn current_user_sid() -> Result<Vec<u8>> {
+    #[doc(hidden)]
+    pub fn current_user_sid() -> Result<Vec<u8>> {
+        // SAFETY: the current process pseudo-handle is valid and is not closed.
+        process_user_sid(unsafe { GetCurrentProcess() })
+    }
+
+    /// Read the user SID of a live local process identified by the kernel.
+    #[doc(hidden)]
+    pub fn local_process_user_sid(pid: u32) -> Result<Vec<u8>> {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: OpenProcess takes an identifier and returns an owned handle.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        ensure!(!process.is_null(), "cannot open local process");
+        let process = Token(process);
+        process_user_sid(process.0)
+    }
+
+    fn process_user_sid(process: HANDLE) -> Result<Vec<u8>> {
         let mut handle = std::ptr::null_mut();
-        let process = unsafe { GetCurrentProcess() };
         ensure!(
             unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut handle) } != 0,
-            "cannot open current process token"
+            "cannot open process token"
         );
         let token = Token(handle);
         let mut len = 0_u32;
         unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut len) };
         ensure!(
             (std::mem::size_of::<TOKEN_USER>()..=4096).contains(&(len as usize)),
-            "invalid current process user token"
+            "invalid process user token"
         );
         let capacity = len;
         let mut data = vec![0_usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
@@ -227,12 +246,9 @@ pub mod windows_profile {
             unsafe {
                 GetTokenInformation(token.0, TokenUser, data.as_mut_ptr().cast(), len, &mut len)
             } != 0,
-            "cannot read current process user token"
+            "cannot read process user token"
         );
-        ensure!(
-            len <= capacity,
-            "current process user token grew unexpectedly"
-        );
+        ensure!(len <= capacity, "process user token grew unexpectedly");
         let user = unsafe { std::ptr::read(data.as_ptr().cast::<TOKEN_USER>()) };
         copy_sid(user.User.Sid)
     }
@@ -627,6 +643,7 @@ pub mod windows_profile {
         FutureChildMutation,
         ConfidentialDirectory,
         Executable,
+        LinkedConfig,
         PrivateFile,
     }
 
@@ -651,6 +668,12 @@ pub mod windows_profile {
             status == 0,
             "cannot inspect Windows path permissions ({status})"
         );
+        if matches!(rule, Rule::LinkedConfig) {
+            ensure!(
+                copy_sid(owner)? == current_user_sid()?,
+                "linked configuration must belong to the current user"
+            );
+        }
         if !trusted_sid(owner, trusted) {
             // An owner can rewrite the access list at will. An untrusted
             // owner is refused even when orphaned: only entries of the
@@ -703,7 +726,7 @@ pub mod windows_profile {
                     | GENERIC_READ
                     | GENERIC_EXECUTE
             }
-            Rule::Executable => {
+            Rule::Executable | Rule::LinkedConfig => {
                 replacement
                     | FILE_WRITE_DATA
                     | FILE_APPEND_DATA
@@ -1207,6 +1230,37 @@ pub mod windows_profile {
         trusted_acl(file, Rule::PrivateFile, &trusted_sids()?)
     }
 
+    /// Bind a user configuration link or its open target to an owner and
+    /// file ID, refusing access rules that allow untrusted modification.
+    #[doc(hidden)]
+    pub fn linked_config_identity(file: &File) -> Result<(u64, [u8; 16])> {
+        trusted_acl(file, Rule::LinkedConfig, &trusted_sids()?)?;
+        let id = identity(file)?;
+        Ok((id.0, id.1))
+    }
+
+    /// Set the owner of an open configuration file or link to the current
+    /// user. The caller must hold WRITE_OWNER on the object itself.
+    #[doc(hidden)]
+    pub fn set_config_owner_to_user(file: &File) -> Result<()> {
+        let mut user = aligned_sid(&current_user_sid()?);
+        // SAFETY: the file handle and the aligned copy of the token's SID
+        // stay live through the call. Only the owner field is supplied.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle().cast(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                user.as_mut_ptr().cast(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        ensure!(status == 0, "cannot set configuration owner ({status})");
+        Ok(())
+    }
+
     /// An access list of full control for the user, SYSTEM and
     /// Administrators, inherited by everything below when `inherit`.
     fn private_acl(trusted: &[Vec<u8>], inherit: bool) -> Result<Vec<usize>> {
@@ -1537,6 +1591,94 @@ pub mod windows_profile {
             "confidential directory gained entries during ACL repair"
         );
         pin.verify()
+    }
+
+    /// The self-relative descriptor of a configuration file. Only the
+    /// system supplies its bytes, and only an empty replacement receives it.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct ConfigDacl(Vec<u32>);
+
+    impl ConfigDacl {
+        pub fn read(file: &File) -> Result<Self> {
+            use windows_sys::Win32::Security::GetKernelObjectSecurity;
+
+            // A descriptor and its one ACL (16-bit ACL size).
+            let mut descriptor = vec![0u32; 32768];
+            let mut needed = 0;
+            // SAFETY: the handle stays open and the aligned buffer covers the supplied length.
+            let ok = unsafe {
+                GetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION,
+                    descriptor.as_mut_ptr().cast(),
+                    std::mem::size_of_val(descriptor.as_slice()) as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error()).context("reading config permissions");
+            }
+            descriptor.truncate((needed as usize).div_ceil(4));
+            Ok(Self(descriptor))
+        }
+
+        pub fn apply_to_empty_file(&self, file: &File) -> Result<()> {
+            use windows_sys::Win32::Security::{
+                GetSecurityDescriptorControl, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED,
+                SetKernelObjectSecurity,
+            };
+
+            ensure!(
+                file.metadata()?.len() == 0,
+                "config staging file is not empty"
+            );
+            let mut descriptor = self.0.clone();
+            let mut control = 0;
+            let mut revision = 0;
+            // SAFETY: read() obtained this descriptor from GetKernelObjectSecurity.
+            let ok = unsafe {
+                GetSecurityDescriptorControl(
+                    descriptor.as_mut_ptr().cast(),
+                    &mut control,
+                    &mut revision,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error()).context("reading config inheritance");
+            }
+            let mut flags = DACL_SECURITY_INFORMATION;
+            if control & SE_DACL_PROTECTED != 0 {
+                flags |= PROTECTED_DACL_SECURITY_INFORMATION;
+            }
+            // SetKernelObjectSecurity retains AUTO_INHERITED only if the
+            // incoming descriptor also requests automatic inheritance.
+            if control & SE_DACL_AUTO_INHERITED != 0 {
+                // SAFETY: the descriptor is a writable copy of the system descriptor.
+                let ok = unsafe {
+                    SetSecurityDescriptorControl(
+                        descriptor.as_mut_ptr().cast(),
+                        SE_DACL_AUTO_INHERIT_REQ,
+                        SE_DACL_AUTO_INHERIT_REQ,
+                    )
+                };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("copying config inheritance");
+                }
+            }
+            // SAFETY: both the descriptor and the exclusive handle stay live through the call.
+            let ok = unsafe {
+                SetKernelObjectSecurity(file.as_raw_handle(), flags, descriptor.as_mut_ptr().cast())
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error()).context("copying config permissions");
+            }
+            ensure!(
+                &Self::read(file)? == self,
+                "config permissions changed during setup"
+            );
+            Ok(())
+        }
     }
 
     pub fn protect_empty_file(file: &File) -> Result<()> {
@@ -2309,6 +2451,30 @@ pub mod windows_profile {
             );
             let owner = unsafe { std::ptr::read(data.as_ptr().cast::<TOKEN_OWNER>()) };
             copy_sid(owner.Owner)
+        }
+
+        #[test]
+        fn linked_config_requires_user_ownership_even_with_a_private_acl() -> Result<()> {
+            let root = crate::strings::fixtures::Scratch::new("linked-config");
+            let path = root.0.join("saved.json");
+            drop(create_private_generated_file(&path)?);
+            let file = OpenOptions::new()
+                .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | WRITE_OWNER)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            if default_owner_sid()? != current_user_sid()? {
+                let error = linked_config_identity(&file)
+                    .expect_err("accepted a linked config owned by the token's default group");
+                assert_eq!(
+                    error.to_string(),
+                    "linked configuration must belong to the current user"
+                );
+            } else {
+                linked_config_identity(&file)?;
+            }
+            set_config_owner_to_user(&file)?;
+            linked_config_identity(&file)?;
+            Ok(())
         }
 
         #[test]

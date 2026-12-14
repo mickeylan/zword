@@ -1143,6 +1143,85 @@ fn compare_cases() -> Vec<Case> {
             ));
         }
     }
+    for (outer, inner) in [(Pred::Sge, Pred::Sgt), (Pred::Uge, Pred::Ugt)] {
+        cases.push(case(
+            SELECT_REPEATED_INTEGER_COMPARE,
+            format!("nested complementary compares: {outer:?}, {inner:?}"),
+            0,
+            move |s, bits, _| {
+                let (x, y, yes, no) = (s.int(bits), s.int(bits), s.k(1, bits), s.k(0, bits));
+                let c = s.cmp(outer, x, y);
+                let redundant = s.cmp(inner, y, x);
+                let f = s.op(
+                    Op::Select {
+                        c: redundant,
+                        t: no,
+                        f: x,
+                    },
+                    bits,
+                );
+                Some(s.op(Op::Select { c, t: yes, f }, bits))
+            },
+        ));
+    }
+    cases.push(case(
+        SELECT_EQUAL_ZERO,
+        "zero fallback under an inequality",
+        0,
+        |s, bits, _| {
+            let (x, one, zero) = (s.int(bits), s.k(1, bits), s.k(0, bits));
+            let c = s.cmp(Pred::Ne, x, zero);
+            Some(s.op(Op::Select { c, t: one, f: x }, bits))
+        },
+    ));
+    for (pred, op, swapped) in [
+        (Pred::Ne, BinaryOp::Subtract, false),
+        (Pred::Eq, BinaryOp::Subtract, false),
+        (Pred::Ne, BinaryOp::Add, false),
+        (Pred::Eq, BinaryOp::Add, true),
+    ] {
+        cases.push(case(
+            SELECT_EQUAL_SUBTRACT_ZERO,
+            format!("x {pred:?} k selects x {op:?} k on equality, swapped {swapped}"),
+            1,
+            move |s, bits, k| {
+                let tested = k[0] & low_mask(bits);
+                // x - 0 is x: SUB_ZERO, not this rule.
+                (tested != 0).then_some(())?;
+                let right = match op {
+                    BinaryOp::Add => tested.wrapping_neg() & low_mask(bits),
+                    _ => tested,
+                };
+                let (x, constant, right, immediate) = (
+                    s.int(bits),
+                    s.k(tested, bits),
+                    s.k(right, bits),
+                    s.k(1, bits),
+                );
+                let c = if swapped {
+                    s.cmp(pred, constant, x)
+                } else {
+                    s.cmp(pred, x, constant)
+                };
+                let difference = s.op(Op::Bin(op, x, right), bits);
+                Some(s.op(
+                    match pred {
+                        Pred::Eq => Op::Select {
+                            c,
+                            t: difference,
+                            f: immediate,
+                        },
+                        _ => Op::Select {
+                            c,
+                            t: immediate,
+                            f: difference,
+                        },
+                    },
+                    bits,
+                ))
+            },
+        ));
+    }
     cases
 }
 
@@ -1557,6 +1636,209 @@ fn simplify_pattern(before: Function) -> Pair {
     simplify_pattern_with_options(before, &rules_only())
 }
 
+#[test]
+fn integer_select_folds_require_the_profile_and_keep_independent_loads() {
+    let mut sketch = Sketch::new();
+    let (memory, address, x, y) = (
+        sketch.memory(),
+        sketch.int(32),
+        sketch.int(32),
+        sketch.int(32),
+    );
+    let first = sketch.cmp(Pred::Sge, x, y);
+    let second = sketch.cmp(Pred::Slt, x, y);
+    let (yes, no) = (sketch.k(1, 32), sketch.k(0, 32));
+    let load = sketch.op(
+        Op::Load {
+            mem: memory,
+            addr: address,
+        },
+        32,
+    );
+    let unreachable_load = sketch.op(
+        Op::Select {
+            c: second,
+            t: no,
+            f: load,
+        },
+        32,
+    );
+    let root = sketch.op(
+        Op::Select {
+            c: first,
+            t: yes,
+            f: unreachable_load,
+        },
+        32,
+    );
+    let guarded = Options {
+        arm_predicated_selects: true,
+        ..rules_only()
+    };
+    let pair = simplify_pattern_with_options(sketch.returning(root), &guarded);
+    assert_eq!(pair.stats.fired(SELECT_REPEATED_INTEGER_COMPARE), 0);
+    assert!(
+        pair.after
+            .values
+            .iter()
+            .any(|value| matches!(value.op, Op::Load { .. }))
+    );
+
+    let mut sketch = Sketch::new();
+    let (x, y, yes, no) = (
+        sketch.int(32),
+        sketch.int(32),
+        sketch.k(1, 32),
+        sketch.k(0, 32),
+    );
+    let first = sketch.cmp(Pred::Sge, x, y);
+    let second = sketch.cmp(Pred::Ult, x, y);
+    let different_signedness = sketch.op(
+        Op::Select {
+            c: second,
+            t: no,
+            f: x,
+        },
+        32,
+    );
+    let root = sketch.op(
+        Op::Select {
+            c: first,
+            t: yes,
+            f: different_signedness,
+        },
+        32,
+    );
+    let pair = simplify_pattern_with_options(sketch.returning(root), &guarded);
+    assert_eq!(pair.stats.fired(SELECT_REPEATED_INTEGER_COMPARE), 0);
+
+    let mut sketch = Sketch::new();
+    let (x, one, zero) = (sketch.int(32), sketch.k(1, 32), sketch.k(0, 32));
+    let c = sketch.cmp(Pred::Ne, x, zero);
+    let root = sketch.op(Op::Select { c, t: one, f: x }, 32);
+    let pair = simplify_pattern(sketch.returning(root));
+    assert_eq!(pair.stats.fired(SELECT_EQUAL_ZERO), 0);
+    assert!(matches!(
+        pair.after.values[returned(&pair.after, 0) as usize].op,
+        Op::Select { .. }
+    ));
+}
+
+/// The subtract-to-zero select (profile bit 62) needs its option, the
+/// compared SSA value itself at one width, the compared constant, and the
+/// equality arm; a load the comparison reads survives in the comparison.
+#[test]
+fn subtract_zero_select_requires_the_profile_and_exact_operands() {
+    let guarded = Options {
+        arm_predicated_selects: true,
+        arm_subtract_zero_selects: true,
+        ..rules_only()
+    };
+    // Builds `x pred k ? 1 : (y - j)` over a 32-bit `x`; `narrow` compares
+    // the low byte of `x` with an 8-bit `k` instead.
+    let build =
+        |pred: Pred, k: u128, j: u128, other_operand: bool, narrow: bool, swap_arms: bool| {
+            let mut sketch = Sketch::new();
+            let (x, y) = (sketch.int(32), sketch.int(32));
+            let c = if narrow {
+                let low = sketch.op(Op::Extract { lo: 0, v: x }, 8);
+                let constant = sketch.k(k, 8);
+                sketch.cmp(pred, low, constant)
+            } else {
+                let constant = sketch.k(k, 32);
+                sketch.cmp(pred, x, constant)
+            };
+            let subtracted = sketch.k(j, 32);
+            let left = if other_operand { y } else { x };
+            let difference = sketch.op(Op::Bin(BinaryOp::Subtract, left, subtracted), 32);
+            let one = sketch.k(1, 32);
+            let (t, f) = if swap_arms {
+                (difference, one)
+            } else {
+                (one, difference)
+            };
+            let root = sketch.op(Op::Select { c, t, f }, 32);
+            sketch.returning(root)
+        };
+    let positive = build(Pred::Ne, 8, 8, false, false, false);
+    let pair = simplify_pattern_with_options(positive.clone(), &guarded);
+    assert_eq!(pair.stats.fired(SELECT_EQUAL_SUBTRACT_ZERO), 1);
+    // The Boolean rule then gives the widened comparison.
+    assert!(matches!(
+        pair.after.values[returned(&pair.after, 0) as usize].op,
+        Op::Ext { signed: false, .. }
+    ));
+    // Earlier profiles keep the select.
+    for options in [
+        rules_only(),
+        Options {
+            arm_predicated_selects: true,
+            ..rules_only()
+        },
+    ] {
+        let pair = simplify_pattern_with_options(positive.clone(), &options);
+        assert_eq!(pair.stats.fired(SELECT_EQUAL_SUBTRACT_ZERO), 0);
+        assert!(matches!(
+            pair.after.values[returned(&pair.after, 0) as usize].op,
+            Op::Select { .. }
+        ));
+    }
+    for (name, function) in [
+        ("other constant", build(Pred::Ne, 8, 7, false, false, false)),
+        ("other operand", build(Pred::Ne, 8, 8, true, false, false)),
+        (
+            "ordered compare",
+            build(Pred::Ult, 8, 8, false, false, false),
+        ),
+        ("narrow compare", build(Pred::Ne, 8, 8, false, true, false)),
+        ("inequality arm", build(Pred::Ne, 8, 8, false, false, true)),
+        (
+            "equality arm of ==",
+            build(Pred::Eq, 8, 8, false, false, false),
+        ),
+    ] {
+        let pair = simplify_pattern_with_options(function, &guarded);
+        assert_eq!(pair.stats.fired(SELECT_EQUAL_SUBTRACT_ZERO), 0, "{name}");
+    }
+
+    // A loaded value stays read by the surviving comparison.
+    let mut sketch = Sketch::new();
+    let (memory, address) = (sketch.memory(), sketch.int(32));
+    let load = sketch.op(
+        Op::Load {
+            mem: memory,
+            addr: address,
+        },
+        32,
+    );
+    let (one, minus_one) = (sketch.k(1, 32), sketch.k(0xffff_ffff, 32));
+    let c = sketch.cmp(Pred::Ne, load, one);
+    let difference = sketch.op(Op::Bin(BinaryOp::Add, load, minus_one), 32);
+    let root = sketch.op(
+        Op::Select {
+            c,
+            t: minus_one,
+            f: difference,
+        },
+        32,
+    );
+    let pair = simplify_pattern_with_options(sketch.returning(root), &guarded);
+    assert_eq!(pair.stats.fired(SELECT_EQUAL_SUBTRACT_ZERO), 1);
+    let after = &pair.after;
+    let Op::Select { c, t, f } = after.values[returned(after, 0) as usize].op else {
+        panic!(
+            "the select stays: {:?}",
+            after.values[returned(after, 0) as usize].op
+        );
+    };
+    assert!(matches!(after.values[f as usize].op, Op::Const(_)));
+    assert!(matches!(after.values[t as usize].op, Op::Const(_)));
+    let Op::Cmp { a, .. } = after.values[c as usize].op else {
+        panic!("the comparison stays");
+    };
+    assert!(matches!(after.values[a as usize].op, Op::Load { .. }));
+}
+
 fn simplify_pattern_with_options(before: Function, options: &Options) -> Pair {
     let mut after = before.clone();
     let stats = simplify::run(&mut after, options);
@@ -1620,6 +1902,11 @@ fn exhaustive(case: &Case, bits: u16, constants: &[u128]) -> Option<u64> {
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
         mba_add: case.rule == MBA_ADD,
         mba_carry_add: case.rule == MBA_CARRY_ADD,
+        arm_predicated_selects: matches!(
+            case.rule,
+            SELECT_REPEATED_INTEGER_COMPARE | SELECT_EQUAL_ZERO
+        ),
+        arm_subtract_zero_selects: case.rule == SELECT_EQUAL_SUBTRACT_ZERO,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);
@@ -1724,6 +2011,11 @@ fn random(
         aarch64_signed_add: case.rule == COND_AARCH64_SIGNED_ADD,
         mba_add: case.rule == MBA_ADD,
         mba_carry_add: case.rule == MBA_CARRY_ADD,
+        arm_predicated_selects: matches!(
+            case.rule,
+            SELECT_REPEATED_INTEGER_COMPARE | SELECT_EQUAL_ZERO
+        ),
+        arm_subtract_zero_selects: case.rule == SELECT_EQUAL_SUBTRACT_ZERO,
         ..rules_only()
     };
     let pair = simplify_pattern_with_options(sketch.returning(root), &options);

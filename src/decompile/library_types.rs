@@ -119,6 +119,18 @@ pub enum ProtoSource {
     /// types its body gives its parameters and its result (the
     /// callee-types layer, [`BodySignature`]). Inferred.
     CalleeBody,
+    /// The constant format string of a printf-style call: the argument of
+    /// a `%s` conversion is a `char *` (the entry-spill-types layer). Like
+    /// [`ProtoSource::CalleeBody`], it types only what nothing documented
+    /// types.
+    FormatString,
+}
+
+impl ProtoSource {
+    /// Evidence that types a group only when no documented fact does.
+    fn is_weak(self) -> bool {
+        matches!(self, ProtoSource::CalleeBody | ProtoSource::FormatString)
+    }
 }
 
 /// A C type as the pass uses it.
@@ -610,6 +622,11 @@ pub struct Typing {
     /// call's prototype whose type is an integer or a pointer, outside a
     /// variadic tail, with the parameter's spelling and size in bytes.
     argument_types: Vec<(ValueId, String, u8)>,
+    /// The entry-spill-types layer (`PassSet::ENTRY_SPILL_TYPES`): each
+    /// load of a frame slot that only holds the entry value of an argument
+    /// register (`Pass::entry_spills`), with that register. The loads are
+    /// joined to the entry value, so they and the parameter share a type.
+    spill_loads: IdMap<ValueId, VarId>,
 }
 
 /// A callee whose prototype declares no result.
@@ -806,6 +823,11 @@ struct Pass<'a> {
     /// The use-types layer (`PassSet::USE_TYPES`), over the array-types
     /// layer and the ones below it.
     use_types: bool,
+    /// The entry-spill-types layer (`PassSet::ENTRY_SPILL_TYPES`), over
+    /// the use-types layer: a frame slot that only holds the entry value of
+    /// an argument register joins its loads to that value
+    /// (`Pass::entry_spills`).
+    spills: bool,
 }
 
 /// The width of the integer type `ty` points at, if it is a pointer to one.
@@ -904,6 +926,7 @@ pub fn infer_layers(
         callee_types,
         false,
         false,
+        false,
     )
 }
 
@@ -924,6 +947,7 @@ pub fn infer_all(
     callee_types: Option<&'static SemanticProfile>,
     arrays: bool,
     use_types: bool,
+    spills: bool,
 ) -> Typing {
     let Some(abi) = AbiId::default_for(format, architecture) else {
         return Typing::default();
@@ -958,6 +982,7 @@ pub fn infer_all(
             .flatten(),
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
         use_types: use_types && arrays && propagated && named && declarations && readable,
+        spills: spills && use_types && arrays && propagated && named && declarations && readable,
     };
     if propagated && named && declarations && readable {
         pass.bodies = pass.collect_bodies(callee_types);
@@ -1011,6 +1036,7 @@ pub fn void_call_results(
         layouts: None,
         scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
         use_types: false,
+        spills: false,
     };
     pass.bodies = pass.collect_bodies(callee_types);
     let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
@@ -1400,6 +1426,82 @@ impl<'a> Pass<'a> {
         facts
     }
 
+    /// The entry-spill-types layer: a `char *` for each argument a `%s`
+    /// conversion of a printf-style call's constant format string consumes
+    /// (`calls::printf_string_arguments`), as facts that type only what no
+    /// documented fact types. Only the System V AMD64 and AAPCS64
+    /// conventions, whose integer-class arguments take the next integer
+    /// location whatever the floating-point ones do, and a call whose
+    /// arguments recovery laid out from the function's prototype.
+    fn format_facts(
+        &self,
+        calls: &[(&RecoveredCall, Option<ValueId>)],
+        facts: &mut BTreeMap<ValueId, Vec<Fact>>,
+    ) {
+        let mut no_slots: BTreeMap<Slot, Vec<Fact>> = BTreeMap::new();
+        let mut string: Option<Rc<LibType>> = None;
+        for &(call, _) in calls {
+            let Some((CallSig::Proto(row), Mapping::ByIndex, _)) = self.signature(call) else {
+                continue;
+            };
+            if !row.is_variadic()
+                || !matches!(
+                    call.convention.or(self.convention),
+                    Some(CallConvention::SysvAmd64 | CallConvention::Aapcs64)
+                )
+            {
+                continue;
+            }
+            let fixed = row.params().count();
+            let Some(format) = fixed.checked_sub(1).and_then(|index| call.args.get(index)) else {
+                continue;
+            };
+            let Op::Const(constant) = self.value(format.value).op else {
+                continue;
+            };
+            let Some((text, false)) = u64::try_from(constant.get())
+                .ok()
+                .and_then(|address| self.callees.string_at(address))
+            else {
+                continue;
+            };
+            let Some(strings) = calls::printf_string_arguments(row.symbol(), &text) else {
+                continue;
+            };
+            let via: Rc<str> = row.symbol().into();
+            let ty = string
+                .get_or_insert_with(|| {
+                    Rc::new(LibType::pointer(
+                        "char *",
+                        self.model.pointer_bytes(),
+                        Pointee::Type(Rc::new(LibType::integer("char", 1, true))),
+                        "i8",
+                        "int8_t",
+                    ))
+                })
+                .clone();
+            for (offset, is_string) in strings.into_iter().enumerate() {
+                let index = fixed + offset;
+                let Some(arg) = call.args.get(index) else {
+                    break;
+                };
+                if !is_string {
+                    continue;
+                }
+                let role: Rc<str> = format!("argument {index} (a %s of the format)").into();
+                self.argument_fact(
+                    arg.value,
+                    &ty,
+                    ProtoSource::FormatString,
+                    &via,
+                    &role,
+                    facts,
+                    &mut no_slots,
+                );
+            }
+        }
+    }
+
     /// The recovered argument that holds parameter `index`.
     fn argument(&self, call: &RecoveredCall, mapping: Mapping, index: usize) -> Option<ValueId> {
         match mapping {
@@ -1755,6 +1857,121 @@ impl<'a> Pass<'a> {
         }
     }
 
+    /// The entry-spill-types layer: the frame slots that only hold the
+    /// entry value of an argument register, each with the loads that read
+    /// it back (code built without optimization spills every argument
+    /// register to its own slot at entry and reloads it at each use).
+    ///
+    /// A slot qualifies when its one store, in the entry block (which runs
+    /// before every other block) and before any other access of its bytes
+    /// there, stores the whole entry value of an argument register; every
+    /// other access of its bytes is a load of exactly the slot; and every
+    /// frame address the code lets go of (to a call, into memory, into a
+    /// join) lies above the slot, so a callee given one reaches only an
+    /// object above it (the alias assumption the text's header states). A
+    /// frame address stepped by a computed amount could reach any slot: the
+    /// function then has none. Each load then reads the stored entry value.
+    fn entry_spills(&self) -> Vec<(ValueId, Vec<ValueId>)> {
+        let (Some(sp), Some(convention)) = (self.sp, self.convention) else {
+            return Vec::new();
+        };
+        let function = self.function;
+        let registers = calls::argument_registers(convention);
+        let pointer_bits = u16::from(self.model.pointer_bytes()) * 8;
+        let argument_entry = |value: ValueId| {
+            let value = self.value(value);
+            matches!(value.op, Op::LiveIn(var) if registers.iter().any(|name| function.var_is(var, name)))
+                && value.bits == pointer_bits
+                && value.class == super::hir::Class::Int
+        };
+        // Most functions store no argument register to the frame: they
+        // need no readers index for the rest.
+        if !self.live.iter().any(|&id| {
+            matches!(self.value(id).op, Op::Store { addr, v, .. }
+                if argument_entry(v) && calls::entry_stack_offset(function, addr, sp).is_some())
+        }) {
+            return Vec::new();
+        }
+        // (offset, bytes, value, stored value) of each frame access.
+        let mut accesses: Vec<(i64, i64, ValueId, Option<ValueId>)> = Vec::new();
+        let mut lowest_escape: Option<i64> = None;
+        for index in 0..function.values.len() {
+            let id = index as ValueId;
+            // An effect the IR does not model may write any memory.
+            if matches!(self.value(id).op, Op::OpaqueEffect { memory: true, .. }) {
+                return Vec::new();
+            }
+            let Some(offset) = calls::entry_stack_offset(function, id, sp) else {
+                continue;
+            };
+            for &user in self.users().of(id) {
+                let value = self.value(user);
+                match value.op {
+                    Op::Load { addr, .. } if addr == id => {
+                        accesses.push((offset, i64::from(value.bits / 8), user, None));
+                    }
+                    Op::Store { addr, v, .. } if addr == id && v != id => {
+                        let bits = self.value(v).bits;
+                        accesses.push((offset, i64::from(bits / 8), user, Some(v)));
+                    }
+                    Op::Bin(..) if calls::entry_stack_offset(function, user, sp).is_some() => {}
+                    // A step by a computed amount: any slot may be reached.
+                    Op::Bin(..) | Op::Not(_) | Op::Neg(_) => return Vec::new(),
+                    Op::Cmp { .. } | Op::Flags { .. } => {}
+                    // The stack pointer a call is given: below it the call
+                    // pushes its return address, above it the callee reads
+                    // only the stack arguments, which the caller stores
+                    // there itself (each store an access of its own here).
+                    Op::Call(ref site)
+                        if !matches!(site.target, Target::Indirect { value } if value == id)
+                            && site.args.iter().all(|arg| {
+                                arg.value != id
+                                    || matches!(arg.loc, super::hir::ArgLoc::Register(var) if var == sp)
+                            }) => {}
+                    _ => {
+                        lowest_escape = Some(lowest_escape.map_or(offset, |low| low.min(offset)));
+                    }
+                }
+            }
+        }
+        let Some(entry_block) = function.blocks.first() else {
+            return Vec::new();
+        };
+        let position = |id: ValueId| entry_block.body.iter().position(|&body| body == id);
+        let mut spills = Vec::new();
+        for &(offset, bytes, store, stored) in &accesses {
+            let Some(entry) = stored else {
+                continue;
+            };
+            if !argument_entry(entry) || lowest_escape.is_some_and(|low| offset + bytes > low) {
+                continue;
+            }
+            let Some(at) = position(store) else {
+                continue;
+            };
+            let mut loads = Vec::new();
+            let mut sound = true;
+            for &(other, other_bytes, id, other_stored) in &accesses {
+                if id == store || other + other_bytes <= offset || offset + bytes <= other {
+                    continue;
+                }
+                let exact = other == offset && other_bytes == bytes;
+                let before = position(id).is_some_and(|other_at| other_at < at);
+                if other_stored.is_some() || !exact || before {
+                    sound = false;
+                    break;
+                }
+                loads.push(id);
+            }
+            if sound && !loads.is_empty() {
+                loads.sort_unstable();
+                loads.dedup();
+                spills.push((entry, loads));
+            }
+        }
+        spills
+    }
+
     /// The base and constant offset of an address, when it is a value plus
     /// a constant (or a value alone).
     fn split(&self, address: ValueId) -> (ValueId, i64) {
@@ -1807,7 +2024,10 @@ impl<'a> Pass<'a> {
         // The callee-types layer: what the callees' own texts say types
         // only the groups no prototype or declaration types, so a type
         // documented for a value is never contradicted by an inferred one.
-        let weak = self.body_facts(&calls);
+        let mut weak = self.body_facts(&calls);
+        if self.spills {
+            self.format_facts(&calls, &mut weak);
+        }
         // Nothing to type: the groups are not needed.
         if seeds.is_empty() && slot_seeds.is_empty() && entry.is_none() && weak.is_empty() {
             return self.untyped(&calls);
@@ -1830,6 +2050,21 @@ impl<'a> Pass<'a> {
                     if a != b {
                         parent[a.max(b) as usize] = a.min(b);
                     }
+                }
+            }
+        }
+        // The entry-spill-types layer: a frame slot that only holds the
+        // entry value of an argument register is that value at each load.
+        let spills = if self.spills {
+            self.entry_spills()
+        } else {
+            Vec::new()
+        };
+        for (entry, loads) in &spills {
+            for &load in loads {
+                let (a, b) = (find(&mut parent, *entry), find(&mut parent, load));
+                if a != b {
+                    parent[a.max(b) as usize] = a.min(b);
                 }
             }
         }
@@ -1882,13 +2117,11 @@ impl<'a> Pass<'a> {
                 entry.1.extend(list.iter().cloned());
             }
             // A group with a documented fact (or one derived from such)
-            // takes no fact from a callee's own text (callee-types layer).
+            // takes no fact from a callee's own text (callee-types layer)
+            // or a format string (entry-spill-types layer).
             for (_, list) in by_root.values_mut() {
-                if list
-                    .iter()
-                    .any(|fact| fact.source != ProtoSource::CalleeBody)
-                {
-                    list.retain(|fact| fact.source != ProtoSource::CalleeBody);
+                if list.iter().any(|fact| !fact.source.is_weak()) {
+                    list.retain(|fact| !fact.source.is_weak());
                 }
             }
             groups = Vec::new();
@@ -2000,6 +2233,29 @@ impl<'a> Pass<'a> {
                     }
                 }
             }
+            // The entry-spill-types layer: an entry value joined to the
+            // loads of its spill slot, as a phi would join it.
+            for (entry, _) in &spills {
+                let root = find(&mut parent, *entry);
+                if let Some(index) = group_roots.iter().position(|&group| group == root) {
+                    if !groups[index].members.contains(entry) && !joined.contains(&(*entry, index))
+                    {
+                        joined.push((*entry, index));
+                    }
+                } else if let Some(index) = conflict_roots.iter().position(|&c| c == root)
+                    && !conflicts[index].members.contains(entry)
+                {
+                    conflicts[index].members.push(*entry);
+                }
+            }
+        }
+        let mut spill_loads = IdMap::default();
+        for (entry, loads) in &spills {
+            if let Op::LiveIn(register) = self.value(*entry).op {
+                for &load in loads {
+                    spill_loads.insert(load, register);
+                }
+            }
         }
         let mut typing = Typing {
             groups,
@@ -2020,6 +2276,7 @@ impl<'a> Pass<'a> {
             prototyped: Default::default(),
             integer_args: Default::default(),
             argument_types: Vec::new(),
+            spill_loads,
         };
         self.check(&mut typing);
         if self.readable {
@@ -3378,6 +3635,33 @@ impl Rendered<'_> {
         Some(&self.typing()?.groups[group].ty.spelling)
     }
 
+    /// The entry-spill-types layer: whether `load` reads the spill slot of
+    /// the parameter in `register` and has the parameter's printed type
+    /// (`Pass::entry_spills`): the load then prints as the parameter.
+    pub fn spill_joined(&self, register: VarId, load: ValueId) -> bool {
+        let Some(typing) = self.typing() else {
+            return false;
+        };
+        let Some(&group) = self.params.get(&register) else {
+            return false;
+        };
+        typing.spill_loads.get(&load) == Some(&register)
+            && typing.group_of.get(&load) == Some(&group)
+    }
+
+    /// The entry-spill-types layer: whether `value` is printed as a
+    /// pointer of a library type.
+    pub fn pointer_value(&self, value: ValueId) -> bool {
+        let Some(typing) = self.typing() else {
+            return false;
+        };
+        typing.group_of.get(&value).is_some_and(|&group| {
+            typing.groups[group].not_rendered.is_none()
+                && !self.blocked.contains(&group)
+                && typing.groups[group].ty.is_pointer()
+        })
+    }
+
     /// The type of the parameter in `var`.
     pub fn param_type(&self, var: VarId) -> Option<&str> {
         match self.params.get(&var) {
@@ -3411,6 +3695,7 @@ impl Rendered<'_> {
             ProtoSource::Declared => "declared",
             ProtoSource::DebugInfo => "debug_info",
             ProtoSource::CalleeBody => "callee_body",
+            ProtoSource::FormatString => "format_string",
         };
         let mut via: Vec<String> = group
             .facts
@@ -3643,6 +3928,7 @@ impl Rendered<'_> {
             ProtoSource::Declared => "declared",
             ProtoSource::DebugInfo => "debug_info",
             ProtoSource::CalleeBody => "callee_body",
+            ProtoSource::FormatString => "format_string",
         };
         let push = |list: &mut Vec<TypedName>,
                     total: &mut usize,

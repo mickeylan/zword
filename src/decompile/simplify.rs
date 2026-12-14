@@ -99,6 +99,10 @@ pub struct Options {
     pub mba_add: bool,
     /// Recover addition from XOR and a shifted carry.
     pub mba_carry_add: bool,
+    /// Resolve integer selects from successive ARM32 predicated writes.
+    pub arm_predicated_selects: bool,
+    /// Resolve an ARM32 subtraction proven zero on an equality arm.
+    pub arm_subtract_zero_selects: bool,
 }
 
 impl Default for Options {
@@ -110,6 +114,8 @@ impl Default for Options {
             aarch64_signed_add: false,
             mba_add: false,
             mba_carry_add: false,
+            arm_predicated_selects: false,
+            arm_subtract_zero_selects: false,
         }
     }
 }
@@ -226,7 +232,10 @@ pub struct Cx<'a> {
     user_offsets: Vec<u32>,
     users: Vec<u32>,
     /// Users gained since the user lists were built.
-    extra_users: IdMap<ValueId, Vec<ValueId>>,
+    /// Most values gain one or two: those stay inline.
+    extra_users: IdMap<ValueId, smallvec::SmallVec<[ValueId; 4]>>,
+    /// The users `requeue_users` gathers, kept between calls.
+    found_users: Vec<ValueId>,
     queue: VecDeque<ValueId>,
     queued: Vec<bool>,
     rewrites: Vec<u8>,
@@ -265,13 +274,15 @@ fn kind_index(kind: Kind) -> usize {
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
 fn rule_buckets(options: &Options) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 12] = [const { OnceLock::new() }; 12];
+    static BUCKETS: [OnceLock<RuleBuckets>; 48] = [const { OnceLock::new() }; 48];
     let conditions = options.conditions;
     let signed_add = conditions && options.aarch64_signed_add;
     let index = usize::from(conditions)
         + usize::from(signed_add)
         + 3 * usize::from(options.mba_add)
-        + 6 * usize::from(options.mba_carry_add);
+        + 6 * usize::from(options.mba_carry_add)
+        + 12 * usize::from(options.arm_predicated_selects)
+        + 24 * usize::from(options.arm_subtract_zero_selects);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
@@ -279,6 +290,13 @@ fn rule_buckets(options: &Options) -> &'static RuleBuckets {
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
                 && (rule.id != rules::MBA_ADD || options.mba_add)
                 && (rule.id != rules::MBA_CARRY_ADD || options.mba_carry_add)
+                && (options.arm_predicated_selects
+                    || !matches!(
+                        rule.id,
+                        rules::SELECT_REPEATED_INTEGER_COMPARE | rules::SELECT_EQUAL_ZERO
+                    ))
+                && (rule.id != rules::SELECT_EQUAL_SUBTRACT_ZERO
+                    || options.arm_subtract_zero_selects)
             {
                 buckets[kind_index(rule.kind)].push(rule);
                 if rule.kind == Kind::Bin {
@@ -386,6 +404,7 @@ impl<'a> Cx<'a> {
             user_offsets,
             users,
             extra_users: IdMap::default(),
+            found_users: Vec::new(),
             queue: VecDeque::new(),
             queued: vec![false; count],
             rewrites: vec![0; count],
@@ -932,7 +951,8 @@ impl<'a> Cx<'a> {
 
     /// Queue everything that reads `v` or a value `v` stands for.
     fn requeue_users(&mut self, v: ValueId) {
-        let mut found = Vec::new();
+        let mut found = std::mem::take(&mut self.found_users);
+        found.clear();
         let mut member = v;
         let mut members = 0u64;
         loop {
@@ -950,14 +970,14 @@ impl<'a> Cx<'a> {
                 break;
             }
         }
-        if !self.spend(found.len() as u64 + members) {
-            return;
-        }
-        for user in found {
-            if self.forward[user as usize] == user && self.block_of[user as usize] != NONE {
-                self.enqueue(user);
+        if self.spend(found.len() as u64 + members) {
+            for &user in &found {
+                if self.forward[user as usize] == user && self.block_of[user as usize] != NONE {
+                    self.enqueue(user);
+                }
             }
         }
+        self.found_users = found;
     }
 
     fn note_fired(&mut self, rule: RuleId) {
@@ -1117,11 +1137,13 @@ impl<'a> Cx<'a> {
             .iter()
             .flat_map(|block| block.phis.iter().copied())
             .collect();
+        // Empty again after each root: one list serves them all.
+        let mut frames: Vec<(ValueId, smallvec::SmallVec<[ValueId; 4]>, usize)> = Vec::new();
+        let mut members: smallvec::SmallVec<[ValueId; 4]> = smallvec::SmallVec::new();
         for root in phis {
             if index[root as usize] != NONE {
                 continue;
             }
-            let mut frames: Vec<(ValueId, smallvec::SmallVec<[ValueId; 4]>, usize)> = Vec::new();
             let Some(inputs) = self.phi_inputs(root) else {
                 continue;
             };
@@ -1165,7 +1187,7 @@ impl<'a> Cx<'a> {
                 if low[node as usize] != index[node as usize] {
                     continue;
                 }
-                let mut members = Vec::new();
+                members.clear();
                 while let Some(member) = stack.pop() {
                     on_stack[member as usize] = false;
                     members.push(member);
@@ -1180,13 +1202,25 @@ impl<'a> Cx<'a> {
 
     fn collapse_group(&mut self, members: &[ValueId]) {
         let mut outside = None;
-        let group: IdSet<ValueId> = members.iter().copied().collect();
+        // Most groups are one phi: a set only for the larger ones.
+        let group: IdSet<ValueId> = if members.len() > 8 {
+            members.iter().copied().collect()
+        } else {
+            IdSet::default()
+        };
+        let in_group = |input: &ValueId| {
+            if members.len() > 8 {
+                group.contains(input)
+            } else {
+                members.contains(input)
+            }
+        };
         for &member in members {
             let Some(inputs) = self.phi_inputs(member) else {
                 return;
             };
             for input in inputs {
-                if group.contains(&input) {
+                if in_group(&input) {
                     continue;
                 }
                 match outside {
@@ -1248,8 +1282,22 @@ impl<'a> Cx<'a> {
             self.function.blocks[block]
                 .term
                 .map_operands(|operand| find_in(forward, operand));
-            let mut phis = Vec::new();
-            let mut body = Vec::new();
+            // Counted first, so each list is made once at its size.
+            let (mut phi_count, mut body_count) = (0, 0);
+            let mut id = self.head[block];
+            while id != NONE {
+                let op = &self.function.values[id as usize].op;
+                if self.forward[id as usize] == id && !op.is_leaf() {
+                    if matches!(op, Op::Phi { .. }) {
+                        phi_count += 1;
+                    } else {
+                        body_count += 1;
+                    }
+                }
+                id = self.next[id as usize];
+            }
+            let mut phis = Vec::with_capacity(phi_count);
+            let mut body = Vec::with_capacity(body_count);
             let mut id = self.head[block];
             while id != NONE {
                 let op = &self.function.values[id as usize].op;

@@ -70,6 +70,15 @@ def eval_slice(tree: str, opt: str, project: str, stem: str, dec: str, c_path: s
     by_binary, best = _project_cfgs(tree, opt, project)
     source_cfgs = resolved_source_for_binary(stem, by_binary, best, function_owners=None)
     dr = load_decompilation(Path(c_path), dec, Path(binary))
+    # A backend's VariableInfo, kept in a sidecar because the stored artifact
+    # format has no place for it (DecBench's in-process pipeline evaluates the
+    # backend's result in memory, variables included).
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import zword_backend
+
+    zword_backend.attach_variables(dr, Path(c_path))
     t0 = time.time()
     results = evaluate_decompilation(dr, source_cfgs or None, metrics, False, None)
     keepset = set(keep) if keep is not None else None

@@ -607,3 +607,165 @@ fn keys_and_structure_values_an_export_prints_are_plain_when_written() {
     assert!(validate_value("interop.struct", &json!({"kind": "x\ny"})).is_ok());
     assert_eq!(fresh(root, &binary_id).len(), 4);
 }
+
+/// The files a sequence of batches writes, digested with every outcome.
+/// The batches exercise each way a value moves while it is staged: a key
+/// set several times in one batch, set then removed, removed then set,
+/// restored with its own source, unchanged, and replaced from an earlier
+/// revision. Revision 32 writes a snapshot.
+fn written_digest(name: &str) -> String {
+    let (scratch, binary_id) = store(name);
+    let root = &scratch.0;
+    let mut digest = Sha256::new();
+    let mut record = |applied: Applied| digest.update(format!("{applied:?}\n").as_bytes());
+    let first = vec![
+        Edit::set(FUNCTION_NAME, "0x1000", "first"),
+        Edit::set(NOTE, "twice", "one"),
+        Edit::set(NOTE, "twice", "two"),
+        Edit::set(NOTE, "twice", "three"),
+        Edit::set(NOTE, "same", "same"),
+        Edit::set(NOTE, "same", "same"),
+        Edit::set(NOTE, "gone", "soon"),
+        Edit::remove(NOTE, "gone"),
+        Edit::remove(NOTE, "back"),
+        Edit::set(NOTE, "back", "again"),
+        Edit::Restore {
+            kind: "x.data".to_owned(),
+            key: "restored".to_owned(),
+            value: json!({"from": "elsewhere", "n": [1, 2, 3]}),
+            by: Some(Source::User),
+            author: Some("exporter".to_owned()),
+            time_ms: Some(7),
+        },
+        Edit::set(NOTE, "twice", "four"),
+        Edit::remove(NOTE, "twice"),
+        Edit::set(NOTE, "twice", "five"),
+        Edit::set("type.struct", "header", json!({"fields": [{"name": "a"}]})),
+    ];
+    record(apply_owned_at(root, &binary_id, first.clone(), &options("a"), 1_000).unwrap());
+    // The same batch again: every edit but the in-batch history is unchanged.
+    record(apply_at(root, &binary_id, &first, &options("a"), 2_000).unwrap());
+    record(
+        apply_at(
+            root,
+            &binary_id,
+            &[
+                Edit::set(NOTE, "back", "changed"),
+                Edit::set(NOTE, "back", "changed twice"),
+                Edit::remove("x.data", "restored"),
+                Edit::set(NOTE, "same", "same"),
+                Edit::set(FUNCTION_NAME, "0x1000", "renamed"),
+            ],
+            &WriteOptions {
+                by: Source::User,
+                ..Default::default()
+            },
+            3_000,
+        )
+        .unwrap(),
+    );
+    // A batch over several staging chunks whose late edits replace and
+    // remove values set in its first chunk.
+    let mut large: Vec<Edit> = (0..9_000)
+        .map(|n| Edit::set(NOTE, format!("large-{n}"), format!("value {n}")))
+        .collect();
+    for n in (0..9_000).step_by(97) {
+        large.push(Edit::set(NOTE, format!("large-{n}"), format!("again {n}")));
+    }
+    for n in (0..9_000).step_by(211) {
+        large.push(Edit::remove(NOTE, format!("large-{n}")));
+    }
+    large.push(Edit::set(NOTE, "large-1", "value 1"));
+    record(apply_owned_at(root, &binary_id, large, &options("c"), 3_500).unwrap());
+    let mut step = 0;
+    while load(root, &binary_id).unwrap().revision() < 33 {
+        step += 1;
+        let applied = apply_at(
+            root,
+            &binary_id,
+            &[Edit::set(
+                NOTE,
+                format!("step-{}", step % 5),
+                format!("{step}"),
+            )],
+            &options("b"),
+            4_000 + step,
+        )
+        .unwrap();
+        assert!(matches!(applied, Applied::Applied { .. }), "{applied:?}");
+        record(applied);
+    }
+    let directory = set_directory(root, &binary_id, false).unwrap().unwrap();
+    for revision in 1..=33 {
+        let path = log_path(&directory, revision);
+        digest.update(path.file_name().unwrap().to_str().unwrap().as_bytes());
+        digest.update(fs::read(&path).unwrap());
+    }
+    let snapshot = fs::read(snapshot_path(&directory, 32)).unwrap();
+    digest.update(&snapshot);
+    format!("{:x}", digest.finalize())
+}
+
+#[test]
+fn written_files_are_the_bytes_the_copying_writer_wrote() {
+    // The digest of the files and outcomes the writer wrote before it moved
+    // values and streamed files.
+    assert_eq!(
+        written_digest("annot-bytes"),
+        "84aff8b9351a8f946c43775144981580eab6f4a69395445e75c89c31f086c5a8"
+    );
+}
+
+#[test]
+fn unstaging_gives_every_value_back() {
+    let edits = vec![
+        Edit::set(NOTE, "a", "one"),
+        Edit::set(NOTE, "a", "two"),
+        Edit::set(NOTE, "b", "kept"),
+        Edit::remove(NOTE, "b"),
+        Edit::set("x.data", "c", json!([1, 2])),
+        Edit::set(NOTE, "d", "unchanged"),
+    ];
+    let mut base = AnnotationSet::default();
+    let _ = base.insert(
+        NOTE,
+        "d",
+        Entry {
+            value: json!("unchanged"),
+            by: Source::Agent,
+            author: None,
+            time_ms: 1,
+            revision: 0,
+        },
+    );
+    let (stripped, mut values) = split_batch(edits.clone());
+    let original: Vec<Option<Value>> = edits
+        .iter()
+        .map(|edit| match edit {
+            Edit::Set { value, .. } | Edit::Restore { value, .. } => Some(value.clone()),
+            Edit::Remove { .. } => None,
+        })
+        .collect();
+    let options = WriteOptions::default();
+    let staged = stage(&base, &stripped, &mut values, &options, 5).unwrap();
+    assert_eq!(staged.stored, vec![0, 1, 2, 3, 4]);
+    assert_eq!(staged.next.get(NOTE, "a").unwrap().value, json!("two"));
+    unstage(staged.next, &stripped, &mut values, &staged.stored);
+    let restored = std::mem::take(&mut values).into_vec();
+    assert_eq!(restored, original);
+    let mut values = Spare(
+        restored
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, value)| Some((index as u32, value?)))
+            .collect(),
+    )
+    .restore(edits.len());
+    // Staged again on another state, the batch gives the same result.
+    let again = stage(&base, &stripped, &mut values, &options, 5).unwrap();
+    assert_eq!(
+        again.outcomes.into_vec(&Spare(Vec::new())).len(),
+        edits.len()
+    );
+    assert_eq!(again.next.len(), 3);
+}

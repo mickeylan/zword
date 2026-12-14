@@ -14,6 +14,8 @@ use crate::{
     store::{open_snapshot, validate_binary_id},
 };
 
+mod macho_linkage;
+
 pub const MAX_SYMBOL_PAGE: usize = 256;
 const MAX_NAME_QUERY_BYTES: usize = 512;
 const MAX_NAME_CHARS: usize = 1024;
@@ -133,6 +135,10 @@ pub struct SymbolRow {
     pub slots: Vec<ImportSlot>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub slots_truncated: bool,
+    /// For the Mach-O imports and exports views: the dyld tables that
+    /// name the entry, with what each recorded.
+    #[serde(flatten)]
+    pub linkage: Option<Box<macho_linkage::Linkage>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -249,6 +255,102 @@ pub fn page_with_snapshot(
     )
 }
 
+/// Sections listed by [`macho_sections`]; `total` counts them all.
+pub const MAX_MACHO_SECTIONS: usize = 256;
+
+/// One Mach-O section as its load command declares it.
+#[derive(Debug, Clone, Serialize)]
+pub struct MachSectionRow {
+    pub segment: String,
+    pub name: String,
+    /// Preferred virtual address.
+    pub address: u64,
+    pub size: u64,
+    /// File offset of the first byte (same base as the other offsets of
+    /// the view); absent for zero-fill sections and a zero `offset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset: Option<u64>,
+    /// `SECTION_TYPE` of `flags`, by its `<mach-o/loader.h>` name less
+    /// `S_` (`regular`, `zerofill`, `cstring_literals`, `symbol_stubs`, ...).
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// The whole `flags` field: type and attributes.
+    pub flags: u32,
+    /// `S_ATTR_PURE_INSTRUCTIONS` or `S_ATTR_SOME_INSTRUCTIONS`.
+    pub instructions: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MachSections {
+    pub total: usize,
+    pub sections: Vec<MachSectionRow>,
+}
+
+fn section_type(flags: u32) -> &'static str {
+    match flags & 0xff {
+        0x0 => "regular",
+        0x1 => "zerofill",
+        0x2 => "cstring_literals",
+        0x3 => "4byte_literals",
+        0x4 => "8byte_literals",
+        0x5 => "literal_pointers",
+        0x6 => "non_lazy_symbol_pointers",
+        0x7 => "lazy_symbol_pointers",
+        0x8 => "symbol_stubs",
+        0x9 => "mod_init_func_pointers",
+        0xa => "mod_term_func_pointers",
+        0xb => "coalesced",
+        0xc => "gb_zerofill",
+        0xd => "interposing",
+        0xe => "16byte_literals",
+        0xf => "dtrace_dof",
+        0x10 => "lazy_dylib_symbol_pointers",
+        0x11 => "thread_local_regular",
+        0x12 => "thread_local_zerofill",
+        0x13 => "thread_local_variables",
+        0x14 => "thread_local_variable_pointers",
+        0x15 => "thread_local_init_function_pointers",
+        0x16 => "init_func_offsets",
+        _ => "other",
+    }
+}
+
+/// The section table of a thin Mach-O image or slice view, at most
+/// [`MAX_MACHO_SECTIONS`] rows. `Ok(None)` for any other artifact.
+pub fn macho_sections(root: &Path, snapshot: &Path) -> Result<Option<MachSections>> {
+    let mut source = match nav_format::open(root, snapshot)? {
+        Opened::Image(source, _) => source,
+        Opened::Unsupported(_) => return Ok(None),
+    };
+    let Some(layout) = nav_format::parse(&mut source)? else {
+        return Ok(None);
+    };
+    let Details::Mach(mach) = &layout.details else {
+        return Ok(None);
+    };
+    let base = source.base;
+    Ok(Some(MachSections {
+        total: mach.section_table.len(),
+        sections: mach
+            .section_table
+            .iter()
+            .take(MAX_MACHO_SECTIONS)
+            .map(|section| MachSectionRow {
+                segment: section.segment.clone(),
+                name: section.name.clone(),
+                address: section.address,
+                size: section.size,
+                file_offset: (section.offset != 0
+                    && !matches!(section.flags & 0xff, 0x1 | 0xc | 0x12))
+                .then(|| base + section.offset),
+                kind: section_type(section.flags),
+                flags: section.flags,
+                instructions: section.flags & 0x8000_0400 != 0,
+            })
+            .collect(),
+    }))
+}
+
 /// Every symbol row of an ELF or thin Mach-O image, up to `max_rows`, for
 /// building a name index. `Ok(None)` means the format has no symbol tables
 /// this module reads (PE, or not a native image).
@@ -357,6 +459,55 @@ fn macho_bindings_from(
     mach: &Mach,
     max_bindings: usize,
 ) -> Result<(Vec<IndirectBinding>, bool)> {
+    walk_macho_indirect(source, mach, max_bindings, |entry, name| {
+        IndirectBinding {
+            address: entry.address,
+            stub: entry.section_type == S_SYMBOL_STUBS,
+            name: if mach.is_64 {
+                display_table_name(name)
+            } else {
+                // The 32-bit walk validated the entire name.
+                String::from_utf8_lossy(name).into_owned()
+            },
+        }
+    })
+}
+
+const S_SYMBOL_STUBS: u32 = 0x8;
+
+/// One stub or symbol pointer the indirect symbol table binds to a symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndirectEntry {
+    pub address: u64,
+    /// The section type: `S_SYMBOL_STUBS`, `S_NON_LAZY_SYMBOL_POINTERS`,
+    /// `S_LAZY_SYMBOL_POINTERS` or `S_LAZY_DYLIB_SYMBOL_POINTERS`.
+    pub section_type: u32,
+    /// Index of the entry in the indirect symbol table.
+    pub entry: u64,
+    /// The symbol table index the entry names.
+    pub symbol: u32,
+}
+
+/// The stubs and symbol pointers of a Mach-O image with the symbols the
+/// indirect symbol table names for them, at most `max_entries`, and
+/// whether the tables were unreadable or bounded.
+pub(crate) fn macho_indirect_entries(
+    source: &mut Source,
+    mach: &Mach,
+    max_bindings: usize,
+) -> Result<(Vec<IndirectEntry>, bool)> {
+    // The linkage join already has symbol names indexed by nlist row.
+    walk_macho_indirect(source, mach, max_bindings, |entry, _| entry)
+}
+
+/// Validate names in place. Only the standalone binding view needs to
+/// materialize the text; the linkage join keeps just the symbol index.
+fn walk_macho_indirect<T>(
+    source: &mut Source,
+    mach: &Mach,
+    max_bindings: usize,
+    mut keep: impl FnMut(IndirectEntry, &[u8]) -> T,
+) -> Result<(Vec<T>, bool)> {
     const LC_SEGMENT: u32 = 0x1;
     const LC_SEGMENT_64: u32 = 0x19;
     const LC_SYMTAB: u32 = 0x2;
@@ -616,10 +767,10 @@ fn macho_bindings_from(
                         .position(|&b| b == 0)?;
                     let name = std::str::from_utf8(&tail[..end]).ok()?;
                     (!name.is_empty() && !name.chars().any(char::is_control))
-                        .then(|| name.to_owned())
+                        .then_some(name.as_bytes())
                 })
             } else {
-                table_name(&strings, u64::from(e.u32(row, 0)))
+                table_name_bytes(&strings, u64::from(e.u32(row, 0)))
             };
             let Some(name) = name else {
                 partial = true;
@@ -631,11 +782,15 @@ fn macho_bindings_from(
             if bindings.len() == max_bindings {
                 return Ok((bindings, true));
             }
-            bindings.push(IndirectBinding {
-                address: address.wrapping_add(index * stride),
+            bindings.push(keep(
+                IndirectEntry {
+                    address: address.wrapping_add(index * stride),
+                    section_type: kind,
+                    entry,
+                    symbol,
+                },
                 name,
-                stub: kind == STUBS,
-            });
+            ));
         }
     }
     Ok((bindings, partial))
@@ -733,12 +888,20 @@ fn page_from_source_bounded(
         Details::Mach(mach) => {
             // Every Mach-O layout warning reports a damaged load command.
             reader.partial |= !layout.warnings.is_empty();
-            reader.mach(mach)?;
-            &[
-                "export trie (LC_DYLD_INFO, LC_DYLD_EXPORTS_TRIE)",
-                "bind opcodes and chained fixups import tables",
-                "indirect symbol table",
-            ]
+            match query.view {
+                SymbolView::Imports => {
+                    macho_linkage::read(&mut reader, &layout, mach)?;
+                    macho_linkage::IMPORTS_NOT_READ
+                }
+                SymbolView::Exports => {
+                    macho_linkage::read(&mut reader, &layout, mach)?;
+                    macho_linkage::EXPORTS_NOT_READ
+                }
+                _ => {
+                    reader.mach(mach)?;
+                    macho_linkage::SYMTAB_VIEWS_NOT_READ
+                }
+            }
         }
     };
     let total = reader.matched;
@@ -797,6 +960,17 @@ struct Reader<'a> {
 /// rows. A name longer than the window is cut exactly as before; one that
 /// reaches the end of the table without a terminator is still not a name.
 fn table_name(bytes: &[u8], index: u64) -> Option<String> {
+    table_name_bytes(bytes, index).map(display_table_name)
+}
+
+fn display_table_name(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect()
+}
+
+fn table_name_bytes(bytes: &[u8], index: u64) -> Option<&[u8]> {
     const WINDOW: usize = 4 * MAX_NAME_CHARS + 1;
     let rest = bytes.get(usize::try_from(index).ok()?..)?;
     let window = &rest[..rest.len().min(WINDOW)];
@@ -805,12 +979,7 @@ fn table_name(bytes: &[u8], index: u64) -> Option<String> {
         None if window.len() == WINDOW => WINDOW - 1,
         None => return None,
     };
-    Some(
-        String::from_utf8_lossy(&rest[..end])
-            .chars()
-            .take(MAX_NAME_CHARS)
-            .collect(),
-    )
+    Some(&rest[..end])
 }
 
 impl Reader<'_> {
@@ -1062,6 +1231,7 @@ impl Reader<'_> {
                         library_ordinal: None,
                         slots: Vec::new(),
                         slots_truncated: false,
+                        linkage: None,
                     });
                 }
                 if dynamic {
@@ -1369,6 +1539,7 @@ impl Reader<'_> {
                 library_ordinal: two_level.then_some(ordinal),
                 slots: Vec::new(),
                 slots_truncated: false,
+                linkage: None,
             });
         }
         Ok(())
@@ -1610,6 +1781,90 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn macho_import_joins_bound_section_and_source_probes() {
+        // Each pointer names one of 64 duplicate nlist imports. The section
+        // containing it comes after 64 unrelated, file-backed sections.
+        let original = indirect_fixture();
+        let mut bytes = vec![0; 0x4000];
+        let section = 32 + 72;
+        let shift = 64 * 80;
+        bytes[..section].copy_from_slice(&original[..section]);
+        bytes[section + shift..368 + shift].copy_from_slice(&original[section..368]);
+        let symtab = 32 + 232 + shift;
+        let dysymtab = symtab + 24;
+        let got = section + shift + 80;
+        for (at, value) in [
+            (20, 336 + shift as u32),
+            (32 + 4, 232 + shift as u32),
+            (32 + 32, 0x4000),
+            (32 + 48, 0x4000),
+            (32 + 64, 66),
+            (section + shift + 40, 0), // omit the stubs
+            (got + 32, 0x2000),
+            (got + 40, 64 * 8),
+            (got + 48, 0x2000),
+            (got + 68, 0),
+            (symtab + 8, 0x3000),
+            (symtab + 12, 64),
+            (symtab + 16, 0x3400),
+            (dysymtab + 56, 0x3500),
+            (dysymtab + 60, 64),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[0x3400..0x3410].copy_from_slice(&original[0x600..0x610]);
+        for i in 0..64 {
+            let at = section + i * 80;
+            let offset = 0x1f00 + i as u32;
+            let address = 0x1_0000_0000_u64 + u64::from(offset);
+            bytes[at + 32..at + 40].copy_from_slice(&address.to_le_bytes());
+            bytes[at + 40] = 1;
+            bytes[at + 48..at + 52].copy_from_slice(&offset.to_le_bytes());
+            bytes[0x3000 + 16 * i..0x3010 + 16 * i].copy_from_slice(&original[0x500..0x510]);
+            bytes[0x3500 + 4 * i] = i as u8;
+        }
+        macho_linkage::JOIN_PROBES.set(0);
+        let page = read_bytes(bytes, "imports", MAX_CALL_TABLE_BYTES);
+        let linkage = named(&page, "symtab", "_malloc")
+            .linkage
+            .as_deref()
+            .unwrap();
+        assert_eq!(linkage.bindings_total, 64);
+        assert_eq!(linkage.bindings[0].section.as_deref(), Some("__TEXT,__got"));
+        // One source check plus binary search over at most two boundaries
+        // per section. A linear scan of either list exceeds this bound.
+        let probes = macho_linkage::JOIN_PROBES.get();
+        assert!((64..=64 * 10).contains(&probes), "{probes} join probes");
+    }
+
+    #[test]
+    fn macho_imports_bound_duplicate_sources_and_count_the_first_indirect_entry_once() {
+        let mut bytes = indirect_fixture();
+        let count = 32 + 232 + 12;
+        bytes[count..count + 4].copy_from_slice(&16_u32.to_le_bytes());
+        for i in 1..16 {
+            bytes.copy_within(0x500..0x510, 0x500 + 16 * i);
+        }
+        let page = read_bytes(bytes, "imports", MAX_CALL_TABLE_BYTES);
+        assert_eq!(page.status, SymbolStatus::Partial);
+        assert!(page.warnings.iter().any(|s| s.contains("sources")));
+        let row = named(&page, "symtab", "_malloc");
+        let linkage = row.linkage.as_deref().unwrap();
+        assert_eq!(linkage.sources.len(), 8);
+        assert_eq!(linkage.sources[7].index, 7);
+        assert!(linkage.issues.contains(&"sources_truncated"));
+        assert_eq!(serde_json::to_value(row).unwrap()["sources_total"], 17);
+        assert_eq!(linkage.bindings_total, 3);
+    }
+
+    #[test]
+    fn macho_indirect_entries_do_not_own_symbol_names() {
+        // The join uses the nlist index. Even a million references to one
+        // long name should only retain plain records in the entry vector.
+        assert!(!std::mem::needs_drop::<IndirectEntry>());
+    }
+
     fn indirect_macho32_fixture() -> Vec<u8> {
         let mut bytes = vec![0_u8; 0x800];
         let put = |bytes: &mut [u8], at: usize, value: u32| {
@@ -1790,6 +2045,212 @@ mod tests {
         let (bindings, partial) = macho_bindings_from(&mut source, mach, 1).unwrap();
         assert_eq!(bindings.len(), 1);
         assert!(partial);
+    }
+
+    /// The imports view joins each nlist import with the stubs and symbol
+    /// pointers the indirect symbol table binds to it; the other views
+    /// still list the symbol table alone.
+    #[test]
+    fn macho_imports_carry_their_stub_and_pointer_slots() {
+        let page = read_bytes(indirect_fixture(), "imports", MAX_CALL_TABLE_BYTES);
+        assert_eq!(page.status, SymbolStatus::Complete, "{:?}", page.warnings);
+        assert_eq!(page.total, 2);
+        let indirect = page
+            .tables
+            .iter()
+            .find(|table| table.table == "indirect_symbols")
+            .unwrap();
+        assert_eq!(
+            (indirect.state, indirect.entries, indirect.file_offset),
+            ("present", 4, Some(0x700))
+        );
+        let slots = |name: &str| {
+            let row = named(&page, "symtab", name);
+            let linkage = row.linkage.as_deref().unwrap();
+            let tables: Vec<_> = linkage.sources.iter().map(|s| s.table).collect();
+            assert_eq!(tables, ["symtab", "indirect_symbols"], "{name}");
+            linkage
+                .bindings
+                .iter()
+                .map(|b| (b.address, b.kind, b.section.clone().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            slots("_free"),
+            [
+                (0x1_0000_0400, "stub", "__TEXT,__stubs".to_owned()),
+                (
+                    0x1_0000_0808,
+                    "non_lazy_symbol_pointer",
+                    "__TEXT,__got".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            slots("_malloc"),
+            [(0x1_0000_040c, "stub", "__TEXT,__stubs".to_owned())]
+        );
+        // `_free` is named by indirect entry 0, at the table's start.
+        let free = named(&page, "symtab", "_free").linkage.as_deref().unwrap();
+        assert_eq!(free.sources[1].index, 0);
+        assert_eq!(free.sources[1].entry_file_offset, Some(0x700));
+        assert!(
+            page.not_read
+                .iter()
+                .all(|text| !text.contains("indirect symbol table:"))
+        );
+
+        let all = read_bytes(indirect_fixture(), "all", MAX_CALL_TABLE_BYTES);
+        assert!(all.symbols.iter().all(|row| row.linkage.is_none()));
+        assert!(
+            all.not_read
+                .iter()
+                .any(|text| text.contains("view imports"))
+        );
+    }
+
+    /// A dylib linked by ld64.lld with chained fixups
+    /// (`tests/fixtures/macho_fixups/README.md`). `dyld_info -imports
+    /// -exports` lists `_puts` from the flat namespace and the exports
+    /// `_call` 0x470, `_msg` 0x8008 and `_table` 0x8000; `nm -m` agrees.
+    #[test]
+    fn real_chained_dylib_matches_dyld_info() {
+        let bytes =
+            include_bytes!("../tests/fixtures/macho_fixups/lld-arm64-chained.dylib").to_vec();
+        let imports = read_bytes(bytes.clone(), "imports", MAX_CALL_TABLE_BYTES);
+        assert_eq!(
+            imports.status,
+            SymbolStatus::Complete,
+            "{:?}",
+            imports.warnings
+        );
+        assert_eq!(imports.total, 1);
+        let puts = &imports.symbols[0];
+        assert_eq!(puts.name, "_puts");
+        let linkage = puts.linkage.as_deref().unwrap();
+        let chained = linkage
+            .sources
+            .iter()
+            .find(|source| source.table == "chained_fixups")
+            .unwrap();
+        assert_eq!(chained.library.as_deref(), Some("(dynamic lookup)"));
+        assert_eq!(chained.library_ordinal, Some(-2));
+        // `otool -Iv`: the stub at 0x4ac and the GOT slot at 0x4000 name
+        // `_puts`; llvm-objdump --dyld-info: __DATA_CONST __got 0x4000 bind.
+        let slots: Vec<_> = linkage
+            .bindings
+            .iter()
+            .map(|b| (b.address, b.kind, b.section.as_deref(), b.tables.clone()))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                (
+                    0x4ac,
+                    "stub",
+                    Some("__TEXT,__stubs"),
+                    vec!["indirect_symbols"]
+                ),
+                (
+                    0x4000,
+                    "non_lazy_symbol_pointer",
+                    Some("__DATA_CONST,__got"),
+                    vec!["chained_fixups", "indirect_symbols"]
+                ),
+            ]
+        );
+
+        let exports = read_bytes(bytes, "exports", MAX_CALL_TABLE_BYTES);
+        assert_eq!(
+            exports.status,
+            SymbolStatus::Complete,
+            "{:?}",
+            exports.warnings
+        );
+        let mut rows: Vec<_> = exports
+            .symbols
+            .iter()
+            .map(|row| {
+                let tables: Vec<_> = row
+                    .linkage
+                    .as_deref()
+                    .unwrap()
+                    .sources
+                    .iter()
+                    .map(|source| source.table)
+                    .collect();
+                (row.name.as_str(), row.address, tables)
+            })
+            .collect();
+        rows.sort();
+        let both = vec!["symtab", "export_trie"];
+        assert_eq!(
+            rows,
+            [
+                ("_call", Some(0x470), both.clone()),
+                ("_msg", Some(0x8008), both.clone()),
+                ("_table", Some(0x8000), both),
+            ]
+        );
+    }
+
+    /// Through a slice view of a universal file, trie and indirect entry
+    /// offsets index the universal parent like the nlist offsets.
+    #[test]
+    fn macho_slice_exports_use_parent_file_offsets() {
+        let scratch = fixtures::Scratch::new("symbols-macho-slice-linkage");
+        let bytes = include_bytes!("../tests/fixtures/universal/x1-universal.macho");
+        let fat = import_fixture(&scratch.0, bytes);
+        let parent = open_snapshot(&scratch.0, &fat).unwrap();
+        // Slice 1 (arm64e) starts at 0x4000 of the universal file.
+        let (view, _) = crate::macho_slice_view::select(&scratch.0, &parent, &fat, 1).unwrap();
+        let exports = rows(&scratch.0, &view.binary_id, "exports");
+        assert_eq!(exports.file_offset_base, "universal_parent");
+        assert_eq!(
+            exports.status,
+            SymbolStatus::Complete,
+            "{:?}",
+            exports.warnings
+        );
+        // dyld_info -exports lists five names for this slice.
+        assert_eq!(exports.total, 5);
+        let counter = named(&exports, "symtab", "_counter");
+        assert_eq!(counter.address, Some(0x1_0000_4000));
+        let trie = &counter.linkage.as_deref().unwrap().sources[1];
+        assert_eq!(trie.table, "export_trie");
+        assert_eq!(trie.address, Some(0x1_0000_4000));
+        let summary = exports
+            .tables
+            .iter()
+            .find(|table| table.table == "export_trie")
+            .unwrap();
+        let trie_at = summary.file_offset.unwrap();
+        assert!(trie_at > 0x4000 && trie_at < 0x4000 + 16912, "{trie_at:#x}");
+        let entry = trie.entry_file_offset.unwrap();
+        assert!(entry > trie_at && entry < trie_at + 0x100, "{entry:#x}");
+        // The terminal at that offset holds the export's flags and offset.
+        assert_eq!(&bytes[entry as usize..entry as usize + 2], &[4, 0]);
+
+        // The section table of the view: file offsets index the parent.
+        let table = macho_sections(
+            &scratch.0,
+            &open_snapshot(&scratch.0, &view.binary_id).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let text = &table.sections[0];
+        assert_eq!(
+            (text.segment.as_str(), text.name.as_str()),
+            ("__TEXT", "__text")
+        );
+        assert_eq!((text.kind, text.instructions), ("regular", true));
+        assert_eq!(
+            text.file_offset,
+            Some(0x4000 + (text.address - 0x1_0000_0000))
+        );
+        assert_eq!(table.total, table.sections.len());
+        // A universal parent has no one section table.
+        assert!(macho_sections(&scratch.0, &parent).unwrap().is_none());
     }
 
     #[test]

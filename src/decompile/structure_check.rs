@@ -544,7 +544,58 @@ impl Parser<'_> {
             return Ok(());
         }
         self.pieces(prefix);
+        if let Some(start) = rest.iter().find_map(|piece| match piece {
+            Piece::Choice { start } => Some(*start as usize),
+            _ => None,
+        }) {
+            return self.choice(line, start, &rest);
+        }
         self.tail(line, text, rest)?;
+        self.at += 1;
+        Ok(())
+    }
+
+    /// A statement that runs one of two arms on its condition (the
+    /// source-expressions layer: `v = (c) ? a : b;`, `v = (c);`,
+    /// `__x86_save_vector_arguments(p, c);`). The condition runs as an
+    /// `if`'s does, from byte `start` to its closing bracket; the pieces
+    /// after `Arm { then_: true }` are what runs when it holds, those after
+    /// `Arm { then_: false }` what runs when it does not.
+    fn choice(&mut self, line: usize, start: usize, pieces: &[Piece]) -> Result<(), String> {
+        let condition = self.condition(line, start)?;
+        if !self.lines[line][condition.end..].trim_end().ends_with(';') {
+            return err(line, "a choice does not end as a statement");
+        }
+        let arm = |then_: bool| {
+            pieces
+                .iter()
+                .position(|piece| matches!(piece, Piece::Arm { then_: at } if *at == then_))
+        };
+        let (Some(yes), Some(no)) = (arm(true), arm(false)) else {
+            return err(line, "a choice without its two arms");
+        };
+        if no < yes {
+            return err(line, "a choice's arms are out of order");
+        }
+        let (yes, no) = (pieces[yes + 1..no].to_vec(), pieces[no + 1..].to_vec());
+        if yes
+            .iter()
+            .chain(&no)
+            .any(|piece| !matches!(piece, Piece::Stmt { .. }))
+        {
+            return err(line, "an arm of a choice runs more than statements");
+        }
+        let test = self.push(Step::Test {
+            formula: condition.formula,
+            atoms: condition.atoms,
+            when: false,
+            target: PATCH,
+        });
+        self.pieces(yes);
+        let skip = self.push(Step::Jump(PATCH));
+        self.patch(test);
+        self.pieces(no);
+        self.patch(skip);
         self.at += 1;
         Ok(())
     }

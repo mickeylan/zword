@@ -421,6 +421,106 @@ fn finish_inner(
     shaped
 }
 
+/// Where the name a reader sees for a listed function comes from, for
+/// `list_functions` with `name_sources`. Each row of `answer["functions"]`
+/// gets `shown_name`, `name_source` and `name_basis`, by precedence:
+///
+/// 1. `annotation`: a saved function name (stated by a user or an agent);
+/// 2. `signature`: the name of a stored function signature that a user,
+///    an agent or an interchange import declared (`signature_source` says
+///    which: declared, imported, debug_info_forced or unverified; stated);
+/// 3. `symbol` or `import_thunk`: a name the file's tables give (observed);
+/// 4. `debug_info`: the name of a signature read from a debug file that
+///    matched the binary (PDB or DWARF; observed);
+/// 5. `inferred`: a name zword inferred (`name_inferred_from` on the row);
+/// 6. `library_signature`: an applied library signature match (inferred);
+/// 7. `none`: `sub_<address>`.
+///
+/// With `annotations` false, saved names and signatures are not read.
+/// Returns why the saved annotations could not be read, when they could
+/// not; the rows then show only what the file and zword give.
+pub fn name_sources(
+    root: &Path,
+    binary_id: &str,
+    answer: &mut Value,
+    annotations: bool,
+) -> Option<String> {
+    let mut error = None;
+    let set = if annotations {
+        match super::load(root, binary_id) {
+            Ok(set) => Some(set),
+            Err(failed) => {
+                error = Some(format!("{failed:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let library = if annotations {
+        libsig::present::load(root, binary_id).ok().flatten()
+    } else {
+        None
+    };
+    mark_name_sources(set.as_deref(), library.as_deref(), answer);
+    error
+}
+
+fn mark_name_sources(set: Option<&AnnotationSet>, library: Option<&Applied>, answer: &mut Value) {
+    let Some(rows) = answer.get_mut("functions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        let Some(address) = row.get("address").and_then(parse_hex) else {
+            continue;
+        };
+        let signature = set.and_then(|set| {
+            let entry = set.get(crate::types::store::SIGNATURE, &super::address_key(address))?;
+            let name = entry.value["name"].as_str()?.trim();
+            (!name.is_empty()).then(|| {
+                (
+                    name.to_owned(),
+                    crate::types::store::provenance(set, &entry.value),
+                )
+            })
+        });
+        let table = row["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let inferred = row.get("name_inferred_from").is_some();
+        let thunk = row["import_thunk"] == true;
+        let (shown, source, basis, signature_source) =
+            if let Some(name) = set.and_then(|set| set.function_name(address)) {
+                (name.to_owned(), "annotation", "stated", None)
+            } else if let Some((name, provenance)) = signature
+                .as_ref()
+                .filter(|(_, provenance)| *provenance != crate::types::store::DEBUG_INFO)
+            {
+                (name.clone(), "signature", "stated", Some(*provenance))
+            } else if let Some(name) = table.clone().filter(|_| !inferred) {
+                let source = if thunk { "import_thunk" } else { "symbol" };
+                (name, source, "observed", None)
+            } else if let Some((name, _)) = signature {
+                (name, "debug_info", "observed", None)
+            } else if let Some(name) = table {
+                (name, "inferred", "inferred", None)
+            } else if let Some(name) =
+                library.and_then(|library| libsig::present::name_at(library, address))
+            {
+                (name.to_owned(), "library_signature", "inferred", None)
+            } else {
+                (libsig::present::placeholder(address), "none", "none", None)
+            };
+        row["shown_name"] = json!(shown);
+        row["name_source"] = json!(source);
+        row["name_basis"] = json!(basis);
+        if let Some(provenance) = signature_source {
+            row["signature_source"] = json!(provenance);
+        }
+    }
+}
+
 /// Mark an answer partial for `reason`: a complete status becomes partial,
 /// and the reason is added to its list of partial reasons.
 fn mark_partial(answer: &mut Value, reason: String) {
@@ -1348,6 +1448,90 @@ mod tests {
         );
         set.revision = 1;
         set
+    }
+
+    #[test]
+    fn listed_names_say_where_they_come_from() {
+        let mut set = set();
+        let signature = |name: &str, source: &str| {
+            entry(json!({"name": name, "source": source, "debug_file": "c".repeat(16)}))
+        };
+        let signatures = crate::types::store::SIGNATURE;
+        set.insert(
+            crate::types::store::DEBUG_FILE,
+            &"c".repeat(64),
+            entry(json!({})),
+        );
+        set.insert(
+            signatures,
+            &address_key(0x2000),
+            signature("ignored", "declared"),
+        );
+        set.insert(
+            signatures,
+            &address_key(0x4000),
+            signature("set_here", "declared"),
+        );
+        set.insert(
+            signatures,
+            &address_key(0x5000),
+            signature("from_pdb", "debug_info"),
+        );
+        set.insert(
+            signatures,
+            &address_key(0x6000),
+            signature("pdb_alias", "debug_info"),
+        );
+        set.insert(
+            signatures,
+            &address_key(0x9000),
+            signature("forged", "debug_infox"),
+        );
+        let mut answer = json!({"functions": [
+            {"address": "0x2000", "name": "observed"},
+            {"address": "0x4000", "name": "observed"},
+            {"address": "0x5000"},
+            {"address": "0x6000", "name": "symbol_name", "named_by": ["symbol"]},
+            {"address": "0x7000", "name": "printf", "import_thunk": true},
+            {"address": "0x8000", "name": "panic_fn", "name_inferred_from": "helper_signature"},
+            {"address": "0x9000"},
+            {"address": "0xa000"},
+        ]});
+        mark_name_sources(Some(&set), None, &mut answer);
+        let shown: Vec<(&str, &str, &str)> = answer["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["shown_name"].as_str().unwrap(),
+                    row["name_source"].as_str().unwrap(),
+                    row["name_basis"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("do_work", "annotation", "stated"),
+                ("set_here", "signature", "stated"),
+                ("from_pdb", "debug_info", "observed"),
+                ("symbol_name", "symbol", "observed"),
+                ("printf", "import_thunk", "observed"),
+                ("panic_fn", "inferred", "inferred"),
+                ("forged", "signature", "stated"),
+                ("sub_a000", "none", "none"),
+            ]
+        );
+        assert_eq!(answer["functions"][1]["signature_source"], "declared");
+        assert_eq!(answer["functions"][6]["signature_source"], "unverified");
+        assert!(answer["functions"][2].get("signature_source").is_none());
+        // Without annotations only the file's and zword's names remain.
+        let mut plain =
+            json!({"functions": [{"address": "0x2000"}, {"address": "0x6000", "name": "s"}]});
+        mark_name_sources(None, None, &mut plain);
+        assert_eq!(plain["functions"][0]["name_source"], "none");
+        assert_eq!(plain["functions"][1]["name_source"], "symbol");
     }
 
     #[test]

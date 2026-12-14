@@ -32,6 +32,11 @@ class ReleaseGuideTests(unittest.TestCase):
             self.assertIn("[Benchmarks](benchmarks/README.md)", readme)
             self.assertFalse((install / "benchmarks/competition-leaderboard.md").exists())
 
+            changelog = (install / "CHANGELOG.md").read_text(encoding="utf-8")
+            self.assertIn("](docs/engineering-notes-0.2.2.md)", changelog)
+            self.assertIn(f"](https://github.com/sai2fast/zword/blob/{'a' * 40}/gui/README.md)",
+                          changelog)
+
 
 if __name__ == "__main__":
     unittest.main()

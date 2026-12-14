@@ -129,6 +129,7 @@ def run_one(job: dict, decbench_root: str, tree: str, scope: str) -> dict:
     sanitize_native_provenance(res, binary)
     # Write next to the destination and rename, so a concurrent evaluation
     # reads either the old artifact or the new one, never a partial file.
+    zword_backend.write_variables(res, out_c)
     for suffix, writer in ((".c", res.to_c_file), (".toml", res.to_toml)):
         dst = dec_out / f"zword_{stem}{suffix}"
         tmp = dst.with_name(dst.name + ".tmp")
@@ -157,6 +158,23 @@ def run_one(job: dict, decbench_root: str, tree: str, scope: str) -> dict:
     return summary
 
 
+def variables_from_text(tree: Path) -> int:
+    """Write the VariableInfo sidecar of every stored zword artifact from its text."""
+    sys.path.insert(0, str(HERE))
+    import zword_backend
+    from decbench.pipeline.materialized import load_decompilation
+
+    n = 0
+    for c_path in sorted(tree.glob("*/*/decompiled/zword_*.c")):
+        res = load_decompilation(c_path, "zword", c_path)
+        for fd in res.functions.values():
+            fd.variables = zword_backend.zword_variables(fd.decompiled_code, fd.name)
+        zword_backend.write_variables(res, c_path)
+        n += 1
+    print(f"wrote {n} variable sidecars", flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True, type=Path, help="local copy of the HF dataset repo")
@@ -173,8 +191,16 @@ def main() -> int:
         "config's functions (the sample-set gate)",
     )
     ap.add_argument("--only", nargs="*", default=None, help="limit to these project names")
+    ap.add_argument(
+        "--variables-from-text",
+        action="store_true",
+        help="only (re)write each stored zword artifact's VariableInfo sidecar from its "
+        "stored text (zword_backend.zword_variables), decompiling nothing",
+    )
     args = ap.parse_args()
 
+    if args.variables_from_text:
+        return variables_from_text(args.tree)
     jobs = build_tree(args.repo, args.config, args.tree)
     if args.only:
         jobs = [j for j in jobs if j["project"] in set(args.only)]

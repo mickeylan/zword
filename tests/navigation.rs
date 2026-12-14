@@ -99,6 +99,15 @@ fn strings_functions_symbols_catalog_and_decompile_work_from_the_cli() {
     assert_eq!(searched["next_offset"], 1);
     let utf16 = ok(store, &["strings", &id, "--encoding", "utf16le"]);
     assert_eq!(utf16["total"], 1);
+    // A section filter says whether the index holds the whole section.
+    assert!(listed.get("section_coverage").is_none());
+    let rodata = ok(store, &["strings", &id, "--section", ".rodata"]);
+    assert!(rodata["total"].as_u64().unwrap() >= 4, "{rodata}");
+    assert_eq!(rodata["section_coverage"]["section"], ".rodata");
+    assert_eq!(rodata["section_coverage"]["status"], "complete");
+    let unknown = ok(store, &["strings", &id, "--section", ".nothere"]);
+    assert_eq!(unknown["total"], 0);
+    assert_eq!(unknown["section_coverage"]["status"], "not_found");
     let long = ok(store, &["strings", &id, "--min-length", "16"]);
     assert!(long["total"].as_u64().unwrap() < listed["total"].as_u64().unwrap());
     let (success, error) = zword(store, &["strings", &id, "--limit", "0"]);

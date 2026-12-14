@@ -166,6 +166,11 @@ fn stack_check_proof_rejects_unauthenticated_or_mismatched_calls() {
     bytes[24..28].copy_from_slice(&0x80_u32.to_le_bytes());
     bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
     assert!(!valid_header(&bytes));
+    // arm64e.x1 (cpusubtype 0x8000000c) reads like arm64e.
+    bytes[8..12].copy_from_slice(&0x8000_000c_u32.to_le_bytes());
+    assert!(valid_header(&bytes));
+    bytes[8..12].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    assert!(!valid_header(&bytes));
 }
 
 #[test]
@@ -400,13 +405,13 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert!(unknown_at(&v86, "x12", call_pc));
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
     assert_eq!(
-        unverified.profile,
+        profile::without_arm32_tail_entries(unverified.profile),
         // A Mach-O graph: the Objective-C message, constant-literal,
         // library-types, readable-text, inferred-types, readable-structure
         // readable-declarations, named-types, exact-casts, struct-types and
         // propagated-types, callee-types, array-types, cast-types, names
         // and return-types twins of the selection.
-        profile::with_loads_read_once(profile::with_mba_carry_add(profile::with_unoptimized_switches(profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(profile::with_use_types(
+        profile::with_same_callee_answers(profile::with_source_conditions(profile::with_floats_and_saves(profile::with_current_signature_reads(profile::with_call_boundaries(profile::with_unwind_parts(profile::with_source_expressions(profile::with_entry_spill_types(profile::with_called_starts(profile::with_explicit_operands(profile::with_loads_read_once(profile::with_mba_carry_add(profile::with_unoptimized_switches(profile::with_source_returns(profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(profile::with_mba_add(profile::with_use_types(
             profile::with_return_types(profile::with_names(profile::with_cast_types(
                 profile::with_array_types(profile::with_callee_types(
                     profile::with_propagated_types(profile::with_struct_types(
@@ -436,7 +441,7 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
                     ))
                 )))
             )))
-        ))))))))
+        ))))))))))))))))))
     );
     assert!(unknown_at(&unverified, "x12", call_pc));
 

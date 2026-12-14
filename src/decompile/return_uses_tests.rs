@@ -601,8 +601,49 @@ fn the_return_types_layer_is_bit_36_over_array_types() {
         profile::with_mba_carry_add(profile::before_mba_carry_add())
     );
     assert_eq!(
-        profile::current(),
+        profile::before_explicit_operands(),
         profile::with_loads_read_once(profile::before_loads_read_once())
+    );
+    assert_eq!(
+        profile::before_called_starts(),
+        profile::with_explicit_operands(profile::before_explicit_operands())
+    );
+    assert_eq!(
+        profile::before_entry_spill_types(),
+        profile::with_called_starts(profile::before_called_starts())
+    );
+    assert_eq!(
+        profile::before_source_expressions(),
+        profile::with_entry_spill_types(profile::before_entry_spill_types())
+    );
+    assert_eq!(
+        profile::before_unwind_parts(),
+        profile::with_source_expressions(profile::before_source_expressions())
+    );
+    assert_eq!(
+        profile::before_call_boundaries(),
+        profile::with_unwind_parts(profile::before_unwind_parts())
+    );
+    assert_eq!(
+        profile::before_current_signature_reads(),
+        profile::with_call_boundaries(profile::before_call_boundaries())
+    );
+    assert_eq!(
+        profile::before_floats_and_saves(),
+        profile::with_current_signature_reads(profile::before_current_signature_reads())
+    );
+    assert_eq!(
+        profile::before_source_conditions(),
+        profile::with_floats_and_saves(profile::before_floats_and_saves())
+    );
+    assert_eq!(
+        profile::before_same_callee_answers(),
+        profile::with_source_conditions(profile::before_source_conditions())
+    );
+    // The same-answers layer (bit 56) applies over it.
+    assert_eq!(
+        profile::before_arm32_tail_entries(),
+        profile::with_same_callee_answers(profile::before_same_callee_answers())
     );
     assert_eq!(now.id, before.id | (1 << 36));
     assert!(now.has_return_types() && !before.has_return_types());
@@ -686,8 +727,241 @@ fn callees_rank_before_their_callers() {
     // Each candidate with a caller awaits it until the caller starts.
     assert!(order.awaits_caller(1) && order.awaits_caller(2));
     assert!(!order.awaits_caller(0) && !order.awaits_caller(3));
+    // A candidate no other candidate calls is never settled by its callers.
+    assert!(!order.callers_started(0) && !order.callers_started(3));
     order.start(0);
     assert!(order.awaits_caller(1) && !order.awaits_caller(2));
+    assert!(order.callers_started(2) && !order.callers_started(1));
     order.start(2);
     assert!(!order.awaits_caller(1));
+    assert!(order.callers_started(1));
+}
+
+#[test]
+fn call_order_keeps_original_indices_for_unsorted_and_duplicate_entries() {
+    let entries = [0x3000, 0x1000, 0x2000, 0x1000];
+    let calls = [(0x3000, 0x1015), (0x2000, 0x3015)];
+    let order = CallOrder::new(&entries, &calls, &[]);
+    assert!(order.rank(2) < order.rank(0) && order.rank(0) < order.rank(3));
+    assert!(order.awaits_caller(0) && order.awaits_caller(2));
+    assert!(!order.awaits_caller(1) && !order.awaits_caller(3));
+    // Of the duplicate entries, the later candidate owns the first call.
+    order.start(1);
+    assert!(order.awaits_caller(0));
+    order.start(3);
+    assert!(order.callers_started(0));
+    order.start(0);
+    assert!(order.callers_started(2));
+}
+
+#[test]
+fn caller_indices_retain_the_full_index_across_the_narrow_boundary() {
+    let last_narrow = u32::from(u16::MAX);
+    let first_wide = last_narrow + 1;
+    let mut narrow = super::Callers::new(first_wide as usize, 1);
+    let mut wide = super::Callers::new(first_wide as usize + 1, 1);
+    assert!(matches!(&narrow, super::Callers::Narrow(_)));
+    assert!(matches!(&wide, super::Callers::Wide(_)));
+    narrow.set(0, last_narrow);
+    wide.set(0, first_wide);
+    assert!(narrow.any(0..1, |caller| caller as u32 == last_narrow));
+    assert!(wide.any(0..1, |caller| caller as u32 == first_wide));
+}
+
+/// The rows of some sites, as `(target, address)`.
+fn site_rows(sites: &Sites) -> Vec<(u64, u64)> {
+    sites.all().iter().collect()
+}
+
+/// A segment scanned in pieces of any size, each kept back by the span of
+/// an instruction until the next arrives, gives the rows and addresses of
+/// the segment scanned whole: opcodes that straddle a piece's end too.
+#[test]
+fn a_segment_scanned_in_pieces_gives_the_whole_scan() {
+    let base = 0x40_0000_u64;
+    // Bytes rich in the opcodes the scan reads, with displacements that
+    // mostly stay in the segment.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut bytes = Vec::new();
+    while bytes.len() < 6000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let pick = [
+            0xe8, 0xe9, 0xeb, 0x74, 0x0f, 0x8d, 0x48, 0xb8, 0x05, 0x00, 0x10, 0x40,
+        ];
+        let byte = pick[(state % pick.len() as u64) as usize];
+        bytes.push(byte);
+        let near = (state >> 16) as u8;
+        match (byte, state % 3) {
+            // A call or jump, or a `lea` of an address, a little further on.
+            (0xe8 | 0xe9, 0) => bytes.extend_from_slice(&[near, 0, 0, 0]),
+            (0x8d, 0) => bytes.extend_from_slice(&[0x05, near, 0, 0, 0]),
+            (0x0f, 0) => bytes.extend_from_slice(&[0x84, near, 0, 0, 0]),
+            // `movabs` of an address in the segment.
+            (0x48, 0) => {
+                bytes.push(0xb8);
+                bytes.extend_from_slice(&(base + u64::from(near)).to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    let ranges = vec![base..base + bytes.len() as u64];
+    let mut whole = CodeScan::new(ranges.clone(), base);
+    whole.piece(&bytes, base, bytes.len());
+    let whole = whole.into_index(Code::default());
+    assert!(!site_rows(&whole.calls).is_empty() && !site_rows(&whole.tail_jumps).is_empty());
+    assert!(!whole.taken.is_empty());
+    for size in [1, 2, 3, 9, 10, 11, 64, 1000, 6000, 10_000] {
+        let mut scan = CodeScan::new(ranges.clone(), base);
+        let (mut pending, mut at) = (Vec::new(), base);
+        let mut read = 0;
+        while read < bytes.len() {
+            let end = (read + size).min(bytes.len());
+            scan.stream(&mut pending, &mut at, &bytes[read..end], end == bytes.len());
+            read = end;
+        }
+        assert!(pending.is_empty());
+        let pieces = scan.into_index(Code::default());
+        assert_eq!(site_rows(&pieces.calls), site_rows(&whole.calls), "{size}");
+        assert_eq!(site_rows(&pieces.jumps), site_rows(&whole.jumps), "{size}");
+        assert_eq!(
+            site_rows(&pieces.tail_jumps),
+            site_rows(&whole.tail_jumps),
+            "{size}"
+        );
+        assert_eq!(pieces.taken, whole.taken, "{size}");
+    }
+    // The tail jumps are the jumps whose opcode is `jmp rel32`.
+    let tails: Vec<(u64, u64)> = site_rows(&whole.jumps)
+        .into_iter()
+        .filter(|&(_, jump)| bytes[(jump - base) as usize] == 0xe9)
+        .collect();
+    assert_eq!(site_rows(&whole.tail_jumps), tails);
+}
+
+/// An index of an image read from a paged verified capture keeps no copy
+/// of the code and answers every question as the index that holds it does;
+/// its windows are the held bytes at every address of the code.
+#[test]
+fn an_index_of_a_paged_capture_answers_as_one_holding_the_code() {
+    use sha2::{Digest, Sha256};
+    for name in ["hier-gcc-O2", "hier-mingw-O2.exe"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/classes")
+            .join(name);
+        let held = CallerIndex::build(&Image::open(&path).unwrap()).expect("an index");
+        assert!(matches!(held.code, Code::Held(_)));
+        let bytes = std::fs::read(&path).unwrap();
+        let pages = crate::image::input::PagedSnapshot::capture(
+            std::fs::File::open(&path).unwrap(),
+            bytes.len() as u64,
+            &format!("{:x}", Sha256::digest(&bytes)),
+            2,
+        )
+        .unwrap();
+        let image = Image::open_paged_snapshot(&path, pages).unwrap();
+        let paged = CallerIndex::build(&image).expect("an index");
+        let Code::Paged(code) = &paged.code else {
+            panic!("{name}: the paged index holds its code");
+        };
+        assert!(!code.segments.is_empty());
+        assert_eq!(site_rows(&paged.calls), site_rows(&held.calls), "{name}");
+        assert_eq!(site_rows(&paged.jumps), site_rows(&held.jumps), "{name}");
+        assert_eq!(
+            site_rows(&paged.tail_jumps),
+            site_rows(&held.tail_jumps),
+            "{name}"
+        );
+        assert_eq!(paged.taken, held.taken, "{name}");
+        assert_eq!(paged.functions, held.functions, "{name}");
+        let Code::Held(segments) = &held.code else {
+            unreachable!()
+        };
+        for (start, segment) in segments {
+            for address in *start..=*start + segment.len() as u64 {
+                assert_eq!(paged.code.window(address), held.code.window(address));
+                assert_eq!(paged.code.contains(address), held.code.contains(address));
+            }
+        }
+        let mut entries: Vec<u64> = site_rows(&held.calls)
+            .into_iter()
+            .chain(site_rows(&held.jumps))
+            .map(|(target, _)| target)
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        assert!(entries.len() > 10, "{name}");
+        for &entry in &entries {
+            assert_eq!(paged.unread_result(entry), held.unread_result(entry));
+            assert_eq!(
+                paged.unread_result_handed_on(entry),
+                held.unread_result_handed_on(entry)
+            );
+            assert_eq!(paged.second_result(entry), held.second_result(entry));
+            assert_eq!(paged.is_direct_target(entry), held.is_direct_target(entry));
+        }
+        let (paged_order, held_order) = (paged.call_order(&entries), held.call_order(&entries));
+        for index in 0..entries.len() {
+            assert_eq!(paged_order.rank(index), held_order.rank(index));
+        }
+        assert_eq!(image.capture_failure(), None);
+    }
+}
+
+/// An AArch64 `bl` or `b` (`call`) at `at` to `target`.
+fn a64_branch(at: u64, target: u64, call: bool) -> [u8; 4] {
+    let imm26 = ((target as i64 - at as i64) / 4) as u32 & 0x03ff_ffff;
+    let opcode = if call { 0x9400_0000 } else { 0x1400_0000 };
+    (opcode | imm26).to_le_bytes()
+}
+
+#[test]
+fn aarch64_call_order_tracks_calls_and_jumps_between_candidates() {
+    const BASE: u64 = 0x1_0000;
+    const OUTSIDE: u64 = BASE + 0x10_0000;
+    // 0x0: `bl 0x100`; 0x4: `b 0x200` (a tail jump); 0x8: `bl` outside
+    // the code; 0x100 and 0x200: `ret`; 0x204: `b 0x100` from the third.
+    let mut bytes = vec![0_u8; 0x300];
+    let mut put = |offset: u64, word: [u8; 4]| {
+        bytes[offset as usize..offset as usize + 4].copy_from_slice(&word);
+    };
+    put(0x0, a64_branch(BASE, BASE + 0x100, true));
+    put(0x4, a64_branch(BASE + 4, BASE + 0x200, false));
+    put(0x8, a64_branch(BASE + 8, OUTSIDE, true));
+    put(0x100, 0xd65f_03c0_u32.to_le_bytes());
+    put(0x200, 0xd65f_03c0_u32.to_le_bytes());
+    put(0x204, a64_branch(BASE + 0x204, BASE + 0x100, false));
+    let entries = [BASE, BASE + 0x100, BASE + 0x200, OUTSIDE];
+    let extents = [BASE..BASE + bytes.len() as u64];
+    let order = CallOrder::from_aarch64_code(&entries, &extents, |at, buffer| {
+        let offset = (at - BASE) as usize;
+        let size = buffer.len().min(bytes.len() - offset);
+        buffer[..size].copy_from_slice(&bytes[offset..offset + size]);
+        Some(size)
+    })
+    .expect("an order");
+    assert!(order.rank(1) < order.rank(0) && order.rank(2) < order.rank(0));
+    assert!(!order.awaits_caller(0) && !order.awaits_caller(3));
+    // The `bl` belongs to the first function; the `b` at 0x204 to the third.
+    assert!(order.awaits_caller(1) && order.awaits_caller(2));
+    order.start(0);
+    assert!(!order.awaits_caller(2) && order.awaits_caller(1));
+    order.start(2);
+    assert!(!order.awaits_caller(1) && order.callers_started(1));
+}
+
+#[test]
+fn an_incomplete_aarch64_code_read_leaves_no_call_order() {
+    let entries = [0x1000, 0x1040];
+    let extents = [0x1000..0x1100];
+    let order = CallOrder::from_aarch64_code(&entries, &extents, |at, buffer| {
+        if at == entries[0] {
+            buffer[..4].copy_from_slice(&a64_branch(at, entries[1], true));
+            Some(4)
+        } else {
+            Some(3)
+        }
+    });
+    assert!(order.is_none());
 }

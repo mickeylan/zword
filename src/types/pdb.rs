@@ -10,12 +10,21 @@
 //! What is not read is said in `DebugInfo::problems`.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+const MAX_STREAM_READ_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DIRECTORY_INDEX_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::types::model::{
     DebugIdentity, DebugInfo, DebugLimits, DefKind, Encoding, Field, Function, Global, Location,
-    MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, Signature, Ty, TypeDef, Variable,
+    MAX_ALIASES, MAX_MEMBERS, MAX_NAME_BYTES, MAX_TYPE_DEPTH, PublicFunction, Signature, Ty,
+    TypeDef, Variable,
 };
 
 /// Where the PE puts its sections: PDB symbols give section:offset;
@@ -185,6 +194,9 @@ const S_BPREL32: u16 = 0x110b;
 const S_LDATA32: u16 = 0x110c;
 const S_GDATA32: u16 = 0x110d;
 const S_PUB32: u16 = 0x110e;
+/// `S_PUB32` flags: the symbol is code, and it is a function.
+const CVPSF_CODE: u32 = 0x1;
+const CVPSF_FUNCTION: u32 = 0x2;
 const S_LPROC32: u16 = 0x110f;
 const S_GPROC32: u16 = 0x1110;
 const S_REGREL32: u16 = 0x1111;
@@ -373,7 +385,9 @@ fn truncate_to(s: &mut String, max: usize) {
 // ---------------------------------------------------------------------------
 
 struct Msf<'a> {
-    file: &'a [u8],
+    file: RefCell<Box<dyn ReadSeek + 'a>>,
+    file_len: u64,
+    stream_bytes: Cell<u64>,
     block_size: usize,
     num_blocks: u32,
     /// Per stream: None for a nil stream, else (size, block list).
@@ -382,15 +396,26 @@ struct Msf<'a> {
 
 impl<'a> Msf<'a> {
     fn parse(file: &'a [u8]) -> Result<Msf<'a>, String> {
-        if file.starts_with(MSF2_MAGIC) {
+        Self::parse_reader(Cursor::new(file), file.len() as u64)
+    }
+
+    fn parse_reader(reader: impl Read + Seek + 'a, file_len: u64) -> Result<Msf<'a>, String> {
+        let mut file = RefCell::new(Box::new(reader) as Box<dyn ReadSeek + 'a>);
+        let mut header = Vec::new();
+        file.get_mut()
+            .take(56)
+            .read_to_end(&mut header)
+            .map_err(|e| e.to_string())?;
+        let file_head = header.as_slice();
+        if file_head.starts_with(MSF2_MAGIC) {
             return Err(
                 "unsupported: MSF 2.0 (pre-VC 7) program database; only MSF 7.0 is read".into(),
             );
         }
-        if !file.starts_with(MSF7_MAGIC) {
+        if !file_head.starts_with(MSF7_MAGIC) {
             return Err("not a PDB: no MSF 7.0 signature".into());
         }
-        let mut c = Cur::at(file, MSF7_MAGIC.len());
+        let mut c = Cur::at(file_head, MSF7_MAGIC.len());
         let short = || "PDB superblock is truncated".to_string();
         let block_size = c.u32().ok_or_else(short)?;
         let _free_map = c.u32().ok_or_else(short)?;
@@ -404,41 +429,67 @@ impl<'a> Msf<'a> {
             ));
         }
         let bs = block_size as usize;
-        if (num_blocks as u64) * (block_size as u64) > file.len() as u64 {
+        if (num_blocks as u64) * (block_size as u64) > file_len {
             return Err(format!(
                 "PDB says {num_blocks} blocks of {block_size} bytes but the file has {} bytes (truncated?)",
-                file.len()
+                file_len
             ));
         }
-        if dir_bytes as u64 > file.len() as u64 {
+        if dir_bytes as u64 > file_len {
             return Err(format!(
                 "PDB stream directory of {dir_bytes} bytes is larger than the file"
             ));
         }
         let dir_blocks = (dir_bytes as usize).div_ceil(bs);
-        if dir_blocks > bs / 4 {
+        // The superblock field at 0x34 is the first entry of an array of
+        // block-map page numbers that runs to the end of the superblock. The
+        // pages it names need not be adjacent; together they list the blocks
+        // of the stream directory.
+        let map_len = dir_blocks * 4;
+        let map_pages = map_len.div_ceil(bs);
+        let map_capacity = (bs - 0x34) / 4;
+        if map_pages > map_capacity {
             return Err(format!(
-                "PDB stream directory needs {dir_blocks} blocks, more than one block map holds"
+                "PDB stream directory needs {map_pages} block map pages, more than the superblock lists ({map_capacity})"
+            ));
+        }
+        if (dir_bytes as u64) + ((map_pages.max(1) * bs) as u64) > MAX_DIRECTORY_INDEX_BYTES as u64
+        {
+            return Err(format!(
+                "PDB stream directory exceeds the {MAX_DIRECTORY_INDEX_BYTES}-byte index budget"
             ));
         }
         let mut msf = Msf {
             file,
+            file_len,
+            stream_bytes: Cell::new(0),
             block_size: bs,
             num_blocks,
             streams: Vec::new(),
         };
-        let map = msf
-            .block(map_addr)
-            .ok_or_else(|| format!("PDB block map block {map_addr} is outside the file"))?;
-        let mut dir = Vec::with_capacity(dir_bytes as usize);
-        let mut mc = Cur::new(map);
-        for _ in 0..dir_blocks {
+        // The page numbers after the first are read from the superblock
+        // itself, block 0, which `num_blocks` covers.
+        let mut pages = vec![map_addr];
+        if map_pages > 1 {
+            let mut superblock = vec![0; 0x34 + map_pages * 4];
+            msf.read_block(0, &mut superblock)
+                .ok_or("PDB superblock is truncated")?;
+            let mut sc = Cur::at(&superblock, 0x38);
+            for _ in 1..map_pages {
+                pages.push(sc.u32().ok_or("PDB superblock is truncated")?);
+            }
+        }
+        let mut map = vec![0; map_pages.max(1) * bs];
+        for (&page, block) in pages.iter().zip(map.chunks_mut(bs)) {
+            msf.read_block(page, block)
+                .ok_or_else(|| format!("PDB block map block {page} is outside the file"))?;
+        }
+        let mut dir = vec![0; dir_bytes as usize];
+        let mut mc = Cur::new(&map);
+        for chunk in dir.chunks_mut(bs) {
             let b = mc.u32().ok_or("PDB block map is truncated")?;
-            let blk = msf
-                .block(b)
+            msf.read_block(b, chunk)
                 .ok_or_else(|| format!("PDB stream directory block {b} is outside the file"))?;
-            let need = (dir_bytes as usize - dir.len()).min(bs);
-            dir.extend_from_slice(blk.get(..need).unwrap_or(&[]));
         }
         let mut dc = Cur::new(&dir);
         let n = dc.u32().ok_or("PDB stream directory is empty")? as usize;
@@ -447,6 +498,17 @@ impl<'a> Msf<'a> {
                 "PDB stream directory claims {n} streams, more than it can hold"
             ));
         }
+        let per_stream =
+            std::mem::size_of::<u32>() + std::mem::size_of::<Option<(u32, Vec<u32>)>>();
+        let mut index_bytes = n
+            .checked_mul(per_stream)
+            .and_then(|bytes| bytes.checked_add(dir.len() + map.len()))
+            .filter(|&bytes| bytes <= MAX_DIRECTORY_INDEX_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "PDB stream directory exceeds the {MAX_DIRECTORY_INDEX_BYTES}-byte index budget"
+                )
+            })?;
         let mut sizes = Vec::with_capacity(n);
         for _ in 0..n {
             sizes.push(dc.u32().ok_or("PDB stream directory is truncated")?);
@@ -463,6 +525,10 @@ impl<'a> Msf<'a> {
                     "PDB stream {i} of {size} bytes needs more block numbers than the directory holds"
                 ));
             }
+            index_bytes = nb.checked_mul(std::mem::size_of::<u32>())
+                .and_then(|bytes| index_bytes.checked_add(bytes))
+                .filter(|&bytes| bytes <= MAX_DIRECTORY_INDEX_BYTES)
+                .ok_or_else(|| format!("PDB stream directory exceeds the {MAX_DIRECTORY_INDEX_BYTES}-byte index budget"))?;
             let mut blocks = Vec::with_capacity(nb);
             for _ in 0..nb {
                 blocks.push(dc.u32().ok_or("PDB stream directory is truncated")?);
@@ -473,12 +539,18 @@ impl<'a> Msf<'a> {
         Ok(msf)
     }
 
-    fn block(&self, i: u32) -> Option<&'a [u8]> {
-        if i >= self.num_blocks {
+    fn read_block(&self, i: u32, out: &mut [u8]) -> Option<()> {
+        if i >= self.num_blocks || out.len() > self.block_size {
             return None;
         }
-        let start = (i as usize).checked_mul(self.block_size)?;
-        self.file.get(start..start.checked_add(self.block_size)?)
+        let start = u64::from(i).checked_mul(self.block_size as u64)?;
+        if start.checked_add(self.block_size as u64)? > self.file_len {
+            return None;
+        }
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(out).ok()?;
+        Some(())
     }
 
     fn present(&self, i: usize) -> bool {
@@ -502,21 +574,25 @@ impl<'a> Msf<'a> {
                 "stream {i} has {size} bytes, more than the {max}-byte limit"
             ));
         }
-        if size > self.file.len() {
+        if size as u64 > self.file_len {
             return Err(format!(
                 "stream {i} claims {size} bytes, more than the file"
             ));
         }
-        let mut out = Vec::with_capacity(size);
-        for &b in blocks {
-            if out.len() == size {
-                break;
-            }
-            let blk = self
-                .block(b)
+        let bytes_read = size as u64;
+        let total = self
+            .stream_bytes
+            .get()
+            .checked_add(bytes_read)
+            .ok_or("PDB stream read budget exceeded")?;
+        if total > MAX_STREAM_READ_BYTES {
+            return Err("PDB stream read budget exceeded".into());
+        }
+        self.stream_bytes.set(total);
+        let mut out = vec![0; size];
+        for (&b, chunk) in blocks.iter().zip(out.chunks_mut(self.block_size)) {
+            self.read_block(b, chunk)
                 .ok_or_else(|| format!("stream {i} block {b} is outside the file"))?;
-            let need = (size - out.len()).min(self.block_size);
-            out.extend_from_slice(blk.get(..need).unwrap_or(&[]));
         }
         Ok(out)
     }
@@ -748,6 +824,50 @@ fn base(name: &str, size: u32, encoding: Encoding) -> Ty {
         name: name.to_string(),
         size,
         encoding,
+    }
+}
+
+/// A function named only by public symbols: `raw` is the name kept and
+/// `others` the rest at its address. A decorated C++ name gives the
+/// qualified name and, when it is read in full, the prototype.
+///
+/// Names the linker folded onto one address need not state one prototype
+/// (`this` of another class, `operator delete` folded with other
+/// functions), so a prototype is given only when every name at the address
+/// decodes to the same one; otherwise the name and its aliases are kept
+/// and the entry states no types. `pointer_size` is `None` for a machine
+/// whose pointer width the reader does not know, which gives none either.
+fn public_function(
+    raw: String,
+    address: u64,
+    others: Vec<String>,
+    pointer_size: Option<u32>,
+) -> PublicFunction {
+    let signature = pointer_size.and_then(|size| {
+        let signature = crate::demangle_msvc::function_signature(&raw, size)?;
+        others
+            .iter()
+            .all(|other| {
+                crate::demangle_msvc::function_signature(other, size).as_ref() == Some(&signature)
+            })
+            .then_some(signature)
+    });
+    let qualified = crate::demangle_msvc::qualified_name(&raw);
+    let display =
+        |name: &String| crate::demangle_msvc::qualified_name(name).unwrap_or_else(|| name.clone());
+    let alias_count = others.len();
+    let aliases = others.iter().take(MAX_ALIASES).map(display).collect();
+    let (name, linkage_name) = match qualified {
+        Some(name) => (name, Some(raw)),
+        None => (raw, None),
+    };
+    PublicFunction {
+        name,
+        linkage_name,
+        address,
+        signature,
+        aliases,
+        alias_count,
     }
 }
 
@@ -1570,7 +1690,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn items(&self) -> usize {
-        self.info.types.len() + self.info.functions.len() + self.info.globals.len()
+        self.info.types.len()
+            + self.info.functions.len()
+            + self.info.public_functions.len()
+            + self.info.globals.len()
     }
 
     fn room(&mut self) -> bool {
@@ -2149,16 +2272,27 @@ impl<'a> Ctx<'a> {
 /// Just the identity (GUID, age) from the info and DBI streams: cheap, for
 /// the match check before a full read.
 pub fn identity(bytes: &[u8]) -> Result<DebugIdentity, String> {
-    let msf = Msf::parse(bytes)?;
-    let info = msf.stream(STREAM_INFO, 1 << 20)?;
+    identity_msf(Msf::parse(bytes)?)
+}
+
+pub fn identity_file(file: &mut std::fs::File) -> Result<DebugIdentity, String> {
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    identity_msf(Msf::parse_reader(file, len)?)
+}
+
+fn identity_msf(msf: Msf<'_>) -> Result<DebugIdentity, String> {
+    let info = msf.stream_prefix(STREAM_INFO, 28, 28)?;
     let is = parse_info(&info).ok_or("PDB info stream is truncated")?;
     let mut age = is.age;
-    if msf.present(STREAM_DBI)
-        && let Ok(head) = msf.stream_prefix(STREAM_DBI, 64, 64)
-        && u32_at(&head, 0) == Some(u32::MAX)
-        && let Some(a) = u32_at(&head, 8)
-    {
-        age = a;
+    if msf.present(STREAM_DBI) {
+        let head = msf.stream_prefix(STREAM_DBI, 64, 64)?;
+        if head.len() < 12 {
+            return Err("DBI header is truncated".into());
+        }
+        if u32_at(&head, 0) == Some(u32::MAX) {
+            age = u32_at(&head, 8).ok_or("DBI header is truncated")?;
+        }
     }
     Ok(DebugIdentity {
         build_id: None,
@@ -2179,9 +2313,35 @@ pub fn read(
     read_bounded(bytes, layout, machine, limits, MAX_TOTAL_TYPE_NODES)
 }
 
+pub fn read_file(
+    file: &mut std::fs::File,
+    layout: Option<&PeLayout>,
+    machine: Machine,
+    limits: &DebugLimits,
+) -> DebugInfo {
+    let parsed = file
+        .metadata()
+        .map_err(|e| e.to_string())
+        .and_then(|metadata| {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            Msf::parse_reader(file, metadata.len())
+        });
+    read_msf(parsed, layout, machine, limits, MAX_TOTAL_TYPE_NODES)
+}
+
 /// [`read`] with the PDB-wide type node limit given (tests use a small one).
 fn read_bounded(
     bytes: &[u8],
+    layout: Option<&PeLayout>,
+    machine: Machine,
+    limits: &DebugLimits,
+    max_type_nodes: usize,
+) -> DebugInfo {
+    read_msf(Msf::parse(bytes), layout, machine, limits, max_type_nodes)
+}
+
+fn read_msf(
+    parsed: Result<Msf<'_>, String>,
     layout: Option<&PeLayout>,
     machine: Machine,
     limits: &DebugLimits,
@@ -2191,7 +2351,7 @@ fn read_bounded(
         format: "pdb",
         ..Default::default()
     };
-    let msf = match Msf::parse(bytes) {
+    let msf = match parsed {
         Ok(m) => m,
         Err(e) => {
             info.problem(e);
@@ -2404,7 +2564,8 @@ fn read_bounded(
     if let Some(d) = &dbi {
         match parse_modules(&dbi_bytes, d.modules.clone(), &mut ctx.conv.names_cut) {
             Ok(mods) => {
-                let module_budget = (bytes.len() as u64)
+                let module_budget = msf
+                    .file_len
                     .saturating_mul(MODULE_BYTES_FACTOR)
                     .saturating_add(MODULE_BYTES_BASE);
                 let mut module_bytes = 0u64;
@@ -2489,11 +2650,18 @@ fn read_bounded(
         global_at.entry(g.address).or_insert(i);
     }
     let mut untyped = Vec::new();
+    // Code publics with no procedure record, by address: a stripped PDB's
+    // only names for most functions.
+    let mut code: std::collections::BTreeMap<u64, Vec<String>> = Default::default();
     for (raw, flags, off, seg) in publics {
         let Some(address) = ctx.address(seg, off) else {
             continue;
         };
         let name = ctx.name(raw);
+        if flags & (CVPSF_CODE | CVPSF_FUNCTION) != 0 && !func_at.contains_key(&address) {
+            code.entry(address).or_default().push(name);
+            continue;
+        }
         if let Some(&i) = func_at.get(&address) {
             if let Some(f) = ctx.info.functions.get_mut(i)
                 && f.linkage_name.is_none()
@@ -2518,6 +2686,24 @@ fn read_bounded(
             size: None,
         };
         ctx.add_global(name, address, ty);
+    }
+    let pointer_size = match ctx.machine {
+        Machine::X64 | Machine::Arm64 => Some(8),
+        Machine::X86 => Some(4),
+        Machine::Other => None,
+    };
+    for (address, mut names) in code {
+        if !ctx.room() {
+            break;
+        }
+        // Folded code has several names: the one kept is the first in
+        // byte order, so the choice does not depend on the record order.
+        names.sort();
+        names.dedup();
+        let raw = names.remove(0);
+        ctx.info
+            .public_functions
+            .push(public_function(raw, address, names, pointer_size));
     }
 
     if ctx.bad_addresses > 0 {
@@ -3598,6 +3784,120 @@ mod tests {
         s
     }
 
+    /// The DBI stream's age is the PDB's: a DBI stream that is present but
+    /// cannot be read, or holds fewer than the 12 bytes up to its age, fails
+    /// the identity instead of falling back to the info stream's age, which
+    /// the DBI age may differ from. An absent DBI stream, or one of the old
+    /// format (no `0xffffffff` signature), gives the info stream's age.
+    #[test]
+    fn a_present_dbi_stream_that_is_unreadable_or_short_fails_identity() {
+        let with_dbi = |dbi: Vec<u8>| msf(&[None, Some(info_stream()), None, Some(dbi)]);
+        let absent = msf(&[None, Some(info_stream()), None, None]);
+        assert_eq!(identity(&absent).unwrap().pdb_age, Some(3));
+        assert_eq!(
+            identity(&with_dbi(dbi_stream(&[], 9, 0))).unwrap().pdb_age,
+            Some(9)
+        );
+        // Up to the age (signature, version, age) is enough.
+        let mut header = dbi_stream(&[], 9, 0);
+        header.truncate(12);
+        assert_eq!(identity(&with_dbi(header)).unwrap().pdb_age, Some(9));
+        // Shorter: refused, not read as the info age.
+        for length in [0, 4, 8, 11] {
+            let mut short = dbi_stream(&[], 9, 0);
+            short.truncate(length);
+            let error = identity(&with_dbi(short)).unwrap_err();
+            assert!(
+                error.contains("DBI header is truncated"),
+                "{length}: {error}"
+            );
+        }
+        // A DBI block outside the file: the directory holds the stream
+        // count, four sizes, the info stream's block, then the DBI's.
+        let mut unreadable = with_dbi(dbi_stream(&[], 9, 0));
+        let (dir, _) = dir_offset(&unreadable);
+        unreadable[dir + 24..dir + 28].copy_from_slice(&le32(0xffff));
+        let error = identity(&unreadable).unwrap_err();
+        assert!(error.contains("outside the file"), "{error}");
+        // The same through a file, as a load and a symbol-path candidate
+        // read it.
+        let scratch = crate::strings::fixtures::Scratch::new("pdb-short-dbi");
+        let path = scratch.0.join("short.pdb");
+        let mut short = dbi_stream(&[], 9, 0);
+        short.truncate(8);
+        std::fs::write(&path, with_dbi(short)).unwrap();
+        let error = identity_file(&mut std::fs::File::open(&path).unwrap()).unwrap_err();
+        assert!(error.contains("DBI header is truncated"), "{error}");
+        // The old DBI format keeps the info age.
+        let mut old = dbi_stream(&[], 9, 0);
+        old[..4].copy_from_slice(&le32(19960307));
+        assert_eq!(identity(&with_dbi(old)).unwrap().pdb_age, Some(3));
+    }
+
+    /// The stream is written past 4 GiB into a sparse file; Windows CI
+    /// would write the zeros, so the test runs on Unix only.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_msf_reads_stream_past_four_gib_and_rejects_truncation() {
+        use std::io::Write;
+        let scratch = crate::strings::fixtures::Scratch::new("pdb-sparse-msf");
+        let path = scratch.0.join("large.pdb");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        let mut small = msf(&[None, Some(info_stream()), None, None]);
+        let (dir, _) = dir_offset(&small);
+        let far_block = (1u32 << 23) + 1;
+        small[40..44].copy_from_slice(&(far_block + 1).to_le_bytes());
+        small[dir + 20..dir + 24].copy_from_slice(&far_block.to_le_bytes());
+        file.write_all(&small).unwrap();
+        file.seek(SeekFrom::Start(u64::from(far_block) * BS as u64))
+            .unwrap();
+        let mut block = info_stream();
+        block.resize(BS, 0);
+        file.write_all(&block).unwrap();
+        let id = identity_file(&mut file).unwrap();
+        assert_eq!(id.pdb_guid, Some([7; 16]));
+        assert_eq!(id.pdb_age, Some(3));
+        let parsed = read_file(&mut file, None, Machine::Other, &DebugLimits::default());
+        assert_eq!(parsed.identity.pdb_guid, Some([7; 16]));
+        file.set_len(u64::from(far_block) * BS as u64 + 28).unwrap();
+        assert!(identity_file(&mut file).unwrap_err().contains("truncated"));
+    }
+
+    #[test]
+    fn oversized_directory_and_stream_index_are_rejected() {
+        let mut header = msf(&[None, Some(info_stream())]);
+        header[32..36].copy_from_slice(&32768u32.to_le_bytes());
+        header[40..44].copy_from_slice(&4096u32.to_le_bytes());
+        header[44..48].copy_from_slice(&((MAX_DIRECTORY_INDEX_BYTES + 1) as u32).to_le_bytes());
+        let error = Msf::parse_reader(Cursor::new(&header), 4096 * 32768)
+            .err()
+            .unwrap();
+        assert!(error.contains("index budget"), "{error}");
+
+        let block_size = 32768usize;
+        let n = 3_500_000u32;
+        let dir_size = 4 + n as usize * 4;
+        let dir_blocks = dir_size.div_ceil(block_size);
+        let mut file = vec![0; (2 + dir_blocks) * block_size];
+        file[..MSF7_MAGIC.len()].copy_from_slice(MSF7_MAGIC);
+        file[32..36].copy_from_slice(&(block_size as u32).to_le_bytes());
+        file[40..44].copy_from_slice(&((2 + dir_blocks) as u32).to_le_bytes());
+        file[44..48].copy_from_slice(&(dir_size as u32).to_le_bytes());
+        file[52..56].copy_from_slice(&1u32.to_le_bytes());
+        for i in 0..dir_blocks {
+            let pos = block_size + 4 * i;
+            file[pos..pos + 4].copy_from_slice(&((i + 2) as u32).to_le_bytes());
+        }
+        file[2 * block_size..2 * block_size + 4].copy_from_slice(&n.to_le_bytes());
+        let error = Msf::parse(&file).err().unwrap();
+        assert!(error.contains("index budget"), "{error}");
+    }
+
     fn rec(leaf: u16, body: &[u8]) -> Vec<u8> {
         let mut r = Vec::new();
         r.extend(((body.len() + 2) as u16).to_le_bytes());
@@ -3805,6 +4105,109 @@ mod tests {
         assert!(info.is_partial());
     }
 
+    const BIG_STREAM_BLOCKS: u32 = 16_384;
+
+    /// A PDB whose stream directory spans 129 blocks, so its block map takes
+    /// two pages: block 131 and `second_map_page`, both listed in the
+    /// superblock. Blocks 132..140 between them are 0xFF filler; block 140 is
+    /// the real second page.
+    fn two_map_page_msf(second_map_page: u32) -> Vec<u8> {
+        let info = info_stream();
+        let mut dir = Vec::new();
+        dir.extend(3u32.to_le_bytes());
+        dir.extend(u32::MAX.to_le_bytes());
+        dir.extend((info.len() as u32).to_le_bytes());
+        dir.extend((BIG_STREAM_BLOCKS * BS as u32).to_le_bytes());
+        dir.extend(130u32.to_le_bytes());
+        for _ in 0..BIG_STREAM_BLOCKS {
+            dir.extend(130u32.to_le_bytes());
+        }
+        let dir_blocks = dir.len().div_ceil(BS);
+        assert_eq!(dir_blocks, 129);
+
+        let mut blocks: Vec<Vec<u8>> = vec![vec![0; BS]];
+        for chunk in dir.chunks(BS) {
+            let mut block = chunk.to_vec();
+            block.resize(BS, 0);
+            blocks.push(block);
+        }
+        let mut info_block = info;
+        info_block.resize(BS, 0);
+        blocks.push(info_block);
+        let mut map = Vec::new();
+        for index in 0..dir_blocks {
+            map.extend(((index + 1) as u32).to_le_bytes());
+        }
+        let mut map_pages = map.chunks(BS).map(|chunk| {
+            let mut block = chunk.to_vec();
+            block.resize(BS, 0);
+            block
+        });
+        blocks.push(map_pages.next().unwrap());
+        assert_eq!(blocks.len(), 132);
+        blocks.resize(140, vec![0xFF; BS]);
+        blocks.push(map_pages.next().unwrap());
+        assert!(map_pages.next().is_none());
+
+        let mut sb = MSF7_MAGIC.to_vec();
+        for value in [
+            BS as u32,
+            1,
+            blocks.len() as u32,
+            dir.len() as u32,
+            0,
+            131,
+            second_map_page,
+        ] {
+            sb.extend(value.to_le_bytes());
+        }
+        sb.resize(BS, 0);
+        blocks[0] = sb;
+        blocks.concat()
+    }
+
+    #[test]
+    fn a_directory_whose_block_map_spans_two_listed_pages_is_read() {
+        let pdb = two_map_page_msf(140);
+        let msf = Msf::parse(&pdb).unwrap();
+        assert_eq!(msf.streams.len(), 3);
+        let (size, blocks) = msf.streams[2].as_ref().unwrap();
+        assert_eq!(*size, BIG_STREAM_BLOCKS * BS as u32);
+        assert_eq!(blocks.len(), BIG_STREAM_BLOCKS as usize);
+        assert!(blocks.iter().all(|&block| block == 130));
+        assert!(identity(&pdb).is_ok());
+    }
+
+    #[test]
+    fn a_block_map_page_outside_the_file_is_an_error() {
+        let pdb = two_map_page_msf(141);
+        let error = Msf::parse(&pdb).err().unwrap();
+        assert!(error.contains("block map block 141"), "{error}");
+    }
+
+    #[test]
+    fn a_block_map_longer_than_the_superblock_lists_is_an_error() {
+        // At 512-byte blocks the superblock lists (512 - 0x34) / 4 = 115 map
+        // pages, each naming 128 directory blocks.
+        let parse = |dir_blocks: usize| {
+            let mut pdb = vec![0; (dir_blocks + 1) * BS];
+            pdb[..MSF7_MAGIC.len()].copy_from_slice(MSF7_MAGIC);
+            for (index, value) in [BS as u32, 1, 1, (dir_blocks * BS) as u32, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                let at = MSF7_MAGIC.len() + index * 4;
+                pdb[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            Msf::parse(&pdb).err().unwrap()
+        };
+        let error = parse(116 * 128);
+        assert!(error.contains("needs 116 block map pages"), "{error}");
+        let error = parse(115 * 128);
+        assert!(!error.contains("block map pages"), "{error}");
+        assert!(error.contains("stream directory block"), "{error}");
+    }
+
     #[test]
     fn crafted_module_streams() {
         // A DBI with three modules: one nests S_BLOCK32 too deeply, one has a
@@ -3977,6 +4380,186 @@ mod tests {
         assert!(!h.external);
         assert!(matches!(h.signature.ret, Some(Ty::Unknown { .. })));
         assert!(info.problems.iter().any(|p| p.contains("IPI")));
+    }
+
+    /// A stripped ("public") PDB: no modules and only `S_PUB32` records in
+    /// the symbol record stream, as Microsoft's symbol server serves them.
+    #[test]
+    fn stripped_pdbs_name_functions_from_their_public_symbols() {
+        let public = |flags: u32, off: u32, name: &str| {
+            let mut b = le32(flags).to_vec();
+            b.extend(le32(off));
+            b.extend(1u16.to_le_bytes());
+            b.extend(name.as_bytes());
+            b.push(0);
+            rec(S_PUB32, &b)
+        };
+        let symrec: Vec<u8> = [
+            public(2, 0x10, "?AddDevice@DXGPROCESS@@QEAAXPEAVDXGDEVICE@@@Z"),
+            public(2, 0x20, "DxgkCreateAllocation"),
+            // Folded code: two names at one address, the first in byte
+            // order kept.
+            public(2, 0x30, "W32kStub_B"),
+            public(2, 0x30, "W32kStub_A"),
+            // A template: named by its decorated name, no prototype.
+            public(2, 0x40, "??$Make@H@@YAXXZ"),
+            // Data stays an untyped global.
+            public(0, 0x80, "g_count"),
+        ]
+        .concat();
+        let mut dbi = dbi_stream(&[], 1, 6);
+        dbi[20..22].copy_from_slice(&5u16.to_le_bytes());
+        let mut section = vec![0u8; 40];
+        section[12..16].copy_from_slice(&le32(0x1000));
+        let pdb = msf(&[
+            None,
+            Some(info_stream()),
+            Some(tpi(&[])),
+            Some(dbi),
+            None,
+            Some(symrec),
+            Some(section),
+        ]);
+        let info = survive(&pdb);
+        assert!(info.functions.is_empty());
+        let names: Vec<(&str, u64)> = info
+            .public_functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.address))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("DXGPROCESS::AddDevice", 0x1010),
+                ("DxgkCreateAllocation", 0x1020),
+                ("W32kStub_A", 0x1030),
+                ("??$Make@H@@YAXXZ", 0x1040),
+            ]
+        );
+        let add = &info.public_functions[0];
+        assert_eq!(
+            add.linkage_name.as_deref(),
+            Some("?AddDevice@DXGPROCESS@@QEAAXPEAVDXGDEVICE@@@Z")
+        );
+        let signature = add.signature.as_ref().unwrap();
+        assert_eq!(
+            signature.params,
+            [
+                (
+                    "this".to_string(),
+                    ptr(named(DefKind::Struct, "DXGPROCESS"), 8)
+                ),
+                (String::new(), ptr(named(DefKind::Struct, "DXGDEVICE"), 8)),
+            ]
+        );
+        let c = &info.public_functions[1];
+        assert_eq!(
+            (c.linkage_name.as_deref(), c.signature.as_ref()),
+            (None, None)
+        );
+        let folded = &info.public_functions[2];
+        assert_eq!(
+            (folded.aliases.as_slice(), folded.alias_count),
+            (&["W32kStub_B".to_string()][..], 1)
+        );
+        assert_eq!(info.public_functions[3].signature, None);
+        assert_eq!(
+            info.globals
+                .iter()
+                .map(|g| (g.name.as_str(), g.address))
+                .collect::<Vec<_>>(),
+            [("g_count", 0x1080)]
+        );
+    }
+
+    /// A stripped PDB of `machine` with code publics at `(offset, name)`.
+    fn public_pdb(machine: u16, publics: &[(u32, &str)]) -> Vec<u8> {
+        let symrec: Vec<u8> = publics
+            .iter()
+            .flat_map(|(off, name)| {
+                let mut b = le32(2).to_vec();
+                b.extend(le32(*off));
+                b.extend(1u16.to_le_bytes());
+                b.extend(name.as_bytes());
+                b.push(0);
+                rec(S_PUB32, &b)
+            })
+            .collect();
+        let mut dbi = dbi_stream(&[], 1, 6);
+        dbi[20..22].copy_from_slice(&5u16.to_le_bytes());
+        dbi[58..60].copy_from_slice(&machine.to_le_bytes());
+        let mut section = vec![0u8; 40];
+        section[12..16].copy_from_slice(&le32(0x1000));
+        msf(&[
+            None,
+            Some(info_stream()),
+            Some(tpi(&[])),
+            Some(dbi),
+            None,
+            Some(symrec),
+            Some(section),
+        ])
+    }
+
+    /// Review of #57: names the linker folded onto one address give a
+    /// prototype only when every one of them states the same prototype.
+    #[test]
+    fn folded_publics_give_a_prototype_only_when_every_name_states_it() {
+        let pdb = public_pdb(
+            0x8664,
+            &[
+                // `this` of two classes.
+                (0x10, "?Release@A@@UEAAKXZ"),
+                (0x10, "?Release@B@@UEAAKXZ"),
+                // Two functions of one prototype, `void (int)`.
+                (0x20, "?g@@YAXH@Z"),
+                (0x20, "?f@@YAXH@Z"),
+                // A C name states no prototype.
+                (0x30, "?h@@YAXXZ"),
+                (0x30, "h_alias"),
+                // One name the decoder does not read.
+                (0x40, "?k@@YAXXZ"),
+                (0x40, "??$k@H@@YAXXZ"),
+            ],
+        );
+        let info = survive(&pdb);
+        let rows: Vec<(&str, Option<&Signature>, &[String], usize)> = info
+            .public_functions
+            .iter()
+            .map(|f| {
+                (
+                    f.name.as_str(),
+                    f.signature.as_ref(),
+                    f.aliases.as_slice(),
+                    f.alias_count,
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[0].0, "A::Release");
+        assert_eq!(rows[0].1, None);
+        assert_eq!(rows[0].2, ["B::Release".to_string()]);
+        assert_eq!(rows[1].0, "f");
+        assert_eq!(rows[1].2, ["g".to_string()]);
+        let shared = rows[1].1.expect("both names state void (int)");
+        assert_eq!(shared.params.len(), 1);
+        assert_eq!((rows[2].0, rows[2].1, rows[2].3), ("h", None, 1));
+        // The template's decorated name sorts first and is kept.
+        assert_eq!((rows[3].0, rows[3].1), ("??$k@H@@YAXXZ", None));
+        assert_eq!(rows[3].2, ["k".to_string()]);
+        // A single name keeps its prototype.
+        let single = survive(&public_pdb(0x8664, &[(0x10, "?Release@A@@UEAAKXZ")]));
+        assert!(single.public_functions[0].signature.is_some());
+    }
+
+    /// A machine whose pointer width the reader does not know (32-bit ARM
+    /// here) names its public functions without prototypes.
+    #[test]
+    fn publics_of_an_unknown_machine_are_named_without_prototypes() {
+        let info = survive(&public_pdb(0x1c4, &[(0x10, "?f@@YAXPAH@Z")]));
+        assert_eq!(info.public_functions.len(), 1);
+        assert_eq!(info.public_functions[0].name, "f");
+        assert_eq!(info.public_functions[0].signature, None);
     }
 
     // ---- security review 2026-12-02 ----

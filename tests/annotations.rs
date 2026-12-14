@@ -439,3 +439,242 @@ fn statements(document: &Value) -> Vec<Value> {
         })
         .collect()
 }
+
+/// A rename shows in the printed signature at read time, beside the stored
+/// line, without decompiling again: `lines[].text` stays the stored text,
+/// `annotated_text` carries the current names, and the stored and pinned
+/// rows are unchanged.
+#[test]
+fn a_rename_shows_in_the_signature_of_compact_evidence_rows() {
+    let scratch = fixtures::Scratch::new("annotations-signature");
+    let store = scratch.0.join("store");
+    let inputs = scratch.0.join("inputs");
+    fixture(&inputs);
+    let mut server = Server::start(&store, &inputs);
+    let imported = server.call(
+        "decompile",
+        json!({"path": "fixture.elf", "name": "helper"}),
+    );
+    let id = imported["binary_id"].as_str().unwrap().to_owned();
+    // The arguments the desktop GUI sends.
+    let gui = |address: &str| {
+        json!({
+            "binary_id": id, "address": address, "compact_evidence": true, "detail": "full",
+            "max_bytes": 262144, "max_reply_bytes": 1572864,
+        })
+    };
+    let before = server.call("decompile", gui("0x400110"));
+    let caller_before = server.call("decompile", gui("0x400100"));
+    let artifact = before["decompilation"]["artifact_id"].clone();
+    let pinned = json!({"binary_id": id, "address": "0x400110", "artifact_id": artifact});
+    let pinned_before = server.call("read_decompilation", pinned.clone());
+    let header = |answer: &Value| -> (usize, Value) {
+        let rows = answer["lines"].as_array().unwrap();
+        let index = rows
+            .iter()
+            .position(|row| row["text"].as_str().unwrap().ends_with(") {"))
+            .unwrap_or_else(|| panic!("no signature line: {answer}"));
+        (index, rows[index].clone())
+    };
+    let (at, signature) = header(&before);
+    let stored = signature["text"].as_str().unwrap().to_owned();
+    // The name the stored signature prints (a symbol of the fixture).
+    let name = stored[..stored.find('(').unwrap()]
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(!name.is_empty(), "{signature}");
+    assert!(signature.get("annotated_text").is_none(), "{signature}");
+
+    let renamed = server.call(
+        "annotate",
+        json!({
+            "binary_id": id,
+            "edits": [{"kind": "function_name", "address": "0x400110", "value": "parse_header"}],
+        }),
+    );
+    assert_eq!(renamed["status"], "applied", "{renamed}");
+    let after = server.call("decompile", gui("0x400110"));
+    // Same stored decompilation: nothing was decompiled again.
+    assert_eq!(after["decompilation"]["artifact_id"], artifact);
+    let (same_at, row) = header(&after);
+    assert_eq!(same_at, at);
+    assert_eq!(row["text"], signature["text"], "the stored line is kept");
+    assert_eq!(
+        row["annotated_text"],
+        stored.replacen(&format!(" {name}("), " parse_header(", 1)
+    );
+    assert_eq!(after["annotations"]["function"]["name"], "parse_header");
+    // Every row keeps its stored text; only the signature's shown text
+    // changed. (A cited instruction at the renamed address gets an
+    // `annotation` object beside its observed bytes.)
+    let rows = after["lines"].as_array().unwrap();
+    assert_eq!(rows.len(), before["lines"].as_array().unwrap().len());
+    for (index, (old, new)) in before["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(rows)
+        .enumerate()
+    {
+        assert_eq!(old["text"], new["text"], "line {index}");
+        if index != at {
+            assert!(new.get("annotated_text").is_none(), "line {index}: {new}");
+        }
+    }
+    // A caller's call line shows the new name the same way.
+    let caller = server.call("decompile", gui("0x400100"));
+    let shown: Vec<&Value> = caller["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row.get("annotated_text"))
+        .collect();
+    assert!(
+        shown
+            .iter()
+            .any(|text| text.as_str().unwrap().contains("parse_header(")),
+        "{caller}"
+    );
+    // Without annotations, and through the pin, the answers are the ones
+    // from before the rename.
+    let mut plain_args = gui("0x400110");
+    plain_args["annotations"] = json!(false);
+    let plain = server.call("decompile", plain_args);
+    assert_eq!(plain["lines"], before["lines"]);
+    let mut caller_args = gui("0x400100");
+    caller_args["annotations"] = json!(false);
+    assert_eq!(
+        server.call("decompile", caller_args)["lines"],
+        caller_before["lines"]
+    );
+    // The pinned rows are the stored rows. (Once the binary has annotations
+    // the answer also carries the untrusted_text notice.)
+    let pinned_after = server.call("read_decompilation", pinned);
+    assert_eq!(pinned_after["lines"], pinned_before["lines"]);
+    assert_eq!(pinned_after["artifact_id"], pinned_before["artifact_id"]);
+}
+
+/// The GUI's bookmarks are `note` entries keyed `bookmark.0x<address>`;
+/// `key_prefix` lists only them, in key order and paged like any listing.
+#[test]
+fn bookmark_notes_list_by_key_prefix() {
+    let scratch = fixtures::Scratch::new("annotations-prefix");
+    let store = scratch.0.join("store");
+    let inputs = scratch.0.join("inputs");
+    fixture(&inputs);
+    let mut server = Server::start(&store, &inputs);
+    let imported = server.call("decompile", json!({"path": "fixture.elf", "name": "main"}));
+    let id = imported["binary_id"].as_str().unwrap().to_owned();
+    let applied = server.call(
+        "annotate",
+        json!({
+            "binary_id": id,
+            "edits": [
+                {"kind": "note", "key": "bookmark.0x400110", "value": "helper"},
+                {"kind": "note", "key": "bookmark.0x400100", "value": "entry"},
+                {"kind": "note", "key": "bookmarks", "value": "not a bookmark"},
+                {"kind": "note", "key": "conclusions", "value": "bookmark.0x1 in a value"},
+                {"kind": "address_comment", "address": "0x400107", "value": "bookmark."},
+            ],
+        }),
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let first = server.call(
+        "annotations",
+        json!({"binary_id": id, "kind": "note", "key_prefix": "bookmark.", "limit": 1}),
+    );
+    assert_eq!(first["key_prefix"], "bookmark.");
+    assert_eq!(first["total"], 2, "{first}");
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(first["entries"][0]["key"], "bookmark.0x400100");
+    let second = server.call(
+        "annotations",
+        json!({"binary_id": id, "kind": "note", "key_prefix": "bookmark.", "offset": 1}),
+    );
+    assert_eq!(second["entries"][0]["key"], "bookmark.0x400110");
+    assert!(second["next_offset"].is_null(), "{second}");
+    // Answers without the filter keep their shape.
+    let all = server.call("annotations", json!({"binary_id": id}));
+    assert_eq!(all["total"], 5, "{all}");
+    assert!(all.get("key_prefix").is_none());
+    // An empty prefix is refused, not read as "every key".
+    let refused = server.request(
+        "tools/call",
+        json!({"name": "annotations", "arguments": {"binary_id": id, "key_prefix": ""}}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    drop(server);
+
+    let cli = zword(
+        &store,
+        &[
+            "annotations",
+            &id,
+            "--key-prefix",
+            "bookmark.",
+            "--kind",
+            "note",
+        ],
+    );
+    assert_eq!(cli["total"], 2, "{cli}");
+}
+
+/// `list_functions` with `name_sources` gives each row the name a reader
+/// sees and where it comes from; without it the rows keep their bytes.
+#[test]
+fn listed_functions_name_their_name_source() {
+    let scratch = fixtures::Scratch::new("annotations-name-sources");
+    let store = scratch.0.join("store");
+    let inputs = scratch.0.join("inputs");
+    fixture(&inputs);
+    let mut server = Server::start(&store, &inputs);
+    let before = server.call("list_functions", json!({"path": "fixture.elf"}));
+    let id = before["binary_id"].as_str().unwrap().to_owned();
+    let applied = server.call(
+        "annotate",
+        json!({"binary_id": id, "edits": [
+            {"kind": "function_name", "address": "0x400110", "value": "do_work"},
+        ]}),
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let typed = server.call(
+        "apply_type",
+        json!({"binary_id": id, "address": "0x400100", "signature": "int start_here(void)"}),
+    );
+    assert_eq!(typed["status"], "applied", "{typed}");
+    let listed = server.call(
+        "list_functions",
+        json!({"binary_id": id, "name_sources": true}),
+    );
+    let row = |address: &str| {
+        listed["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["address"] == address)
+            .cloned()
+            .unwrap_or_else(|| panic!("{listed}"))
+    };
+    let main = row("0x400100");
+    assert_eq!(main["shown_name"], "start_here", "{main}");
+    assert_eq!(main["name_source"], "signature");
+    assert_eq!(main["signature_source"], "declared");
+    assert_eq!(main["name_basis"], "stated");
+    assert_eq!(main["name"], "main");
+    let helper = row("0x400110");
+    assert_eq!(helper["shown_name"], "do_work", "{helper}");
+    assert_eq!(helper["name_source"], "annotation");
+    for row in listed["functions"].as_array().unwrap() {
+        assert!(row["name_basis"].is_string(), "{row}");
+    }
+    // Without name_sources and annotations, the reply from before.
+    let plain = server.call(
+        "list_functions",
+        json!({"binary_id": id, "annotations": false}),
+    );
+    assert_eq!(plain["functions"], before["functions"]);
+    let default = server.call("list_functions", json!({"binary_id": id}));
+    assert!(default["functions"][0].get("name_source").is_none());
+}

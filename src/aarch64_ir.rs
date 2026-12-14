@@ -46,7 +46,171 @@ pub(super) fn lift_gaps(word: u32, pc: u64) -> Option<(LiftStatus, Vec<Effect>)>
     gaps::lift(word, pc).or_else(|| simd::lift(word))
 }
 
+/// Semantic profile bit 63: the arm64e.x1 words of `crate::aarch64_ext`
+/// (FEAT_CSSC, FEAT_CPA, FEAT_CMPBR) and the FEAT_PAuth_LR forms IR schema
+/// 34 leaves opaque, in graphs whose traversal decoded them
+/// (`crate::analysis::DecodedInstruction::Aarch64Ext`).
+///
+/// ADDPT, SUBPT, MADDPT and MSUBPT are lifted as the addition or
+/// subtraction they compute when the top byte of the result equals that
+/// of the base operand (Rn, or Ra for MADDPT and MSUBPT). When it differs,
+/// a processor with checked pointer arithmetic enabled alters the result
+/// so that it is not a canonical address; that case, like a fault, is
+/// outside this IR.
+pub(super) fn lift_arm64e_x1(word: u32, pc: u64) -> Option<(LiftStatus, Vec<Effect>)> {
+    use crate::aarch64_ext::{
+        CompareCondition, CompareOperand, CountOp, Ext, MinMax, MinMaxOperand,
+    };
+    use crate::ir::{Aarch64IntrinsicOp, MipsPredicate};
+
+    if let Some(lifted) = coverage::pointer_auth_lr_x1(word, pc) {
+        return Some(lifted);
+    }
+    let intrinsic =
+        |op: Aarch64IntrinsicOp, operands: Vec<Value>| Value::Aarch64Intrinsic { op, operands };
+    let (rd, bits, use_sp, value) = match crate::aarch64_ext::decode(word)? {
+        Ext::MinMax {
+            op,
+            wide,
+            rd,
+            rn,
+            operand,
+        } => {
+            let bits = if wide { 64 } else { 32 };
+            let right = match operand {
+                MinMaxOperand::Register(rm) => read(rm.into(), bits, false),
+                MinMaxOperand::Immediate(value) => constant(value as u64 & mask(bits), bits),
+            };
+            let signed = op.signed();
+            let op = match op {
+                MinMax::SignedMax | MinMax::UnsignedMax => {
+                    Aarch64IntrinsicOp::Maximum { signed, bits }
+                }
+                MinMax::SignedMin | MinMax::UnsignedMin => {
+                    Aarch64IntrinsicOp::Minimum { signed, bits }
+                }
+            };
+            let value = intrinsic(op, vec![read(rn.into(), bits, false), right]);
+            (rd, bits, false, value)
+        }
+        Ext::Count { op, wide, rd, rn } => {
+            let bits = if wide { 64 } else { 32 };
+            let op = match op {
+                CountOp::Absolute => Aarch64IntrinsicOp::Absolute { bits },
+                CountOp::CountOnes => Aarch64IntrinsicOp::CountOnes { bits },
+                CountOp::CountTrailingZeros => Aarch64IntrinsicOp::CountTrailingZeros { bits },
+            };
+            (
+                rd,
+                bits,
+                false,
+                intrinsic(op, vec![read(rn.into(), bits, false)]),
+            )
+        }
+        Ext::PointerAdd {
+            subtract,
+            rd,
+            rn,
+            rm,
+            shift,
+        } => {
+            let op = if subtract {
+                BinaryOp::Subtract
+            } else {
+                BinaryOp::Add
+            };
+            let offset = shifted(read(rm.into(), 64, false), 0, shift, 64);
+            (
+                rd,
+                64,
+                true,
+                binary(op, read(rn.into(), 64, true), offset, 64),
+            )
+        }
+        Ext::PointerMultiplyAdd {
+            subtract,
+            rd,
+            rn,
+            rm,
+            ra,
+        } => {
+            let op = if subtract {
+                BinaryOp::Subtract
+            } else {
+                BinaryOp::Add
+            };
+            let product = binary(
+                BinaryOp::Multiply,
+                read(rn.into(), 64, false),
+                read(rm.into(), 64, false),
+                64,
+            );
+            (
+                rd,
+                64,
+                false,
+                binary(op, read(ra.into(), 64, false), product, 64),
+            )
+        }
+        Ext::TindexChange { .. } => return None,
+        Ext::CompareBranch {
+            condition,
+            width,
+            rt,
+            operand,
+            offset,
+        } => {
+            let bits = width.bits();
+            let left = read(rt.into(), bits, false);
+            let right = match operand {
+                CompareOperand::Register(rm) => read(rm.into(), bits, false),
+                CompareOperand::Immediate(value) => constant(value.into(), bits),
+            };
+            // `left > right` unsigned is `right < left`.
+            let (predicate, left, right) = match condition {
+                CompareCondition::Gt => (MipsPredicate::Gt, left, right),
+                CompareCondition::Ge => (MipsPredicate::Ge, left, right),
+                CompareCondition::Lt => (MipsPredicate::Lt, left, right),
+                CompareCondition::Hi => (MipsPredicate::Ltu, right, left),
+                CompareCondition::Hs => (MipsPredicate::Geu, left, right),
+                CompareCondition::Lo => (MipsPredicate::Ltu, left, right),
+                CompareCondition::Eq => (MipsPredicate::Eq, left, right),
+                CompareCondition::Ne => (MipsPredicate::Ne, left, right),
+            };
+            return Some((
+                LiftStatus::Exact,
+                vec![Effect::RiscvBranch {
+                    target: pc.wrapping_add_signed(offset),
+                    predicate,
+                    left,
+                    right: Box::new(right),
+                }],
+            ));
+        }
+    };
+    Some(exact_write(rd.into(), bits, use_sp, value))
+}
+
 /// IR schema 60: what schema 47 leaves opaque in Windows ARM64 code.
+/// FCCMP and FCCMPE (semantic profile bit 69,
+/// [`aarch64_fp_ir::lift_conditional_compare`]).
+pub(super) fn lift_conditional_compare(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    aarch64_fp_ir::lift_conditional_compare(word)
+}
+
+/// Whether `word` is a single- or double-precision FCCMP or FCCMPE.
+pub(super) fn is_conditional_compare(word: u32) -> bool {
+    aarch64_fp_ir::is_conditional_compare(word)
+}
+
+/// The SIMD scalar and vector SCVTF, UCVTF, FCVTZS and FCVTZU (vector,
+/// integer) and FABD of semantic profile bit 74
+/// ([`aarch64_fp_ir::lift_simd_scalar`], `aarch64_vector_fp::
+/// lift_conversions`).
+pub(super) fn lift_simd_conversion(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    aarch64_fp_ir::lift_simd_scalar(word).or_else(|| aarch64_vector_fp::lift_conversions(word))
+}
+
 pub(super) fn lift_pe_gaps(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     pe_gaps::lift(word)
 }
@@ -933,13 +1097,13 @@ fn write(rd: u32, bits: u8, use_sp: bool, value: Value) -> Option<Effect> {
 
 fn register(number: u32, bits: u8, use_sp: bool) -> Option<Location> {
     let root = match number {
-        31 if use_sp => "sp".to_owned(),
+        31 if use_sp => crate::ir::RegisterName::new("sp"),
         31 => return None,
-        _ => format!("x{number}"),
+        _ => crate::ir::aarch64_x(number),
     };
     Some(Location::Register {
         slice: RegisterSlice {
-            root: root.into(),
+            root,
             bits,
             low_bit: 0,
         },

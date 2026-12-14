@@ -134,6 +134,75 @@ impl CalleeSource for ElfPltExports<'_> {
             .or_else(|| self.export(address).map(|_| Start::Function))
     }
 
+    fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        self.inner.called_start(address, mode)
+    }
+
+    fn discovered_arm32_tail_entry(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
+        self.inner.discovered_arm32_tail_entry(address, mode)
+    }
+
+    fn unwind_entry(&self, entry: u64) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.unwind_entry(entry)
+    }
+
+    fn unwind_entry_for(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner.unwind_entry_for(entry, x64_evidence)
+    }
+
+    fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
+        self.inner.unwind_owner(address)
+    }
+
+    fn exported_entry(&self, entry: u64) -> bool {
+        self.inner.exported_entry(entry)
+    }
+
+    fn stack_argument_reads(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.inner.stack_argument_reads(address, convention)
+    }
+
+    fn stack_argument_reads_for(
+        &self,
+        address: u64,
+        convention: CallConvention,
+        cover_stores: bool,
+    ) -> Option<super::stack_arguments::StackReads> {
+        self.inner
+            .stack_argument_reads_for(address, convention, cover_stores)
+    }
+
+    fn stack_argument_widths(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::stack_arguments::StackWidths> {
+        self.inner.stack_argument_widths(address, convention)
+    }
+
+    fn float_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u8> {
+        self.inner.float_argument_reads(address, convention)
+    }
+
+    fn saved_vector_registers(&self, entry: u64) -> Option<u16> {
+        self.inner.saved_vector_registers(entry)
+    }
+
+    fn landing_pad_graph(
+        &self,
+        pad: u64,
+    ) -> Option<std::sync::Arc<crate::analysis::FunctionGraph>> {
+        self.inner.landing_pad_graph(pad)
+    }
+
     fn objc_selector(&self, slot: u64) -> Option<String> {
         self.inner.objc_selector(slot)
     }
@@ -159,6 +228,19 @@ impl CalleeSource for ElfPltExports<'_> {
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.inner.unread_result(address)
+    }
+
+    fn second_result(
+        &self,
+        address: u64,
+        view: super::pair_results::SecondResultView,
+    ) -> Option<std::sync::Arc<super::pair_results::SecondResult>> {
+        // The PLT wrapper historically supplied no second-register
+        // answers. Only expose RDX forwarding for the bit 52 export check.
+        if !view.call_boundaries {
+            return None;
+        }
+        self.inner.second_result(address, view)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
@@ -335,6 +417,83 @@ mod tests {
                 AnalysisProfile::PrePeUnwindInCode,
             ] {
                 assert!(exports(earlier).is_empty(), "{name}");
+            }
+        }
+    }
+
+    /// Under the current-signature-reads layer the callee-types layer reads
+    /// a callee from its `Current` graph, the graph a sweep of `Current`
+    /// makes: a run of `obj_new`, whose graph names the PLT stub of the
+    /// image's own `obj_release`, answers the read of its own signature
+    /// with the read's answer (`pipeline::SignatureFork`). Before the layer
+    /// the read's graph names no stub, so the run answers nothing.
+    #[test]
+    fn a_run_naming_its_own_exports_answers_the_current_signature_read() {
+        use crate::analysis::{AnalysisProfile, analyze_function_with_profile};
+        use crate::decompile::{callee_reads, callees, pipeline, profile};
+        use crate::strings::{fixtures, import_fixture};
+
+        let root = fixtures::Scratch::new("plt-export-signature-fork");
+        let binary_id = import_fixture(
+            &root.0,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/elf_plt/libplt-gcc-O2.x64.so"
+            )),
+        );
+        let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+        let image = crate::image::Image::open(&snapshot).unwrap();
+        let names = callees::for_binary(&root.0, &binary_id, Some(&image));
+        let obj_new = 0x10d0;
+        let graph = analyze_function_with_profile(
+            &image,
+            obj_new,
+            callee_reads::SIGNATURE_LIMITS,
+            AnalysisProfile::Current,
+            None,
+        )
+        .unwrap();
+        assert!(
+            graph
+                .warnings
+                .iter()
+                .any(|warning| crate::analysis::parse_plt_export(warning).is_some())
+        );
+        for (requested, answers) in [
+            (profile::current(), true),
+            (profile::before_current_signature_reads(), false),
+        ] {
+            let selected = profile::for_graph_with_callees(requested, &graph, names.as_ref());
+            let shadow = profile::without_callee_types(selected);
+            assert_eq!(shadow.has_current_signature_reads(), answers);
+            // `AnalysisProfile` has no `Debug`.
+            assert!(
+                callee_reads::signature_analysis_profile(&image, shadow)
+                    == if answers {
+                        AnalysisProfile::Current
+                    } else {
+                        callee_reads::pinned_analysis_profile(&image)
+                    }
+            );
+            let context = pipeline::Context::for_profile(selected);
+            let plain = pipeline::run_owned_with(graph.clone(), &context, names.as_ref());
+            let mut fork = pipeline::SignatureFork::new(shadow, names.as_ref());
+            let forked = pipeline::run_owned_with_signature(
+                graph.clone(),
+                &context,
+                names.as_ref(),
+                Some(&mut fork),
+            );
+            // The run's own output is the same with or without the fork.
+            assert_eq!(format!("{forked:?}"), format!("{plain:?}"));
+            let read = callee_reads::body_signature(&image, obj_new, shadow, names.as_ref());
+            match fork.answer() {
+                Some(answer) => {
+                    assert!(answers);
+                    assert_eq!(answer, read);
+                    assert!(read.is_some());
+                }
+                None => assert!(!answers),
             }
         }
     }

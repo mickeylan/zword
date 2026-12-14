@@ -313,6 +313,9 @@ impl MachoMeta {
     pub fn architecture(&self) -> &'static str {
         match (self.cputype, self.cpusubtype) {
             (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => "arm64e",
+            (CPU_TYPE_ARM64, crate::macho_fixups::CPU_SUBTYPE_ARM64E_X1) => {
+                crate::macho_fixups::ARM64E_X1
+            }
             (CPU_TYPE_ARM64, _) => "arm64",
             (CPU_TYPE_X86_64, _) => "x86_64",
             _ => "unsupported",

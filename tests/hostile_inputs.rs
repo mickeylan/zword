@@ -73,6 +73,8 @@ hostile! {
     dex_survives_hostile_mutation => "dex",
     jvm_class_files_survive_hostile_mutation => "jvm_class",
     wasm_modules_survive_hostile_mutation => "wasm",
+    i64_database_sections_survive_hostile_mutation => "i64",
+    i64_database_files_survive_hostile_mutation => "i64_file",
     descriptor_views_survive_hostile_mutation => "descriptor_views",
     artifact_dispatch_survives_cross_format_mutation => "artifact_dispatch",
 }

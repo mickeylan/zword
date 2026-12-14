@@ -166,8 +166,49 @@ fn the_layer_is_bit_37_over_return_types() {
         profile::with_mba_carry_add(profile::before_mba_carry_add())
     );
     assert_eq!(
-        profile::current(),
+        profile::before_explicit_operands(),
         profile::with_loads_read_once(profile::before_loads_read_once())
+    );
+    assert_eq!(
+        profile::before_called_starts(),
+        profile::with_explicit_operands(profile::before_explicit_operands())
+    );
+    assert_eq!(
+        profile::before_entry_spill_types(),
+        profile::with_called_starts(profile::before_called_starts())
+    );
+    assert_eq!(
+        profile::before_source_expressions(),
+        profile::with_entry_spill_types(profile::before_entry_spill_types())
+    );
+    assert_eq!(
+        profile::before_unwind_parts(),
+        profile::with_source_expressions(profile::before_source_expressions())
+    );
+    assert_eq!(
+        profile::before_call_boundaries(),
+        profile::with_unwind_parts(profile::before_unwind_parts())
+    );
+    assert_eq!(
+        profile::before_current_signature_reads(),
+        profile::with_call_boundaries(profile::before_call_boundaries())
+    );
+    assert_eq!(
+        profile::before_floats_and_saves(),
+        profile::with_current_signature_reads(profile::before_current_signature_reads())
+    );
+    assert_eq!(
+        profile::before_source_conditions(),
+        profile::with_floats_and_saves(profile::before_floats_and_saves())
+    );
+    assert_eq!(
+        profile::before_same_callee_answers(),
+        profile::with_source_conditions(profile::before_source_conditions())
+    );
+    // The same-answers layer (bit 56) applies over it.
+    assert_eq!(
+        profile::before_arm32_tail_entries(),
+        profile::with_same_callee_answers(profile::before_same_callee_answers())
     );
     assert_eq!(now.id, before.id | (1 << 37));
     assert!(now.has_use_types() && !before.has_use_types());

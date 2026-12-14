@@ -112,6 +112,10 @@ pub struct PeExport {
     pub name_ordinal_file_offset: Option<u64>,
     pub name: Option<PeString>,
     pub target_rva: u32,
+    /// The preferred virtual address of the target (`ImageBase` plus
+    /// `target_rva`). Absent for a forwarder, whose RVA names a string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_address: Option<u64>,
     pub target_file_offset: Option<u64>,
     pub forwarder: Option<PeString>,
 }
@@ -1360,6 +1364,10 @@ fn scan_exports(pe: &mut Pe, page: &mut PeExportPage) -> Result<()> {
             name_ordinal_file_offset,
             name,
             target_rva,
+            target_address: forwarder
+                .is_none()
+                .then(|| pe.image_base.checked_add(u64::from(target_rva)))
+                .flatten(),
             target_file_offset: pe.mapped(target_rva).map(|(offset, _)| offset),
             forwarder,
         });

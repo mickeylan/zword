@@ -1,8 +1,21 @@
 # Zword quickstart
 
-Choose the prebuilt archive for your operating system and CPU architecture. [Target names and runtime requirements](install.md#prebuilt-binaries)
+Try the [desktop preview](#desktop-preview) or choose the [engine archive for your operating system and CPU architecture](install.md#prebuilt-binaries) for the terminal and MCP walkthrough.
 
 The walkthrough uses an existing, small native executable you are authorized to analyze. A linked x86-64 or AArch64 ELF, PE32+, or Mach-O is a suitable first sample. Zword inspects and analyzes the file on disk without executing it. A partial result can still contain useful evidence. Check unexplored ranges and the saved instruction graph before drawing conclusions about missing code.
+
+## Desktop preview
+
+`zword-gui` starts the matching `zword-mcp` 0.2.2 server for you. You can skip the manual server setup below.
+
+- **Windows.** Get the separate desktop preview from the 0.2.2 release. Keep `zword-gui.exe` and `zword-mcp.exe` together and open `zword-gui.exe`. The preview is unsigned, so SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+- **macOS and Linux.** [Build the GUI and server from source](install.md#desktop-preview) in the same directory, then run `./gui/target/release/zword-gui` from the source root.
+
+1. Choose **Open a binary…** or drag your sample onto the window. Zword stages a private copy of the file for analysis.
+2. Select a function and click a pseudocode line to highlight the instructions it cites. Compare the inferred code with the original bytes and check the function's status.
+3. Open **References** to follow a call, or choose **Analyze** to sweep the whole binary in the background.
+
+See the [desktop walkthrough](../gui/README.md) for navigation, annotations and shared sessions.
 
 ## Verify and extract the archive
 
@@ -13,7 +26,7 @@ For public releases, the signed build attestation also binds the archive to the 
 ### Windows PowerShell
 
 ```powershell
-$archive = 'zword-v0.2.1-x86_64-pc-windows-msvc.zip'
+$archive = 'zword-v0.2.2-x86_64-pc-windows-msvc.zip'
 $checksums = 'SHA256SUMS' # For a GitHub Actions artifact, use "$archive.sha256".
 $expected = @(Get-Content -LiteralPath $checksums -ErrorAction Stop | ForEach-Object {
     $digest, $file = $_ -split '  ', 2
@@ -36,7 +49,7 @@ Set-Location -LiteralPath $root -ErrorAction Stop
 ### Linux or macOS shell
 
 ```sh
-archive='zword-v0.2.1-x86_64-unknown-linux-gnu.tar.gz'
+archive='zword-v0.2.2-x86_64-unknown-linux-gnu.tar.gz'
 checksums='SHA256SUMS' # For a GitHub Actions artifact, use "$archive.sha256".
 expected=$(awk -v name="$archive" '$2 == name { print tolower($1) }' "$checksums") || exit 1
 if command -v sha256sum >/dev/null 2>&1; then

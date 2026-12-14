@@ -54,6 +54,41 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
     Some(vector_float(op, bits, lane_bits, operands, rd))
 }
 
+/// Single- and double-precision vector SCVTF, UCVTF, FCVTZS and FCVTZU
+/// (vector, integer) and FABD (vector), from semantic profile bit 74:
+/// `0 Q U 01110 0 sz 10000 11101 10 Rn Rd` (SCVTF, UCVTF), `0 Q U 01110 1
+/// sz 10000 11011 10 Rn Rd` (FCVTZS, FCVTZU) and `0 Q 1 01110 1 sz 1 Rm
+/// 11010 1 Rn Rd` (FABD). sz:Q = 10 is unallocated. A vector form never
+/// merges: the bits above its data size are zero.
+pub(super) fn lift_conversions(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
+    use Aarch64VectorFloatOp::*;
+
+    let op = match word & 0xbfbf_fc00 {
+        0x0e21_d800 => ConvertFromSigned,
+        0x2e21_d800 => ConvertFromUnsigned,
+        0x0ea1_b800 => ConvertToSignedTowardZero,
+        0x2ea1_b800 => ConvertToUnsignedTowardZero,
+        _ if word & 0xbfa0_fc00 == 0x2ea0_d400 => AbsoluteDifference,
+        _ => return None,
+    };
+    let bits = if word & (1 << 30) != 0 {
+        VECTOR_BITS
+    } else {
+        64
+    };
+    let lane_bits = 32 << ((word >> 22) & 1);
+    if lane_bits == bits {
+        return None;
+    }
+    let rd = word & 31;
+    let rn = (word >> 5) & 31;
+    let mut operands = vec![vector(rn, bits)];
+    if op == AbsoluteDifference {
+        operands.push(vector((word >> 16) & 31, bits));
+    }
+    Some(vector_float(op, bits, lane_bits, operands, rd))
+}
+
 fn vector_float(
     op: Aarch64VectorFloatOp,
     bits: u8,
@@ -75,7 +110,7 @@ fn vector_float(
 
 fn vector(register: u32, bits: u8) -> RegisterSlice {
     RegisterSlice {
-        root: format!("v{register}").into(),
+        root: crate::ir::aarch64_v(register),
         low_bit: 0,
         bits,
     }
@@ -160,6 +195,57 @@ mod tests {
             31,
             vec![vector(31, 128)],
         );
+    }
+
+    /// Semantic profile bit 74: `scvtf v0.2d, v1.2d` 4e61d820, `ucvtf
+    /// v2.4s, v3.4s` 6e21d862, `fcvtzs v4.2s, v5.2s` 0ea1b8a4, `fcvtzu
+    /// v6.2d, v7.2d` 6ee1b8e6 and `fabd v0.4s, v1.4s, v2.4s` 6ea2d420; the
+    /// 1d arrangement (sz:Q = 10) is unallocated.
+    #[test]
+    fn conversions_and_fabd_lift_each_arrangement_under_bit_74() {
+        use Aarch64VectorFloatOp::*;
+        let expected = |op, bits: u8, lane_bits: u8, operands: Vec<u32>, rd: u32| {
+            Some(vector_float(
+                op,
+                bits,
+                lane_bits,
+                operands.into_iter().map(|n| vector(n, bits)).collect(),
+                rd,
+            ))
+        };
+        assert_eq!(
+            lift_conversions(0x4e61_d820),
+            expected(ConvertFromSigned, 128, 64, vec![1], 0)
+        );
+        assert_eq!(
+            lift_conversions(0x6e21_d862),
+            expected(ConvertFromUnsigned, 128, 32, vec![3], 2)
+        );
+        assert_eq!(
+            lift_conversions(0x0ea1_b8a4),
+            expected(ConvertToSignedTowardZero, 64, 32, vec![5], 4)
+        );
+        assert_eq!(
+            lift_conversions(0x6ee1_b8e6),
+            expected(ConvertToUnsignedTowardZero, 128, 64, vec![7], 6)
+        );
+        assert_eq!(
+            lift_conversions(0x6ea2_d420),
+            expected(AbsoluteDifference, 128, 32, vec![1, 2], 0)
+        );
+        for word in [0x0e61_d820, 0x2ee2_d420, 0x5e61_d820, 0x0e79_d820] {
+            assert_eq!(lift_conversions(word), None, "{word:#x}");
+        }
+        // The lift of earlier profiles leaves them all opaque.
+        for word in [
+            0x4e61_d820,
+            0x6e21_d862,
+            0x0ea1_b8a4,
+            0x6ee1_b8e6,
+            0x6ea2_d420,
+        ] {
+            assert_eq!(lift(word), None, "{word:#x}");
+        }
     }
 
     #[test]

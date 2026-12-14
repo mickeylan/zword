@@ -870,3 +870,308 @@ fn a_selector_read_from_the_slot_the_guard_stored_it_to_is_a_switch_under_its_la
     let source = text(&run_profile(&ir, Some(reloaded_side()), layer));
     assert!(!source.contains("switch ("), "{source}");
 }
+
+/// ```text
+/// 0x00: rcx &= mask                            (no guard)
+/// 0x01: jmp [0x5000 + rcx * 8]                 0 -> 0x10, 1 -> 0x20, 2 -> 0x10, 3 -> 0x30
+/// 0x10: rax = 1; return
+/// 0x20: [0x6000] = 2; goto 0x30
+/// 0x30: rax = rcx + 7; return
+/// ```
+fn masked_dispatch(mask: u64) -> FunctionIr {
+    let mut ir = table_dispatch();
+    ir.blocks[0] = block(
+        0,
+        &[0x10, 0x20, 0x30],
+        vec![
+            write("rcx", and(read("rcx"), constant(mask))),
+            dispatch("rcx"),
+        ],
+    );
+    ir.blocks.remove(1);
+    ir.blocks.retain(|block| block.start != 0x100);
+    ir
+}
+
+/// The evidence the masked x86-64 reader records: the AND is the guard and
+/// there is no default.
+fn masked_evidence() -> JumpTableEvidence {
+    JumpTableEvidence {
+        encoding: "x86_64_absolute_u64".to_owned(),
+        default_address: None,
+        ..evidence(&[0x10, 0x20, 0x10, 0x30])
+    }
+}
+
+/// A table whose selector is masked to its low two bits has a row for each
+/// of the four values the mask leaves: the dispatch is a switch on the
+/// masked value with those four labels and no default, complete, and it
+/// runs as the IR does.
+#[test]
+fn a_masked_jump_table_is_a_switch_on_the_mask_without_a_default() {
+    let ir = masked_dispatch(3);
+    let output = run(&ir, Some(pe_side(1, masked_evidence())));
+    let text = text(&output);
+    check_citations("masked_dispatch", &output);
+    assert!(text.contains("switch ("), "{text}");
+    assert!(text.contains("case 0: case 2:"), "{text}");
+    assert!(
+        text.contains("case 1:") && text.contains("case 3:"),
+        "{text}"
+    );
+    assert!(!text.contains("default:"), "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
+    assert_eq!(
+        output.decompilation.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{text}\n{:?}",
+        output.decompilation.unknowns
+    );
+    traces(&ir, &output);
+}
+
+/// The mask must leave exactly the rows' values: with `rcx & 7` eight values
+/// reach a four-row table, and evidence of another encoding (not the x86-64
+/// reader's) without a default is no masked table either. The jump stays.
+#[test]
+fn a_masked_switch_needs_the_rows_of_every_value_the_mask_leaves() {
+    let wide = run(&masked_dispatch(7), Some(pe_side(1, masked_evidence())));
+    assert!(text(&wide).contains("__jump_indirect"), "{}", text(&wide));
+    let other = JumpTableEvidence {
+        default_address: None,
+        ..evidence(&[0x10, 0x20, 0x10, 0x30])
+    };
+    let foreign = run(&masked_dispatch(3), Some(pe_side(1, other)));
+    assert!(
+        text(&foreign).contains("__jump_indirect"),
+        "{}",
+        text(&foreign)
+    );
+}
+
+/// A64 code of a hardened arm64e jump table behind a guard:
+///
+/// ```text
+/// 0x1000: cmp w0, #2; b.hi 0x1044
+/// 0x1008: mov w16, w0 (or `copy`); cmp x16, #2; csel x16, x16, xzr, ls
+///         adrp x17, 0x2000; add x17, x17, #0
+///         ldrsw x16, [x17, x16, lsl #2]; 0x1020: adr x17, 0x1020
+///         add x16, x17, x16; br x16      rows 0xc, 0x14, 0x1c
+/// 0x102c: mov w0, #10; ret
+/// 0x1034: mov w0, #20; ret
+/// 0x103c: mov w0, #30; ret
+/// 0x1044: mov w0, #0; ret
+/// ```
+fn clamped_graph(encoding: &str, copy: u32) -> crate::analysis::FunctionGraph {
+    use crate::analysis::{AnalysisStatus, Block, InstructionRecord};
+    const RET: u32 = 0xd65f_03c0;
+    let record = |address: u64, word: u32, flow: &str, successors: &[u64]| InstructionRecord {
+        address,
+        size: 4,
+        bytes: crate::analysis::RecordBytes::from_hex(&format!("{:08x}", word.swap_bytes()))
+            .unwrap(),
+        text: String::new(),
+        flow: flow.to_owned().into(),
+        successors: successors.into(),
+        thumb_it: None,
+        jump_table: None,
+        go_call: None,
+        pe_import: None,
+        xbe_kernel_import: None,
+    };
+    let straight = |start: u64, words: &[u32]| {
+        let mut instructions = Vec::new();
+        for (index, &word) in words.iter().enumerate() {
+            let address = start + 4 * index as u64;
+            let last = index + 1 == words.len();
+            let next = [address + 4];
+            instructions.push(record(
+                address,
+                word,
+                if last && word == RET {
+                    "return"
+                } else {
+                    "next"
+                },
+                if last { &[] } else { &next },
+            ));
+        }
+        instructions
+    };
+    let rows = [0xc_i32, 0x14, 0x1c];
+    let evidence = JumpTableEvidence {
+        encoding: encoding.to_owned(),
+        selector: "x16".to_owned(),
+        guard_address: 0x1010,
+        alternate_guard_address: None,
+        index_remap: None,
+        selector_proof: None,
+        reentry_guards: Vec::new(),
+        default_address: None,
+        table_address: 0x2000,
+        table_file_offset: 0x2000,
+        target_base: Some(0x1020),
+        entries: rows
+            .iter()
+            .enumerate()
+            .map(|(index, &row)| JumpTableEntry {
+                index: index as u32,
+                entry_address: 0x2000 + 4 * index as u64,
+                file_offset: 0x2000 + 4 * index as u64,
+                bytes: crate::analysis::hex(&row.to_le_bytes()),
+                target_address: 0x1020 + row as u64,
+            })
+            .collect(),
+        assumptions: Vec::new(),
+    };
+    let mut dispatch = straight(
+        0x1008,
+        &[
+            copy,
+            0xf100_0a1f,
+            0x9a9f_9210,
+            0xb000_0011,
+            0x9100_0231,
+            0xb8b0_7a30,
+            0x1000_0011,
+            0x8b10_0230,
+            0xd61f_0200,
+        ],
+    );
+    let jump = dispatch.last_mut().unwrap();
+    jump.flow = "indirect_branch".to_owned().into();
+    jump.successors = [0x102c, 0x1034, 0x103c].as_slice().into();
+    jump.jump_table = Some(Box::new(evidence));
+    let mut guard = straight(0x1000, &[0x7100_081f, 0x5400_0208]);
+    guard[1].flow = "conditional_branch".to_owned().into();
+    guard[1].successors = [0x1044, 0x1008].as_slice().into();
+    let mut graph = crate::decompile::macho_cleanup::tests::fixture();
+    graph.format = "macho".to_owned();
+    graph.architecture = "aarch64".to_owned();
+    graph.entry = 0x1000;
+    graph.status = AnalysisStatus::Complete;
+    graph.exception_cleanup = None;
+    graph.warnings = Vec::new();
+    graph.call_targets = Vec::new();
+    graph.limits.max_instructions = 64;
+    let block = |instructions: Vec<InstructionRecord>, successors: &[u64]| Block {
+        start: instructions[0].address,
+        instructions,
+        successors: successors.into(),
+    };
+    graph.blocks = vec![
+        block(guard, &[0x1044, 0x1008]),
+        block(dispatch, &[0x102c, 0x1034, 0x103c]),
+        block(straight(0x102c, &[0x5280_0140, RET]), &[]),
+        block(straight(0x1034, &[0x5280_0280, RET]), &[]),
+        block(straight(0x103c, &[0x5280_03c0, RET]), &[]),
+        block(straight(0x1044, &[0x5280_0000, RET]), &[]),
+    ];
+    graph.instruction_count = graph.blocks.iter().map(|b| b.instructions.len()).sum();
+    graph
+}
+
+/// The guarded readers record Clang's hardened dispatch with the guard's
+/// default (`cmp w0, #2; b.hi 0x1044`). Under the guarded clamp layer
+/// (bit 73) the clamp after the guard is evaluated for each value the
+/// guard admits, so the table is a switch with three cases and the
+/// function is complete; the profile below the layer keeps the indirect
+/// jump, as do the graphs a table without a default selects nothing for.
+#[test]
+fn a_guarded_table_with_a_clamped_row_is_a_switch_under_bit_73() {
+    use crate::decompile::pipeline::{Context, run_with};
+    use crate::decompile::profile;
+    const MOV_W16_W0: u32 = 0x2a00_03f0;
+    const MOV_X16_X0: u32 = 0xaa00_03f0;
+    let guarded = |copy| {
+        let mut graph = clamped_graph("aarch64_pc_relative_i32", copy);
+        let jump = graph.blocks[1].instructions.last_mut().unwrap();
+        jump.jump_table.as_mut().unwrap().default_address = Some(0x1044);
+        graph
+    };
+    let graph = guarded(MOV_W16_W0);
+    let selected = profile::for_graph(profile::current(), &graph);
+    assert!(selected.has_guarded_clamps());
+    let output = run_with(
+        &graph,
+        &Context::for_profile(profile::current()),
+        &crate::decompile::calls::NoCallees,
+    );
+    let printed = output.decompilation.text();
+    assert!(printed.contains("switch ("), "{printed}");
+    for case in ["case 0:", "case 1:", "case 2:"] {
+        assert!(printed.contains(case), "{case}\n{printed}");
+    }
+    assert!(!printed.contains("__jump_indirect"), "{printed}");
+    assert_eq!(
+        output.decompilation.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{printed}\n{:?}",
+        output.decompilation.unknowns
+    );
+    let before = run_with(
+        &graph,
+        &Context::for_profile(profile::before_guarded_clamps()),
+        &crate::decompile::calls::NoCallees,
+    );
+    let printed = before.decompilation.text();
+    assert!(printed.contains("__jump_indirect"), "{printed}");
+    assert!(!printed.contains("switch ("), "{printed}");
+    // A row of the whole of X0 behind a guard of W0 has no switch: a value
+    // above 2^32 passes the guard and takes row 0.
+    let wide = run_with(
+        &guarded(MOV_X16_X0),
+        &Context::for_profile(profile::current()),
+        &crate::decompile::calls::NoCallees,
+    );
+    let printed = wide.decompilation.text();
+    assert!(printed.contains("__jump_indirect"), "{printed}");
+    // No default, no layer.
+    let unguarded = clamped_graph("aarch64_pc_relative_i32", MOV_W16_W0);
+    assert!(!profile::for_graph(profile::current(), &unguarded).has_guarded_clamps());
+}
+
+/// A clamped table (`cmp x16, #2; csel x16, x16, xzr, ls`) behind a guard
+/// that admits 0 to 2 is a switch with those three cases: the clamp is
+/// evaluated for each admitted value. The same evidence under the guarded
+/// readers' encoding, which has no clamp to evaluate and no default, stays
+/// an indirect jump, as every earlier graph's does; and so does a table
+/// whose row is the whole of X0 where the guard compared only W0 (a value
+/// above 2^32 passes the guard and takes row 0, which no case shows).
+#[test]
+fn a_clamped_arm64e_table_behind_a_guard_is_a_switch() {
+    use crate::decompile::pipeline::{Context, run_with};
+    const MOV_W16_W0: u32 = 0x2a00_03f0;
+    const MOV_X16_X0: u32 = 0xaa00_03f0;
+    let clamped = clamped_graph(crate::aarch64_jump_table::CLAMPED_ENCODING, MOV_W16_W0);
+    let output = run_with(
+        &clamped,
+        &Context::for_profile(crate::decompile::profile::current()),
+        &crate::decompile::calls::NoCallees,
+    );
+    let printed = output.decompilation.text();
+    assert!(printed.contains("switch ("), "{printed}");
+    for case in ["case 0:", "case 1:", "case 2:"] {
+        assert!(printed.contains(case), "{case}\n{printed}");
+    }
+    assert!(!printed.contains("__jump_indirect"), "{printed}");
+    assert_eq!(
+        output.decompilation.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{printed}\n{:?}",
+        output.decompilation.unknowns
+    );
+    for graph in [
+        clamped_graph("aarch64_pc_relative_i32", MOV_W16_W0),
+        clamped_graph(crate::aarch64_jump_table::CLAMPED_ENCODING, MOV_X16_X0),
+    ] {
+        let output = run_with(
+            &graph,
+            &Context::for_profile(crate::decompile::profile::current()),
+            &crate::decompile::calls::NoCallees,
+        );
+        let printed = output.decompilation.text();
+        assert!(printed.contains("__jump_indirect"), "{printed}");
+        assert!(!printed.contains("switch ("), "{printed}");
+    }
+}

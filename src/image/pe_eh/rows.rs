@@ -54,6 +54,79 @@ pub(crate) fn exception_directory_rows(file: &mut (impl Read + Seek)) -> Option<
     Some(u64::from(u32_at(optional + 112 + 3 * 8 + 4)) / 12)
 }
 
+/// Whether every rule of the PE x64 exception readers reads the directory
+/// of a PE32+ x64 file alike: at most [`super::LEGACY_DIRECTORY_ROWS`] rows,
+/// none whose end is not after its start, and no more rows than the file
+/// has bytes of executable sections. Under those, the rule of `Current`
+/// (sweep v139, `UnwindRule::ANY_SIZE`) and the rules before it (sweeps
+/// v124 and v138) index the same rows, so a graph those sweeps saved can
+/// be the one `Current` makes. `false` when the file is not PE32+ x64 or
+/// the directory cannot be read from its section's file data.
+///
+/// Reads the headers, the section table and, for a directory within the
+/// row limit, its at most 384,000 bytes.
+pub(crate) fn exception_directory_reads_alike(file: &mut (impl Read + Seek)) -> bool {
+    const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+    let Some(rows) = exception_directory_rows(file) else {
+        return false;
+    };
+    if rows > super::LEGACY_DIRECTORY_ROWS {
+        return false;
+    }
+    if rows == 0 {
+        return true;
+    }
+    (|| -> Option<bool> {
+        let mut word = [0; 4];
+        file.seek(SeekFrom::Start(0x3c)).ok()?;
+        file.read_exact(&mut word).ok()?;
+        let nt = u64::from(u32::from_le_bytes(word));
+        let mut file_header = [0; 24];
+        file.seek(SeekFrom::Start(nt)).ok()?;
+        file.read_exact(&mut file_header).ok()?;
+        let sections = u16::from_le_bytes([file_header[6], file_header[7]]);
+        let optional_size = u16::from_le_bytes([file_header[20], file_header[21]]);
+        let mut directory = [0; 8];
+        file.seek(SeekFrom::Start(nt + 24 + 112 + 3 * 8)).ok()?;
+        file.read_exact(&mut directory).ok()?;
+        let rva = u32::from_le_bytes(directory[..4].try_into().ok()?);
+        let length = rows * 12;
+        let table = nt + 24 + u64::from(optional_size);
+        let mut executable = 0_u64;
+        let mut at = None;
+        for index in 0..u64::from(sections) {
+            let mut header = [0; 40];
+            file.seek(SeekFrom::Start(table + 40 * index)).ok()?;
+            file.read_exact(&mut header).ok()?;
+            let field = |offset: usize| {
+                u32::from_le_bytes(header[offset..offset + 4].try_into().expect("four bytes"))
+            };
+            let (virtual_size, section_rva, raw_size, raw_offset, flags) =
+                (field(8), field(12), field(16), field(20), field(36));
+            let data = u64::from(raw_size.min(virtual_size));
+            if flags & IMAGE_SCN_MEM_EXECUTE != 0 {
+                executable += data;
+            }
+            let start = u64::from(section_rva);
+            if u64::from(rva) >= start && u64::from(rva) + length <= start + data {
+                at = Some(u64::from(raw_offset) + u64::from(rva) - start);
+            }
+        }
+        if rows > executable {
+            return Some(false);
+        }
+        let mut bytes = vec![0; usize::try_from(length).ok()?];
+        file.seek(SeekFrom::Start(at?)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes.chunks_exact(12).all(|row| {
+            let begin = u32::from_le_bytes(row[..4].try_into().expect("four bytes"));
+            let end = u32::from_le_bytes(row[4..8].try_into().expect("four bytes"));
+            begin < end
+        }))
+    })()
+    .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

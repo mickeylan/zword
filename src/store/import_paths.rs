@@ -329,7 +329,7 @@ mod unix {
         path: &Path,
         directory: bool,
         allow_links: bool,
-        excluded_store: Option<&File>,
+        excluded: &crate::store::ImportExclusions<'_>,
     ) -> Result<(PathBuf, File)> {
         let mut pending = VecDeque::from(path_parts(root_path, path)?);
         let mut resolved = root_path.to_owned();
@@ -389,7 +389,7 @@ mod unix {
                 directories.len() < MAX_COMPONENTS + 1,
                 "import path is too deep"
             );
-            ensure_not_excluded(&opened, excluded_store)?;
+            ensure_not_excluded(&opened, excluded)?;
             directories.push(opened);
         }
         if !directory {
@@ -757,7 +757,7 @@ mod windows {
         path: &Path,
         directory: bool,
         _allow_links: bool,
-        excluded_store: Option<&File>,
+        excluded: &crate::store::ImportExclusions<'_>,
     ) -> Result<(PathBuf, File)> {
         let mut pending = parts(relative(root_path, path)?)?.into_iter().peekable();
         let mut held = vec![(OsString::new(), root.try_clone()?)];
@@ -775,7 +775,7 @@ mod windows {
             let (_, parent) = held.last().expect("import root remains held");
             let opened = open_component(parent, &name, access)?;
             if access != Access::File {
-                ensure_not_excluded(&opened, excluded_store)?;
+                ensure_not_excluded(&opened, excluded)?;
             }
             if access != Access::Traverse {
                 let resolved = final_path(&opened)?;
@@ -832,7 +832,7 @@ mod platform {
         _path: &Path,
         _directory: bool,
         _allow_links: bool,
-        _excluded_store: Option<&File>,
+        _excluded: &crate::store::ImportExclusions<'_>,
     ) -> Result<(PathBuf, File)> {
         bail!("anchored imports are unsupported on this platform")
     }
@@ -846,13 +846,14 @@ pub(super) fn same_directory(first: &File, second: &File) -> Result<bool> {
     platform::same_directory(first, second)
 }
 
-fn ensure_not_excluded(directory: &File, excluded_store: Option<&File>) -> Result<()> {
-    if let Some(store) = excluded_store {
-        ensure!(
-            !same_directory(directory, store)?,
-            "source import cannot access the snapshot store"
-        );
-    }
+fn ensure_not_excluded(
+    directory: &File,
+    excluded: &crate::store::ImportExclusions<'_>,
+) -> Result<()> {
+    ensure!(
+        !excluded.excludes_directory(directory)?,
+        "source import cannot access the snapshot store or private state"
+    );
     Ok(())
 }
 
@@ -862,17 +863,10 @@ pub(super) fn resolve(
     path: &Path,
     directory: bool,
     allow_links: bool,
-    excluded_store: Option<&File>,
+    excluded: &crate::store::ImportExclusions<'_>,
 ) -> Result<(PathBuf, File)> {
-    ensure_not_excluded(root, excluded_store)?;
-    platform::resolve(
-        root_path,
-        root,
-        path,
-        directory,
-        allow_links,
-        excluded_store,
-    )
+    ensure_not_excluded(root, excluded)?;
+    platform::resolve(root_path, root, path, directory, allow_links, excluded)
 }
 
 #[cfg(test)]

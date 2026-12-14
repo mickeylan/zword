@@ -218,13 +218,18 @@ impl Solver<'_> {
 
     /// Mark the edges that can leave a block.
     fn leave(&mut self, block: BlockId, budget: &mut Budget) -> Result<(), LimitHit> {
-        let targets = match self.taken(block) {
+        let function = self.function;
+        let taken;
+        let targets: &[BlockId] = match self.taken(block) {
             Err(()) => return Ok(()),
-            Ok(Some(target)) => vec![target],
-            Ok(None) => self.function.blocks[block as usize].succs.clone(),
+            Ok(Some(target)) => {
+                taken = [target];
+                &taken
+            }
+            Ok(None) => &function.blocks[block as usize].succs,
         };
         budget.spend(targets.len() as u64 + 1)?;
-        for target in targets {
+        for &target in targets {
             if self.edges.insert((block, target)) {
                 self.flow.push((block, target));
             }
@@ -330,11 +335,11 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
     // Dominators of the folded graph are computed before anything is
     // changed, so a cap leaves the function untouched.
     let mut folded: Vec<Option<BlockId>> = vec![None; blocks];
-    let mut successors: Vec<Vec<u32>> = Vec::with_capacity(blocks);
+    let mut successors: Vec<dom::Edges> = Vec::with_capacity(blocks);
     for (index, block) in function.blocks.iter().enumerate() {
         let index = index as BlockId;
         if !executable[index as usize] {
-            successors.push(Vec::new());
+            successors.push(dom::Edges::new());
             continue;
         }
         if let Terminator::Branch { cond, .. } = &block.term
@@ -349,7 +354,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
         {
             let target = if constant == 1 { *then_ } else { *else_ };
             folded[index as usize] = Some(target);
-            successors.push(vec![target]);
+            successors.push(smallvec::smallvec![target]);
             continue;
         }
         successors.push(
@@ -361,14 +366,14 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
                 .collect(),
         );
     }
-    let order = dom::reverse_postorder(&successors, 0, budget)?;
+    let order = dom::reverse_postorder_by(blocks, |node| &successors[node], 0, budget)?;
     let mut remap = vec![u32::MAX; blocks];
     for (position, &old) in order.iter().enumerate() {
         remap[old as usize] = position as u32;
     }
     let cfg_changes = order.len() != blocks || folded.iter().any(Option::is_some);
-    let mut new_successors: Vec<Vec<u32>> = Vec::new();
-    let mut new_predecessors: Vec<Vec<u32>> = Vec::new();
+    let mut new_successors: Vec<dom::Edges> = Vec::new();
+    let mut new_predecessors: Vec<dom::Edges> = Vec::new();
     let mut tree = None;
     if cfg_changes {
         new_successors = order
@@ -394,7 +399,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
                     .collect()
             })
             .collect();
-        tree = Some(dom::dominators(
+        tree = Some(dom::dominators_from(
             &new_successors,
             &new_predecessors,
             0,
@@ -405,12 +410,12 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
     // Constants, in block order so that an operand's origin is final before
     // its users take it over.
     let mut outcome = Outcome::default();
+    let mut ids: Vec<ValueId> = Vec::new();
     for &old in &order {
-        let ids: Vec<ValueId> = {
-            let block = &function.blocks[old as usize];
-            block.phis.iter().chain(&block.body).copied().collect()
-        };
-        for id in ids {
+        ids.clear();
+        let block = &function.blocks[old as usize];
+        ids.extend(block.phis.iter().chain(&block.body).copied());
+        for &id in &ids {
             let Lattice::Constant(constant) = lattice[id as usize] else {
                 continue;
             };
@@ -418,7 +423,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
             if matches!(value.op, Op::Const(_)) || value.class != Class::Int {
                 continue;
             }
-            let mut consumed = Vec::new();
+            let mut consumed: smallvec::SmallVec<[ValueId; 8]> = smallvec::SmallVec::new();
             match &value.op {
                 Op::Phi { inputs, .. } => {
                     for &(from, input) in inputs.iter() {
@@ -505,8 +510,8 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
                 }
             }
         }
-        block.preds = new_predecessors[position].clone();
-        block.succs = new_successors[position].clone();
+        block.preds = new_predecessors[position].to_vec();
+        block.succs = new_successors[position].to_vec();
         block.idom = tree.idom[position];
         block.loop_header = None;
         kept.push(block);

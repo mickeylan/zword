@@ -808,6 +808,7 @@ pub(crate) fn excuse(
     float_parameter: bool,
     callees: &dyn CalleeSource,
     explicit_call_arguments: bool,
+    call_boundaries: bool,
 ) {
     let untouched = |entry: &Hidden| entry.origins & WRITTEN == 0 && !entry.read;
     if !matches!(
@@ -864,9 +865,15 @@ pub(crate) fn excuse(
             // (`UnreadResult::float_handed_on`) hands it on to its own
             // caller, so it rules nothing out.
             IssueKind::FloatReturnNotRendered => *unread.get_or_insert_with(|| {
-                callees
-                    .unread_result(function.entry)
-                    .is_some_and(|unread| !unread.float_handed_on)
+                callees.unread_result(function.entry).is_some_and(|unread| {
+                    !unread.float_handed_on
+                        && !(call_boundaries
+                            && super::return_uses::called_outside(
+                                callees,
+                                function.entry,
+                                &unread.handed_on,
+                            ))
+                })
             }),
             _ if entry.origins & ENTRY == 0 => true,
             _ if thunk => true,
@@ -1530,9 +1537,13 @@ pub(crate) fn hidden(
     let spill = (observed == Observed::EntryAndResults && convention == FloatConvention::SysVAmd64)
         .then(|| variadic_spill(ir))
         .flatten();
-    let mut steps: Vec<Vec<Step>> = Vec::with_capacity(ir.blocks.len());
+    // Every block's steps in one list; block `b`'s are `starts[b]..starts[b + 1]`.
+    let mut all_steps: Vec<Step> =
+        Vec::with_capacity(ir.blocks.iter().map(|block| block.instructions.len()).sum());
+    let mut starts: Vec<usize> = Vec::with_capacity(ir.blocks.len() + 1);
     for block in &ir.blocks {
-        let mut block_steps = Vec::with_capacity(block.instructions.len());
+        starts.push(all_steps.len());
+        let block_steps = &mut all_steps;
         for instruction in &block.instructions {
             if spill
                 .as_ref()
@@ -1554,8 +1565,9 @@ pub(crate) fn hidden(
             float_touch |= touches;
             block_steps.push(step);
         }
-        steps.push(block_steps);
     }
+    starts.push(all_steps.len());
+    let steps = |block: usize| &all_steps[starts[block]..starts[block + 1]];
     let exits: Vec<Exit> = ir.blocks.iter().map(exit_code).collect();
     let go = matches!(
         convention,
@@ -1594,21 +1606,18 @@ pub(crate) fn hidden(
             })
     };
     let return_mentioned = go && mentions(convention.return_register());
-    let bare = steps.iter().all(|steps| {
-        steps.iter().all(|step| {
-            matches!(
-                step,
-                Step::Plain {
-                    writes: 0,
-                    shown: false,
-                    ..
-                }
-            )
-        })
+    let bare = all_steps.iter().all(|step| {
+        matches!(
+            step,
+            Step::Plain {
+                writes: 0,
+                shown: false,
+                ..
+            }
+        )
     });
-    let has_call = steps
+    let has_call = all_steps
         .iter()
-        .flatten()
         .any(|step| matches!(step, Step::Call { .. }));
     // Whether the function carries a floating-point value itself (its
     // entry value is observed too) rather than only through a call result.
@@ -1625,8 +1634,8 @@ pub(crate) fn hidden(
         && ir.blocks.len() == 1
         && ir.blocks[0].successors.is_empty()
         && exits[0] == Exit::Return
-        && steps[0].last().is_some()
-        && steps[0][..steps[0].len() - 1].iter().all(|step| {
+        && steps(0).last().is_some()
+        && steps(0)[..steps(0).len() - 1].iter().all(|step| {
             matches!(
                 step,
                 Step::Call { .. }
@@ -1692,7 +1701,7 @@ pub(crate) fn hidden(
     // instruction make a register shown: without any of them (a function
     // that reads no floating-point register) every block's set stays empty.
     let any_shown = exit_shown.iter().any(|&shown| shown != 0)
-        || steps.iter().flatten().any(|step| match *step {
+        || all_steps.iter().any(|step| match *step {
             Step::Plain { reads, .. } => reads != 0,
             Step::Call { shown } => shown != 0,
             Step::Unknown => false,
@@ -1701,7 +1710,7 @@ pub(crate) fn hidden(
         let mut changed = false;
         for block in (0..ir.blocks.len()).rev() {
             let mut live = live_out(&live_in, block);
-            for &step in steps[block].iter().rev() {
+            for &step in steps(block).iter().rev() {
                 live = live_before(step, live, convention);
             }
             if live != live_in[block] {
@@ -1807,10 +1816,9 @@ pub(crate) fn hidden(
     let mut after: Vec<u16> = Vec::new();
     // Only a write of a tracked register asks what is shown after it: the
     // blocks without one (most blocks) need no such list.
-    let writes_tracked: Vec<bool> = steps
-        .iter()
-        .map(|steps| {
-            steps
+    let writes_tracked: Vec<bool> = (0..ir.blocks.len())
+        .map(|block| {
+            steps(block)
                 .iter()
                 .any(|step| matches!(step, Step::Plain { writes, .. } if *writes != 0))
         })
@@ -1824,9 +1832,9 @@ pub(crate) fn hidden(
         for block in 0..ir.blocks.len() {
             if writes_tracked[block] {
                 after.clear();
-                after.resize(steps[block].len(), 0);
+                after.resize(steps(block).len(), 0);
                 let mut live = live_out(&live_in, block);
-                for (position, &step) in steps[block].iter().enumerate().rev() {
+                for (position, &step) in steps(block).iter().enumerate().rev() {
                     after[position] = live;
                     live = live_before(step, live, convention);
                 }
@@ -1834,7 +1842,7 @@ pub(crate) fn hidden(
             let mut hidden = hidden_in[block];
             let mut integer = integer_in[block];
             for (position, instruction) in ir.blocks[block].instructions.iter().enumerate() {
-                match steps[block][position] {
+                match steps(block)[position] {
                     Step::Plain {
                         reads,
                         writes,

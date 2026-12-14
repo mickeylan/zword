@@ -151,6 +151,10 @@ pub struct ListArgs {
     /// Only the entry with this key.
     #[arg(long)]
     pub key: Option<String>,
+    /// Only entries whose key starts with this text (case-sensitive), such
+    /// as `bookmark.`.
+    #[arg(long)]
+    pub key_prefix: Option<String>,
     /// The history of one entry (with --kind and --address or --key).
     #[arg(long)]
     pub history: bool,
@@ -176,6 +180,7 @@ pub fn list(session: &Session<'_>, args: &ListArgs) -> Result<Value> {
             query: args.query.clone(),
             address: args.address.clone(),
             key: args.key.clone(),
+            key_prefix: args.key_prefix.clone(),
             history: args.history,
             before: args.before,
             offset: args.offset,

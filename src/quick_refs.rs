@@ -2250,6 +2250,53 @@ fn scan_mips(
     true
 }
 
+/// The address of the word read by an ARM32 LDR (literal). The caller supplies
+/// the bytes of the decoded instruction and resolves the word in its image.
+pub(crate) fn arm32_literal_pool(mode: ArmMode, bytes: &[u8], pc: u64) -> Option<u64> {
+    let pc = u32::try_from(pc).ok()?;
+    let (base, offset, add) = match (mode, bytes) {
+        (ArmMode::Thumb, &[a, b]) => {
+            let half = u16::from_le_bytes([a, b]);
+            // T1: imm8 scaled by the word size.
+            if half & 0xf800 != 0x4800 {
+                return None;
+            }
+            (pc.wrapping_add(4) & !3, u32::from(half & 0xff) << 2, true)
+        }
+        (ArmMode::Thumb, &[a, b, c, d]) => {
+            let first = u16::from_le_bytes([a, b]);
+            let second = u16::from_le_bytes([c, d]);
+            // T2: the U bit selects addition or subtraction.
+            if first & 0xff7f != 0xf85f {
+                return None;
+            }
+            (
+                pc.wrapping_add(4) & !3,
+                u32::from(second & 0xfff),
+                first & 0x80 != 0,
+            )
+        }
+        (ArmMode::Arm, &[a, b, c, d]) => {
+            let word = u32::from_le_bytes([a, b, c, d]);
+            // A1: condition 0xf belongs to a different encoding.
+            if word >> 28 == 0xf || word & 0x0f7f_0000 != 0x051f_0000 {
+                return None;
+            }
+            (
+                pc.wrapping_add(8) & !3,
+                word & 0xfff,
+                word & 0x0080_0000 != 0,
+            )
+        }
+        _ => return None,
+    };
+    Some(u64::from(if add {
+        base.wrapping_add(offset)
+    } else {
+        base.wrapping_sub(offset)
+    }))
+}
+
 fn scan_arm32(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, mode: ArmMode) -> bool {
     let mut cursor = scan.start;
     while cursor < scan.end {
@@ -2798,6 +2845,43 @@ pub(crate) mod tests {
         store::open_snapshot,
         strings::{fixtures, import_fixture},
     };
+
+    #[test]
+    fn arm32_literal_pool_uses_the_instruction_encoding_and_32_bit_pc() {
+        for (mode, bytes, pc, slot) in [
+            (ArmMode::Thumb, &[0x01, 0x48][..], 0x1002, Some(0x1008)),
+            (
+                ArmMode::Thumb,
+                &[0xdf, 0xf8, 0x08, 0x00],
+                0x1000,
+                Some(0x100c),
+            ),
+            (
+                ArmMode::Thumb,
+                &[0x5f, 0xf8, 0x08, 0x00],
+                0x1000,
+                Some(0x0ffc),
+            ),
+            (
+                ArmMode::Arm,
+                &[0x00, 0x00, 0x9f, 0xe5],
+                0x1000,
+                Some(0x1008),
+            ),
+            (
+                ArmMode::Arm,
+                &[0x0c, 0x00, 0x1f, 0xe5],
+                0x1000,
+                Some(0x0ffc),
+            ),
+            (ArmMode::Thumb, &[0x01, 0x48], 0xffff_fffc, Some(4)),
+            (ArmMode::Thumb, &[0x70, 0x47], 0x1000, None),
+            (ArmMode::Arm, &[0x00, 0x00, 0x90, 0xe5], 0x1000, None),
+            (ArmMode::Arm, &[0x00, 0x00, 0x9f, 0xf5], 0x1000, None),
+        ] {
+            assert_eq!(arm32_literal_pool(mode, bytes, pc), slot);
+        }
+    }
 
     struct Built {
         _scratch: fixtures::Scratch,

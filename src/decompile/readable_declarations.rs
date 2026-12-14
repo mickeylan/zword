@@ -22,7 +22,6 @@
 //! `library_types` metadata with its evidence.
 
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId};
-use super::id_hash::IdMap;
 use super::library_types::{VoidCallee, VoidExits};
 use super::summary::{FunctionSummary, Returns};
 
@@ -41,14 +40,6 @@ pub(crate) fn forget_void_results(
     if results.is_empty() {
         return Vec::new();
     }
-    let mut users: IdMap<ValueId, Vec<ValueId>> = IdMap::default();
-    for block in &function.blocks {
-        for &id in block.phis.iter().chain(&block.body) {
-            function.value(id).op.for_each_operand(|operand| {
-                users.entry(operand).or_default().push(id);
-            });
-        }
-    }
     let candidates: Vec<(ValueId, &VoidCallee)> = results
         .iter()
         .filter(|(id, _)| {
@@ -62,13 +53,17 @@ pub(crate) fn forget_void_results(
         })
         .map(|(id, callee)| (*id, callee))
         .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let users = Users::new(function);
     // The results and the joins they reach.
     let mut set: Vec<ValueId> = candidates.iter().map(|&(id, _)| id).collect();
     let mut at = 0;
     while at < set.len() {
         let id = set[at];
         at += 1;
-        for &user in users.get(&id).map_or(&[][..], Vec::as_slice) {
+        for &user in users.of(id) {
             if !matches!(function.value(user).op, Op::Phi { .. }) {
                 return Vec::new();
             }
@@ -213,4 +208,55 @@ pub(crate) fn void_return(
         via,
         own: if own_needed { exits.own.clone() } else { None },
     })
+}
+
+/// The values that read each value, in block order: one list for the whole
+/// function instead of a list per value read.
+struct Users {
+    /// Where the users of value `v` start in `list`; `v + 1` ends them.
+    starts: Vec<u32>,
+    list: Vec<ValueId>,
+}
+
+impl Users {
+    fn new(function: &Function) -> Self {
+        let count = function.values.len();
+        let mut starts = vec![0u32; count + 1];
+        let each_use = |visit: &mut dyn FnMut(ValueId, ValueId)| {
+            for block in &function.blocks {
+                for &id in block.phis.iter().chain(&block.body) {
+                    function
+                        .value(id)
+                        .op
+                        .for_each_operand(|operand| visit(operand, id));
+                }
+            }
+        };
+        each_use(&mut |operand, _| {
+            if let Some(slot) = starts.get_mut(operand as usize + 1) {
+                *slot += 1;
+            }
+        });
+        for index in 1..starts.len() {
+            starts[index] += starts[index - 1];
+        }
+        let mut next = starts.clone();
+        let mut list = vec![0; starts[count] as usize];
+        each_use(&mut |operand, user| {
+            if (operand as usize) < count {
+                let slot = &mut next[operand as usize];
+                list[*slot as usize] = user;
+                *slot += 1;
+            }
+        });
+        Self { starts, list }
+    }
+
+    fn of(&self, value: ValueId) -> &[ValueId] {
+        let value = value as usize;
+        match (self.starts.get(value), self.starts.get(value + 1)) {
+            (Some(&start), Some(&end)) => &self.list[start as usize..end as usize],
+            _ => &[],
+        }
+    }
 }

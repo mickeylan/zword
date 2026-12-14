@@ -779,6 +779,8 @@ fn demangle(_: &Ctx, bytes: &[u8]) -> Result<(), String> {
         let _ = demangle_swift::is_swift_symbol(line);
         let _ = demangle_swift::demangle(line);
         let _ = demangle_msvc::qualified_name(line);
+        let _ = demangle_msvc::function_signature(line, 8);
+        let _ = demangle_msvc::function_signature(line, 4);
         let _ = classes::demangle::itanium_type(line);
         let _ = classes::demangle::itanium_symbol(line);
         let _ = classes::demangle::msvc_type_descriptor(line);

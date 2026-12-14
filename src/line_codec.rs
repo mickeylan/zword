@@ -231,6 +231,22 @@ impl Origins {
 pub(crate) fn encode(lines: &[SourceLine]) -> Result<[Vec<u8>; STREAMS + 1]> {
     let mut streams: [Vec<u8>; STREAMS] = Default::default();
     streams[TEXT].reserve(lines.iter().map(|line| line.text.len()).sum());
+    // What every line and token writes at the least: a length and flags per
+    // line, a count per line with tokens, a start, length and head byte per
+    // token, an origin per token, and per cited span its address, size and
+    // count with the bytes it spells. The streams start at that size.
+    let tokens: usize = lines.iter().map(|line| line.tokens.len()).sum();
+    let token_lines = lines.iter().filter(|line| !line.tokens.is_empty()).count();
+    streams[STRUCTURE].reserve(2 * lines.len() + token_lines + 3 * tokens);
+    streams[ORIGINS].reserve(tokens);
+    let spans = lines.iter().filter_map(|line| line.source.as_ref());
+    streams[SOURCE].reserve(3 * spans.clone().count());
+    streams[BYTES].reserve(
+        spans
+            .filter(|source| is_hex(&source.bytes))
+            .map(|source| source.bytes.len() / 2)
+            .sum(),
+    );
     let mut scratch = Vec::new();
     let mut origins = Origins::default();
     let (mut previous_entity, mut previous_end) = (0_u64, 0_u64);

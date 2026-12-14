@@ -28,9 +28,10 @@ use crate::ir::{
 };
 use crate::ssa::SSA_SCHEMA_VERSION;
 
-/// Pass bits frozen per profile id.
+/// Pass bits frozen per profile id. Pass bits are not stored or printed
+/// (a profile is written as its id), so the set widens as layers need bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PassSet(pub u64);
+pub struct PassSet(pub u128);
 
 impl PassSet {
     /// `ssa::build_ssa` followed by `decompile::render`.
@@ -256,6 +257,196 @@ impl PassSet {
     /// reader. Archived profiles keep their old text. Applied last, over
     /// `MBA_CARRY_ADD` (profile bit 45).
     pub const LOADS_READ_ONCE: Self = Self(1 << 38);
+    /// The explicit operand of an x86 one-operand multiply or divide (MUL,
+    /// IMUL, DIV, IDIV) is printed as `src=`, the value it reads, and the
+    /// registers the instruction reads implicitly by name (issue #15):
+    /// `__x86_wide_multiply_bits64(rax=v1, src=rdx)`, where the text
+    /// before named every register the instruction reads, so that `mul rdx`
+    /// and `mul qword ptr [rdx]` printed alike. Archived profiles keep their
+    /// old text. Applied last, over `LOADS_READ_ONCE` (profile bit 46).
+    pub const EXPLICIT_OPERANDS: Self = Self(1 << 39);
+    /// Starts that a direct call enters (`tailcall`, `arm32_calls`): an
+    /// ARM32 function's jump to a start no table names, that a `BL` or
+    /// `BLX` of the image enters in the function's own instruction set, is
+    /// a tail call where it is in tail position, as a jump to a named start
+    /// is. Archived profiles keep their old text. Applied last, over
+    /// `EXPLICIT_OPERANDS` (profile bit 47).
+    pub const CALLED_STARTS: Self = Self(1 << 40);
+    /// Types through the spill slots of unoptimized code
+    /// (`library_types`, `entry_spill_types`): a frame slot whose one store
+    /// at entry holds the entry value of an argument register, and that
+    /// nothing else may write, joins its reloads to that value, so the
+    /// parameter takes the type a prototype gives a reload (`const char
+    /// *rdi` for a reload passed to `fopen`); and the argument of a `%s`
+    /// conversion of a printf-style call's constant format string is a
+    /// `char *` where nothing documented types it. Archived profiles keep
+    /// their old text. Applied last, over `CALLED_STARTS` (profile bit 48).
+    pub const ENTRY_SPILL_TYPES: Self = Self(1 << 41);
+    /// Expressions as source code writes them (`emit_text`): an `if`/`else`
+    /// whose arms only set one join variable prints as one assignment from
+    /// a conditional expression (`v = (c) ? a : b;`, `v = (c);` when the
+    /// arms set 1 and 0), and the System V x86-64 variadic prologue's save
+    /// of xmm0-xmm7 under its `al` test prints as one statement. Archived
+    /// profiles keep their old text. Applied over `ENTRY_SPILL_TYPES`
+    /// (profile bit 50), below `UNWIND_PARTS`.
+    pub const SOURCE_EXPRESSIONS: Self = Self(1 << 43);
+    /// Parts the unwind tables describe (`unwind_parts`): an x86-64 ELF
+    /// function whose exception table names landing pads the text does not
+    /// show, and a part of another function (a GCC or LLVM `.cold` part, an
+    /// x64 PE chained unwind part) decompiled from its own start, are
+    /// partial, with the reason and the observed unwind evidence in the
+    /// text; landing pads print after the body as routines of their own,
+    /// and an x86-64 ELF function that returns a `long double` in st(0) says
+    /// so. Archived profiles keep their old text. Applied over
+    /// `SOURCE_EXPRESSIONS` (profile bit 49, although its bit is below that
+    /// layer's), below `CALL_BOUNDARIES`.
+    pub const UNWIND_PARTS: Self = Self(1 << 42);
+    /// What crosses a call (`stack_arguments`): a function a table the
+    /// loader reads exports to other modules keeps its result, since
+    /// callers outside the image may read it; an x86-64 call whose callee
+    /// reads stack parameters shows the stores the caller made to its
+    /// outgoing-argument area right before the call as those arguments;
+    /// and an x86-64 function reads its incoming stack parameters under the
+    /// names and the width its header declares. Archived profiles keep
+    /// their old text. Applied over `UNWIND_PARTS` (profile bit 52), below
+    /// `CURRENT_SIGNATURE_READS`.
+    pub const CALL_BOUNDARIES: Self = Self(1 << 45);
+    /// Callee signatures read as new plans analyze their own functions
+    /// (`callee_reads`): the callee-types layer reads a callee from its
+    /// graph under the sweep plan's own analyzer (`Current` for one-function
+    /// commands), which is the graph the plan makes of it, so a swept callee
+    /// answers the read from its own run. Archived
+    /// profiles keep their old text. Applied over `CALL_BOUNDARIES` (profile
+    /// bit 51, although its bit is below that layer's), below
+    /// `FLOATS_AND_SAVES`.
+    pub const CURRENT_SIGNATURE_READS: Self = Self(1 << 44);
+    /// Floating-point values at calls and the saves a frame only keeps
+    /// (`float_calls`): a System V AMD64 call shows the XMM arguments its
+    /// callee's evidence (a prototype, or its own reads of XMM0-XMM7) says
+    /// it takes where the caller set them before the call; a push whose
+    /// slot nothing reads back, which only realigns the stack, prints no
+    /// store; and a Microsoft x64 save of XMM6-XMM15 in the prologue is
+    /// hidden like the saves of the integer preserved registers. Archived
+    /// profiles keep their old text. Applied over `CURRENT_SIGNATURE_READS`
+    /// (profile bit 55), below `SOURCE_CONDITIONS`.
+    pub const FLOATS_AND_SAVES: Self = Self(1 << 48);
+    /// Tests as source code writes them (`structure_loops::entry_tests`,
+    /// `emit_text`): a `do`/`while` loop of an optimized frame whose test
+    /// holds where the loop is entered (a counted loop from a constant
+    /// start) prints as the `while` it runs as, and an `if` nested in the
+    /// arm of another whose statement before its test only computes a value
+    /// that test reads joins the outer test by `&&` or `||`. Archived
+    /// profiles keep their old text. Applied over `FLOATS_AND_SAVES`
+    /// (profile bit 54, although its bit is below that layer's), below
+    /// `SAME_CALLEE_ANSWERS`.
+    pub const SOURCE_CONDITIONS: Self = Self(1 << 47);
+    /// The callee answers of one-function commands in recorded runs
+    /// (`decomp_store::Recording`): a sweep's run is told what a
+    /// one-function command is told of its callees, so the two make the
+    /// same text of a function: the documented `void` result of a Mach-O
+    /// `objc_release` stub (`CalleeSource::returns_void`), the string or
+    /// data object a call argument points at (`CalleeSource::string_at`,
+    /// `CalleeSource::data_name`), a result callers ignore where one hands
+    /// it on (`CalleeSource::unread_result_handed_on`) and an ARM32 image's
+    /// hard-float AAPCS32 (`CalleeSource::arm32_vfp_arguments`), which a
+    /// recorded run was never told. Archived profiles keep their old text.
+    /// Applied over `SOURCE_CONDITIONS` (profile bit 56).
+    pub const SAME_CALLEE_ANSWERS: Self = Self(1 << 49);
+    /// ARM32 ELF tail jumps can use an entry from reachable discovery or
+    /// from the link spill of a separate frame. Profile bit 57.
+    pub const ARM32_TAIL_ENTRIES: Self = Self(1 << 50);
+    /// Print a final shared bare ARM32 void return once (profile bit 58).
+    pub const ARM_SHARED_VOID_EXIT: Self = Self(1 << 51);
+    /// Fold complementary integer predicated writes in ARM32 ELF. Profile bit 61.
+    pub const ARM_PREDICATED_SELECTS: Self = Self(1 << 54);
+    /// Resolve an ARM32 ELF integer subtraction proven zero by an equality
+    /// comparison of its own operand with its own constant. Profile bit 62.
+    pub const ARM_SUBTRACT_ZERO_SELECTS: Self = Self(1 << 65);
+    /// The 16-bit x86 LEAVE operand. Profile bit 53.
+    pub const LEAVEW: Self = Self(1 << 46);
+    /// A Linux system call the graph ends as a call that does not return
+    /// (`analysis::LINUX_EXIT_WARNING_PREFIX`: `exit`, `exit_group`,
+    /// `rt_sigreturn` in ELF AArch64) is lifted as `linux_<name>` and ends
+    /// its block without a continuation. Profile bit 59, applied over the
+    /// ARM32 subtract-to-zero layer although its bit is lower.
+    pub const LINUX_EXIT: Self = Self(1 << 64);
+    /// Lift the arm64e.x1 instructions of `crate::aarch64_ext` (FEAT_CSSC,
+    /// FEAT_CPA, FEAT_CMPBR) and the FEAT_PAuth_LR register, no-branch and
+    /// X17 forms. Profile bit 63.
+    pub const ARM64E_X1: Self = Self(1 << 57);
+    /// A Darwin `exit` system call the graph ends as a call that does not
+    /// return (`analysis::DARWIN_EXIT_WARNING_PREFIX`) is lifted as
+    /// `darwin_exit` and ends its block without a continuation. Profile
+    /// bit 64.
+    pub const DARWIN_EXIT: Self = Self(1 << 58);
+    /// A TCHANGEF or TCHANGEB record the graph continues after
+    /// (`ir::graph_has_tindex_changes`) is lifted as a read and a write of
+    /// TIndex (`aarch64_system_ir::tindex_change`), not left opaque.
+    /// Profile bit 65.
+    pub const TINDEX_CHANGES: Self = Self(1 << 59);
+    /// An A64 scalar floating-point operation demands only the operand
+    /// slices of its source registers, and of the register its result
+    /// merges into only the bits above its width that the result's readers
+    /// demand (`condense_demand`). Selected only by a Mach-O arm64 graph
+    /// with such an instruction (`ir::graph_has_aarch64_scalar_floats`).
+    /// Profile bit 66.
+    pub const FLOAT_SLICES: Self = Self(1 << 60);
+    /// A read of X1 by a caller past the conditional branches after its
+    /// `bl` (`pair_results::SecondResult::ReadPastBranch`) is evidence of a
+    /// two-register result where every return of the function holds an X1
+    /// it wrote (`pair_results::every_return_written`). Selected only by a
+    /// Mach-O arm64 graph that may write X1 (`ir::graph_may_write_aarch64_x1`).
+    /// Profile bit 67.
+    pub const X1_PAST_BRANCHES: Self = Self(1 << 61);
+    /// A Mach-O arm64 call through a pointer slot whose chained fixup
+    /// rebases it to the image's own code (the graph's `slot call:`
+    /// evidence, `analysis::slot_targets`) is a direct call of that code,
+    /// with that callee's summary. Selected only by a graph with such a
+    /// call (`slot_calls_of`). Profile bit 68.
+    pub const SLOT_CALLS: Self = Self(1 << 62);
+    /// A64 gaps of Mach-O arm64 code: FCCMP and FCCMPE are lifted
+    /// (`ir::graph_has_aarch64_conditional_compares`), and the AArch64
+    /// caller index reads FEAT_CPA's `addpt`, `subpt`, `maddpt` and
+    /// `msubpt` (`pair_results::SecondResult::ReadThroughExtension`).
+    /// Selected by a graph with an FCCMP or FCCMPE, or one that may write
+    /// X1. Profile bit 69.
+    pub const A64_GAPS: Self = Self(1 << 63);
+    /// Indirect tail jumps of Mach-O arm64 code through loaded pointers
+    /// (`structure_tail::IndexWalk`): a target is no table entry for a
+    /// call's result, an object's method slot or a join no loop steps,
+    /// and the stack pointer may reach the jump through a join of paths at
+    /// one offset. Selected by a graph with an indirect branch that has no
+    /// table (`ir::graph_has_aarch64_open_jumps`). Profile bit 70; the
+    /// pass bit is one the former table-dispatch layers left unused.
+    pub const TAIL_POINTERS: Self = Self(1 << 52);
+    /// Cleanup landing pads of Mach-O arm64 code rendered as routines after
+    /// the body (`pe_catch::pad_sections`), entered with the registers the
+    /// Itanium C++ ABI and libunwind define there. Selected by a graph whose
+    /// LSDA names cleanup pads (`pe_catch::has_landing_pads`). Profile bit
+    /// 71.
+    pub const LANDING_PADS: Self = Self(1 << 53);
+    /// AArch64 callers' later calls and overwrites as evidence about X1 at
+    /// a return (`pair_results::SecondResult::CallReaches` and
+    /// `SecondResult::Overwritten`). Selected by an AArch64 graph that may
+    /// write X1 (`ir::graph_may_write_aarch64_x1`). Profile bit 72.
+    pub const CALL_READS: Self = Self(1 << 55);
+    /// A guarded AArch64 jump table whose dispatch also clamps its row
+    /// (`cmp x16, #N; csel x16, x16, xzr, ls` after the guard) is shown as
+    /// a switch, the clamp evaluated for each value the guard admits
+    /// (`switch::recover_with`). Selected by an AArch64 graph with a jump
+    /// table that has a default destination. Profile bit 73.
+    pub const GUARDED_CLAMPS: Self = Self(1 << 56);
+    /// Mach-O AArch64 SIMD scalar and vector SCVTF, UCVTF, FCVTZS and
+    /// FCVTZU (vector, integer) and FABD lift exactly
+    /// (`aarch64_ir::lift_simd_conversion`). Selected by a graph with such
+    /// an instruction. Profile bit 74.
+    pub const SIMD_CONVERSIONS: Self = Self(1 << 66);
+    /// Bit 75. Exclude incoming x86-64 argument slots covered by the
+    /// interior of a wide store from direct and forwarded callee reads.
+    pub const STACK_STORE_COVERAGE: Self = Self(1 << 67);
+    /// Bit 76. Use stack argument widths and the revised ELF unwind
+    /// evidence for x86-64 calls and their exception paths.
+    pub const X64_CALL_EVIDENCE: Self = Self(1 << 68);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -284,7 +475,84 @@ impl PassSet {
 /// change of scheme. This was chosen over freezing `u32` ids and moving new
 /// profiles to a layer list or version number because it keeps one lookup
 /// (`profile`), one twin rule and one persisted form for every profile.
-pub type ProfileId = u64;
+///
+/// Bit 63 (arm64e.x1) was the last bit of the `u64` id, so the id is now a
+/// `u128` whose low 64 bits mean exactly what they meant before; layers
+/// after it take bits 64 and up (`NEXT_LAYER_OFFSETS`). An id below 2^64
+/// is written exactly as before, as a JSON number, so every manifest,
+/// sweep key, sweep id, cache name and pin keeps its bytes. A wider id is
+/// written as a JSON string of its decimal digits ([`id_serde`]): a
+/// `serde_json::Value`, which every MCP reply passes through, holds no
+/// number above `u64::MAX`, and neither does a JavaScript number. A build
+/// that reads ids as `u64` refuses such a string ("invalid type: string")
+/// instead of reading part of the id, and a wide id never names a cache
+/// file, sweep or pin an older build computes for itself.
+pub type ProfileId = u128;
+
+/// The serde form of a persisted or reported [`ProfileId`]: a JSON number
+/// below 2^64, as a `u64` was written, and above it a string of decimal
+/// digits. Reading accepts exactly these two forms, so each id has one
+/// form and a digest over it one value: a narrow id written as a string,
+/// a wide id written as a number, a sign, a leading zero or anything that
+/// is not an integer is refused.
+pub mod id_serde {
+    use super::ProfileId;
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &ProfileId, serializer: S) -> Result<S::Ok, S::Error> {
+        match u64::try_from(*id) {
+            Ok(narrow) => serializer.serialize_u64(narrow),
+            Err(_) => serializer.collect_str(id),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ProfileId, D::Error> {
+        deserializer.deserialize_any(IdVisitor)
+    }
+
+    /// `id` as its serde form, for a key whose bytes are digested.
+    pub struct Json(pub ProfileId);
+
+    impl serde::Serialize for Json {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serialize(&self.0, serializer)
+        }
+    }
+
+    struct IdVisitor;
+
+    impl<'de> Visitor<'de> for IdVisitor {
+        type Value = ProfileId;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str(
+                "a semantic profile id: a number below 2^64 or a string of the decimal \
+                 digits of a larger one",
+            )
+        }
+
+        fn visit_u64<E: de::Error>(self, id: u64) -> Result<ProfileId, E> {
+            Ok(ProfileId::from(id))
+        }
+
+        fn visit_i64<E: de::Error>(self, id: i64) -> Result<ProfileId, E> {
+            u64::try_from(id)
+                .map(ProfileId::from)
+                .map_err(|_| E::invalid_value(de::Unexpected::Signed(id), &self))
+        }
+
+        fn visit_str<E: de::Error>(self, digits: &str) -> Result<ProfileId, E> {
+            let canonical = !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|byte| byte.is_ascii_digit());
+            match digits.parse::<ProfileId>() {
+                Ok(id) if canonical && id > ProfileId::from(u64::MAX) => Ok(id),
+                _ => Err(E::invalid_value(de::Unexpected::Str(digits), &self)),
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SemanticProfile {
@@ -605,6 +873,158 @@ impl SemanticProfile {
     pub(crate) const fn has_loads_read_once(&self) -> bool {
         self.passes.contains(PassSet::LOADS_READ_ONCE)
     }
+
+    /// Whether this profile prints the explicit operand of an x86 wide
+    /// multiply or divide as `src=`: the twins at offset `1 << 46`.
+    pub(crate) const fn has_explicit_operands(&self) -> bool {
+        self.passes.contains(PassSet::EXPLICIT_OPERANDS)
+    }
+
+    /// Whether an ARM32 function of this profile leaves a jump for a start
+    /// a direct call of the image enters: the twins at offset `1 << 47`.
+    pub(crate) const fn has_called_starts(&self) -> bool {
+        self.passes.contains(PassSet::CALLED_STARTS)
+    }
+
+    /// Whether this profile types parameters through their spill slots and
+    /// `%s` arguments through format strings: the twins at offset
+    /// `1 << 48`.
+    pub(crate) const fn has_entry_spill_types(&self) -> bool {
+        self.passes.contains(PassSet::ENTRY_SPILL_TYPES)
+    }
+
+    /// Whether this profile prints expressions as source code writes them
+    /// (a conditional expression for an `if`/`else` that only sets one
+    /// variable): the twins at offset `1 << 50`.
+    pub(crate) const fn has_source_expressions(&self) -> bool {
+        self.passes.contains(PassSet::SOURCE_EXPRESSIONS)
+    }
+
+    /// Whether this profile reports the landing pads and unwind parts the
+    /// text does not show: the twins at offset `1 << 49`.
+    pub(crate) const fn has_unwind_parts(&self) -> bool {
+        self.passes.contains(PassSet::UNWIND_PARTS)
+    }
+
+    /// Whether this profile keeps an exported function's result, takes the
+    /// stack arguments a callee reads and names incoming stack parameters:
+    /// the twins at offset `1 << 52`.
+    pub(crate) const fn has_call_boundaries(&self) -> bool {
+        self.passes.contains(PassSet::CALL_BOUNDARIES)
+    }
+
+    /// Whether the callee-types layer of this profile reads callee
+    /// signatures from the graphs of the analyzer the read runs under (a
+    /// sweep plan's own, `Current` for one-function commands; see
+    /// `callee_reads::signature_analysis_profile`): the twins at offset
+    /// `1 << 51`.
+    pub(crate) const fn has_current_signature_reads(&self) -> bool {
+        self.passes.contains(PassSet::CURRENT_SIGNATURE_READS)
+    }
+
+    /// Whether this profile shows System V floating-point call arguments,
+    /// hides alignment pushes and hides Microsoft x64 XMM6-XMM15 saves:
+    /// the twins at offset `1 << 55`.
+    pub(crate) const fn has_floats_and_saves(&self) -> bool {
+        self.passes.contains(PassSet::FLOATS_AND_SAVES)
+    }
+
+    /// Whether this profile prints tests as source code writes them (a
+    /// `while` for a rotated loop whose test holds on entry, `&&` and `||`
+    /// over a value computed for the inner test): the twins at offset
+    /// `1 << 54`.
+    pub(crate) const fn has_source_conditions(&self) -> bool {
+        self.passes.contains(PassSet::SOURCE_CONDITIONS)
+    }
+
+    /// Whether a recorded run of this profile is told what a one-function
+    /// command is told of its callees (`objc_release`'s documented `void`
+    /// result, the strings and data objects call arguments point at, results
+    /// handed on to callers that ignore them, the hard-float AAPCS32): the
+    /// twins at offset `1 << 56`.
+    pub(crate) const fn has_same_callee_answers(&self) -> bool {
+        self.passes.contains(PassSet::SAME_CALLEE_ANSWERS)
+    }
+
+    pub(crate) const fn has_arm32_tail_entries(&self) -> bool {
+        self.passes.contains(PassSet::ARM32_TAIL_ENTRIES)
+    }
+
+    pub(crate) const fn has_arm_shared_void_exit(&self) -> bool {
+        self.passes.contains(PassSet::ARM_SHARED_VOID_EXIT)
+    }
+
+    pub(crate) const fn has_arm_predicated_selects(&self) -> bool {
+        self.passes.contains(PassSet::ARM_PREDICATED_SELECTS)
+    }
+
+    pub(crate) const fn has_arm_subtract_zero_selects(&self) -> bool {
+        self.passes.contains(PassSet::ARM_SUBTRACT_ZERO_SELECTS)
+    }
+
+    pub(crate) const fn has_leavew(&self) -> bool {
+        self.passes.contains(PassSet::LEAVEW)
+    }
+
+    pub(crate) const fn has_linux_exit(&self) -> bool {
+        self.passes.contains(PassSet::LINUX_EXIT)
+    }
+
+    pub(crate) const fn has_arm64e_x1(&self) -> bool {
+        self.passes.contains(PassSet::ARM64E_X1)
+    }
+
+    pub(crate) const fn has_darwin_exit(&self) -> bool {
+        self.passes.contains(PassSet::DARWIN_EXIT)
+    }
+
+    pub(crate) const fn has_tindex_changes(&self) -> bool {
+        self.passes.contains(PassSet::TINDEX_CHANGES)
+    }
+
+    pub(crate) const fn has_float_slices(&self) -> bool {
+        self.passes.contains(PassSet::FLOAT_SLICES)
+    }
+
+    pub(crate) const fn has_x1_past_branches(&self) -> bool {
+        self.passes.contains(PassSet::X1_PAST_BRANCHES)
+    }
+
+    pub(crate) const fn has_slot_calls(&self) -> bool {
+        self.passes.contains(PassSet::SLOT_CALLS)
+    }
+
+    pub(crate) const fn has_a64_gaps(&self) -> bool {
+        self.passes.contains(PassSet::A64_GAPS)
+    }
+
+    pub(crate) const fn has_tail_pointers(&self) -> bool {
+        self.passes.contains(PassSet::TAIL_POINTERS)
+    }
+
+    pub(crate) const fn has_landing_pads(&self) -> bool {
+        self.passes.contains(PassSet::LANDING_PADS)
+    }
+
+    pub(crate) const fn has_call_reads(&self) -> bool {
+        self.passes.contains(PassSet::CALL_READS)
+    }
+
+    pub(crate) const fn has_guarded_clamps(&self) -> bool {
+        self.passes.contains(PassSet::GUARDED_CLAMPS)
+    }
+
+    pub(crate) const fn has_stack_store_coverage(&self) -> bool {
+        self.passes.contains(PassSet::STACK_STORE_COVERAGE)
+    }
+
+    pub(crate) const fn has_x64_call_evidence(&self) -> bool {
+        self.passes.contains(PassSet::X64_CALL_EVIDENCE)
+    }
+
+    pub(crate) const fn has_simd_conversions(&self) -> bool {
+        self.passes.contains(PassSet::SIMD_CONVERSIONS)
+    }
 }
 
 /// Pruned SSA document schema stored in the manifest's `ssa` slot.
@@ -862,7 +1282,7 @@ const OBJC_ARC_CONTRACTS_PROFILE_OFFSET: ProfileId = 0x40000;
 const TERMINAL_NORETURN_ABI_PROFILE_OFFSET: ProfileId = 0x80000;
 const QUALIFIED_ABI_HEADER_PROFILE_OFFSET: ProfileId = 0x100000;
 /// Objective-C message annotations (`objc_messages`, sweep profile v117):
-/// a twin of every row `TWINS` holds. `current()` adds it, and the
+/// a twin of every row `twins` holds. `current()` adds it, and the
 /// selection keeps it only for a Mach-O graph.
 const OBJC_MESSAGES_PROFILE_OFFSET: ProfileId = 0x200000;
 /// Constant addresses printed as strings and data names (`literals`), from
@@ -966,8 +1386,100 @@ const MBA_CARRY_ADD_PROFILE_OFFSET: ProfileId = 1 << 44;
 /// for every format, applied last, over the XOR-and-carry addition layer
 /// (bit 45).
 const LOADS_READ_ONCE_PROFILE_OFFSET: ProfileId = 1 << 45;
+/// The explicit-operands layer (`PassSet::EXPLICIT_OPERANDS`), from the
+/// sweep semantic key after the loads-read-once key: a twin of every row,
+/// for every format, applied last, over the loads-read-once layer (bit 46).
+const EXPLICIT_OPERANDS_PROFILE_OFFSET: ProfileId = 1 << 46;
+/// The called-starts layer (`PassSet::CALLED_STARTS`), from the sweep
+/// semantic key after the explicit-operands key: a twin of every row, for
+/// every format, applied last, over the explicit-operands layer (bit 47).
+const CALLED_STARTS_PROFILE_OFFSET: ProfileId = 1 << 47;
+/// The entry-spill-types layer (`PassSet::ENTRY_SPILL_TYPES`), from the
+/// sweep semantic key after the called-starts key: a twin of every row,
+/// for every format, applied last, over the called-starts layer (bit 48).
+const ENTRY_SPILL_TYPES_PROFILE_OFFSET: ProfileId = 1 << 48;
+/// The source-expressions layer (`PassSet::SOURCE_EXPRESSIONS`), from the
+/// sweep semantic key after the entry-spill-types key: a twin of every row,
+/// for every format, applied over the entry-spill-types layer (bit 50).
+const SOURCE_EXPRESSIONS_PROFILE_OFFSET: ProfileId = 1 << 50;
+/// The unwind-parts layer (`PassSet::UNWIND_PARTS`), from the sweep
+/// semantic key after the source-expressions key: a twin of every row, for
+/// every format, applied over the source-expressions layer (bit 49, kept
+/// for it while bit 50 was taken first).
+const UNWIND_PARTS_PROFILE_OFFSET: ProfileId = 1 << 49;
+/// The call-boundaries layer (`PassSet::CALL_BOUNDARIES`), from the sweep
+/// semantic key after the unwind-parts key: a twin of every row, for every
+/// format, applied over the unwind-parts layer (bit 52).
+const CALL_BOUNDARIES_PROFILE_OFFSET: ProfileId = 1 << 52;
+/// The current-signature-reads layer (`PassSet::CURRENT_SIGNATURE_READS`),
+/// from the sweep semantic key after the call-boundaries key: a twin of
+/// every row, for every format, applied over the call-boundaries layer
+/// (bit 51, kept for it while bit 52 was taken first), below the
+/// floats-and-saves layer.
+const CURRENT_SIGNATURE_READS_PROFILE_OFFSET: ProfileId = 1 << 51;
+/// The floats-and-saves layer (`PassSet::FLOATS_AND_SAVES`), from the
+/// sweep semantic key after the current-signature-reads key: a twin of
+/// every row, for every format, applied over the current-signature-reads
+/// layer (bit 55), below the source-conditions layer.
+const FLOATS_AND_SAVES_PROFILE_OFFSET: ProfileId = 1 << 55;
+/// The source-conditions layer (`PassSet::SOURCE_CONDITIONS`), from the
+/// sweep semantic key after the floats-and-saves key: a twin of every row,
+/// for every format, applied over the floats-and-saves layer and below
+/// the same-answers layer (bit 54).
+const SOURCE_CONDITIONS_PROFILE_OFFSET: ProfileId = 1 << 54;
+/// The same-answers layer (`PassSet::SAME_CALLEE_ANSWERS`), from the sweep
+/// semantic key after the source-conditions key: a twin of every row, for
+/// every format, applied over the source-conditions layer (bit 56).
+const SAME_CALLEE_ANSWERS_PROFILE_OFFSET: ProfileId = 1 << 56;
+/// The ARM32 tail-entry layer over the same-answers layer.
+const ARM32_TAIL_ENTRIES_PROFILE_OFFSET: ProfileId = 1 << 57;
+/// The shared ARM32 void-return layer over the tail-entry layer.
+const ARM_SHARED_VOID_EXIT_PROFILE_OFFSET: ProfileId = 1 << 58;
+/// The ARM32 ELF integer select layer over the shared void-return layer.
+const ARM_PREDICATED_SELECTS_PROFILE_OFFSET: ProfileId = 1 << 61;
+/// The ARM32 ELF conditional subtract-to-zero layer over the integer
+/// select layer.
+const ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET: ProfileId = 1 << 62;
+/// The instruction-local x86 LEAVEW layer.
+const LEAVEW_PROFILE_OFFSET: ProfileId = 1 << 53;
+/// The Linux `exit` layer, applied over ARM32 subtract-to-zero (62)
+/// and guarded clamps (73), below SIMD conversions (74).
+const LINUX_EXIT_PROFILE_OFFSET: ProfileId = 1 << 59;
+/// The instruction-local arm64e.x1 layer, the last bit of the former `u64`
+/// id. Layers after it take bits 64 and up (`ProfileId`).
+const ARM64E_X1_PROFILE_OFFSET: ProfileId = 1 << 63;
+/// The Darwin `exit` layer, the first bit above the former `u64` id.
+const DARWIN_EXIT_PROFILE_OFFSET: ProfileId = 1 << 64;
+/// The TCHANGEF and TCHANGEB layer over the Darwin `exit` layer.
+const TINDEX_CHANGES_PROFILE_OFFSET: ProfileId = 1 << 65;
+/// The A64 floating-point operand slice layer over the TCHANGE layer.
+const FLOAT_SLICES_PROFILE_OFFSET: ProfileId = 1 << 66;
+/// The layer of X1 reads past a caller's branches over the floating-point
+/// operand slice layer.
+const X1_PAST_BRANCHES_PROFILE_OFFSET: ProfileId = 1 << 67;
+/// The layer of calls through rebased pointer slots over the layer of X1
+/// reads past a caller's branches.
+const SLOT_CALLS_PROFILE_OFFSET: ProfileId = 1 << 68;
+/// The layer of A64 gaps (FCCMP, FEAT_CPA caller reads) over the layer of
+/// calls through rebased pointer slots.
+const A64_GAPS_PROFILE_OFFSET: ProfileId = 1 << 69;
+/// The layer of indirect tail jumps through loaded pointers over the A64
+/// gaps layer.
+const TAIL_POINTERS_PROFILE_OFFSET: ProfileId = 1 << 70;
+/// The layer of Mach-O landing pads over the tail-pointer layer.
+const LANDING_PADS_PROFILE_OFFSET: ProfileId = 1 << 71;
+/// The layer of callers' later calls and overwrites of X1 over the landing
+/// pad layer.
+const CALL_READS_PROFILE_OFFSET: ProfileId = 1 << 72;
+/// The layer of guarded jump tables with a clamped row over the call-read
+/// layer.
+const GUARDED_CLAMPS_PROFILE_OFFSET: ProfileId = 1 << 73;
+/// The SIMD conversion and FABD layer over the Linux exit dispatcher.
+const SIMD_CONVERSIONS_PROFILE_OFFSET: ProfileId = 1 << 74;
+const STACK_STORE_COVERAGE_PROFILE_OFFSET: ProfileId = 1 << 75;
+const X64_CALL_EVIDENCE_PROFILE_OFFSET: ProfileId = 1 << 76;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
-/// (`1 << 46`, then `1 << 47`, ...) here and its pass in `lazy_twin`.
+/// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | ARRAY_TYPES_PROFILE_OFFSET
     | CAST_TYPES_PROFILE_OFFSET
@@ -981,9 +1493,39 @@ const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
     | SOURCE_RETURNS_PROFILE_OFFSET
     | UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
     | MBA_CARRY_ADD_PROFILE_OFFSET
-    | LOADS_READ_ONCE_PROFILE_OFFSET;
-/// The twin offsets whose rows are made on first use (`lazy_twin`) rather
-/// than stored in `TWINS`, which each of them would double. Each applies to
+    | LOADS_READ_ONCE_PROFILE_OFFSET
+    | EXPLICIT_OPERANDS_PROFILE_OFFSET
+    | CALLED_STARTS_PROFILE_OFFSET
+    | ENTRY_SPILL_TYPES_PROFILE_OFFSET
+    | SOURCE_EXPRESSIONS_PROFILE_OFFSET
+    | UNWIND_PARTS_PROFILE_OFFSET
+    | CALL_BOUNDARIES_PROFILE_OFFSET
+    | CURRENT_SIGNATURE_READS_PROFILE_OFFSET
+    | FLOATS_AND_SAVES_PROFILE_OFFSET
+    | SOURCE_CONDITIONS_PROFILE_OFFSET
+    | SAME_CALLEE_ANSWERS_PROFILE_OFFSET
+    | ARM32_TAIL_ENTRIES_PROFILE_OFFSET
+    | ARM_SHARED_VOID_EXIT_PROFILE_OFFSET
+    | ARM_PREDICATED_SELECTS_PROFILE_OFFSET
+    | ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET
+    | LEAVEW_PROFILE_OFFSET
+    | ARM64E_X1_PROFILE_OFFSET
+    | DARWIN_EXIT_PROFILE_OFFSET
+    | TINDEX_CHANGES_PROFILE_OFFSET
+    | FLOAT_SLICES_PROFILE_OFFSET
+    | X1_PAST_BRANCHES_PROFILE_OFFSET
+    | SLOT_CALLS_PROFILE_OFFSET
+    | A64_GAPS_PROFILE_OFFSET
+    | TAIL_POINTERS_PROFILE_OFFSET
+    | LANDING_PADS_PROFILE_OFFSET
+    | CALL_READS_PROFILE_OFFSET
+    | GUARDED_CLAMPS_PROFILE_OFFSET
+    | LINUX_EXIT_PROFILE_OFFSET
+    | SIMD_CONVERSIONS_PROFILE_OFFSET
+    | STACK_STORE_COVERAGE_PROFILE_OFFSET
+    | X64_CALL_EVIDENCE_PROFILE_OFFSET;
+/// The twin offsets whose rows are made individually by `lazy_twin`.
+/// Each would double the number of combinations in `twins`. Each applies to
 /// every row of the table, in any combination, and its bit is the id's own:
 /// a lazy twin's id is its table row's id plus its lazy offsets.
 const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
@@ -1000,7 +1542,7 @@ const LAZY_OFFSETS: ProfileId = OBJC_MESSAGES_PROFILE_OFFSET
     | NEXT_LAYER_OFFSETS;
 /// Every twin offset.
 const TWIN_OFFSETS: ProfileId = TABLE_OFFSETS | LAZY_OFFSETS;
-/// The offsets `TWINS` holds every combination of.
+/// The offsets that index the fixed slots in `twins`.
 const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | READABLE_PROFILE_OFFSET
     | SYSTEM_PROFILE_OFFSET
@@ -1602,39 +2144,56 @@ const fn twin_row(base: SemanticProfile, flags: ProfileId) -> SemanticProfile {
     row
 }
 
-/// Every combination of the twin offsets for each native row with twins, in
-/// that order. Rows 69 to 75 have no system twin (69 is x86-only, 70 and
-/// 71 are system dispatchers already, 72 dispatches over 70, 73 over 72, 74
-/// over 73 and 75 over 74).
-/// Row 69 also has no signed-add twin.
-static TWINS: [[SemanticProfile; TWIN_ROWS]; TWIN_COMBINATIONS] = {
-    let mut table = [[twin_base(0); TWIN_ROWS]; TWIN_COMBINATIONS];
-    let mut flags = 0;
-    while flags < TWIN_COMBINATIONS {
-        let mut index = 0;
-        while index < TWIN_ROWS {
-            table[flags][index] = twin_row(twin_base(index), (flags as ProfileId) << 12);
-            index += 1;
-        }
-        flags += 1;
+/// Keep the base rows together. Each combination of offsets has the same
+/// layout, including the unused slots, so an id still indexes a fixed row.
+static BASE_ROWS: [SemanticProfile; TWIN_ROWS] = {
+    let mut rows = [twin_base(0); TWIN_ROWS];
+    let mut index = 0;
+    while index < TWIN_ROWS {
+        rows[index] = twin_base(index);
+        index += 1;
     }
-    table
+    rows
 };
 
-fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
-    if id & LAZY_OFFSETS != 0 {
-        return twin_slot(id & !LAZY_OFFSETS).map(|row| lazy_twin(row, id & LAZY_OFFSETS));
+/// A sweep uses only a few of the 512 combinations. Materialize their
+/// rows once per process instead of mapping the whole table from the
+/// executable. Old profiles and concurrent readers get stable references.
+fn twins(combination: usize) -> &'static [SemanticProfile; TWIN_ROWS] {
+    use std::sync::OnceLock;
+    static TWINS: [OnceLock<Box<[SemanticProfile; TWIN_ROWS]>>; TWIN_COMBINATIONS] =
+        [const { OnceLock::new() }; TWIN_COMBINATIONS];
+    if combination == 0 {
+        return &BASE_ROWS;
     }
-    let base = id & !TABLE_OFFSETS;
+    TWINS[combination].get_or_init(|| {
+        let flags = (combination as ProfileId) << 12;
+        Box::new(std::array::from_fn(|i| twin_row(BASE_ROWS[i], flags)))
+    })
+}
+
+/// Validate the fixed part of an id without interning a lazy profile.
+/// Every combination of lazy offsets is valid on every admitted row.
+fn twin_indices(id: ProfileId) -> Option<(usize, usize)> {
+    let base = id & !TWIN_OFFSETS;
     let flags = id & TABLE_OFFSETS;
     if !is_twin_row(base)
-        || id & !(TABLE_OFFSETS | 0xfff) != 0
+        || id & !(TWIN_OFFSETS | 0xfff) != 0
         || (flags & SYSTEM_PROFILE_OFFSET != 0 && base > AARCH64_AES_DISPATCH_PROFILE)
         || (flags & AARCH64_SIGNED_ADD_PROFILE_OFFSET != 0 && base == X86_VEX_EXTRACT_PROFILE)
     {
         return None;
     }
-    Some(&TWINS[(flags >> 12) as usize][(base - NATIVE_HIR_PROFILE) as usize])
+    Some(((flags >> 12) as usize, (base - NATIVE_HIR_PROFILE) as usize))
+}
+
+fn twin_slot(id: ProfileId) -> Option<&'static SemanticProfile> {
+    let (combination, index) = twin_indices(id)?;
+    let row = &twins(combination)[index];
+    match id & LAZY_OFFSETS {
+        0 => Some(row),
+        lazy => Some(lazy_twin(row, lazy)),
+    }
 }
 
 /// The twin of the table row `row` with the lazy offsets `lazy` added (a
@@ -1760,6 +2319,96 @@ fn lazy_twin_shared(
         if lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::LOADS_READ_ONCE);
         }
+        if lazy & EXPLICIT_OPERANDS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::EXPLICIT_OPERANDS);
+        }
+        if lazy & CALLED_STARTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALLED_STARTS);
+        }
+        if lazy & ENTRY_SPILL_TYPES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ENTRY_SPILL_TYPES);
+        }
+        if lazy & SOURCE_EXPRESSIONS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SOURCE_EXPRESSIONS);
+        }
+        if lazy & UNWIND_PARTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::UNWIND_PARTS);
+        }
+        if lazy & CALL_BOUNDARIES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALL_BOUNDARIES);
+        }
+        if lazy & CURRENT_SIGNATURE_READS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CURRENT_SIGNATURE_READS);
+        }
+        if lazy & FLOATS_AND_SAVES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FLOATS_AND_SAVES);
+        }
+        if lazy & SOURCE_CONDITIONS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SOURCE_CONDITIONS);
+        }
+        if lazy & SAME_CALLEE_ANSWERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SAME_CALLEE_ANSWERS);
+        }
+        if lazy & ARM32_TAIL_ENTRIES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM32_TAIL_ENTRIES);
+        }
+        if lazy & ARM_SHARED_VOID_EXIT_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM_SHARED_VOID_EXIT);
+        }
+        if lazy & ARM_PREDICATED_SELECTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM_PREDICATED_SELECTS);
+        }
+        if lazy & ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM_SUBTRACT_ZERO_SELECTS);
+        }
+        if lazy & LEAVEW_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::LEAVEW);
+        }
+        if lazy & LINUX_EXIT_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::LINUX_EXIT);
+        }
+        if lazy & ARM64E_X1_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::ARM64E_X1);
+        }
+        if lazy & DARWIN_EXIT_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::DARWIN_EXIT);
+        }
+        if lazy & TINDEX_CHANGES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::TINDEX_CHANGES);
+        }
+        if lazy & FLOAT_SLICES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FLOAT_SLICES);
+        }
+        if lazy & X1_PAST_BRANCHES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::X1_PAST_BRANCHES);
+        }
+        if lazy & SLOT_CALLS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SLOT_CALLS);
+        }
+        if lazy & A64_GAPS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::A64_GAPS);
+        }
+        if lazy & TAIL_POINTERS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::TAIL_POINTERS);
+        }
+        if lazy & LANDING_PADS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::LANDING_PADS);
+        }
+        if lazy & CALL_READS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::CALL_READS);
+        }
+        if lazy & GUARDED_CLAMPS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::GUARDED_CLAMPS);
+        }
+        if lazy & STACK_STORE_COVERAGE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::STACK_STORE_COVERAGE);
+        }
+        if lazy & X64_CALL_EVIDENCE_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::X64_CALL_EVIDENCE);
+        }
+        if lazy & SIMD_CONVERSIONS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::SIMD_CONVERSIONS);
+        }
         Box::leak(Box::new(twin))
     })
 }
@@ -1771,7 +2420,7 @@ fn with_offsets(
     add: ProfileId,
     remove: ProfileId,
 ) -> &'static SemanticProfile {
-    if twin_slot(profile_.id).is_none() {
+    if twin_indices(profile_.id).is_none() {
         return profile_;
     }
     twin_slot((profile_.id | add) & !remove).unwrap_or(profile_)
@@ -2116,6 +2765,280 @@ pub(crate) fn without_loads_read_once(base: &'static SemanticProfile) -> &'stati
     with_offsets(base, 0, LOADS_READ_ONCE_PROFILE_OFFSET)
 }
 
+/// The explicit-operands twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_explicit_operands(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, EXPLICIT_OPERANDS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_explicit_operands(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, EXPLICIT_OPERANDS_PROFILE_OFFSET)
+}
+
+/// The called-starts twin of a native profile; any other profile as it is.
+pub(crate) fn with_called_starts(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, CALLED_STARTS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_called_starts(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, CALLED_STARTS_PROFILE_OFFSET)
+}
+
+/// The entry-spill-types twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_entry_spill_types(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, ENTRY_SPILL_TYPES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_entry_spill_types(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, ENTRY_SPILL_TYPES_PROFILE_OFFSET)
+}
+
+/// The source-expressions twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_source_expressions(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SOURCE_EXPRESSIONS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_source_expressions(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, SOURCE_EXPRESSIONS_PROFILE_OFFSET)
+}
+
+/// The unwind-parts twin of a native profile; any other profile as it is.
+pub(crate) fn with_unwind_parts(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, UNWIND_PARTS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_unwind_parts(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, UNWIND_PARTS_PROFILE_OFFSET)
+}
+
+/// The call-boundaries twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_call_boundaries(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, CALL_BOUNDARIES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_call_boundaries(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, CALL_BOUNDARIES_PROFILE_OFFSET)
+}
+
+/// The current-signature-reads twin of a native profile; any other profile
+/// as it is.
+pub(crate) fn with_current_signature_reads(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, CURRENT_SIGNATURE_READS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_current_signature_reads(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, CURRENT_SIGNATURE_READS_PROFILE_OFFSET)
+}
+
+/// The floats-and-saves twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_floats_and_saves(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, FLOATS_AND_SAVES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_floats_and_saves(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, FLOATS_AND_SAVES_PROFILE_OFFSET)
+}
+
+/// The source-conditions twin of a native profile; any other profile as it
+/// is.
+pub(crate) fn with_source_conditions(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SOURCE_CONDITIONS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_source_conditions(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, SOURCE_CONDITIONS_PROFILE_OFFSET)
+}
+
+/// The same-answers twin of a native profile; any other profile as it is.
+pub(crate) fn with_same_callee_answers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SAME_CALLEE_ANSWERS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_same_callee_answers(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, SAME_CALLEE_ANSWERS_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_arm32_tail_entries(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, ARM32_TAIL_ENTRIES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_arm32_tail_entries(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, ARM32_TAIL_ENTRIES_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_arm_shared_void_exit(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, ARM_SHARED_VOID_EXIT_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_arm_shared_void_exit(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, ARM_SHARED_VOID_EXIT_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_arm_shared_void_exit_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if is_arm32_graph(graph) {
+        with_arm_shared_void_exit(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_leavew(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, LEAVEW_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn with_arm_predicated_selects(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, ARM_PREDICATED_SELECTS_PROFILE_OFFSET, 0)
+}
+
+fn without_arm_predicated_selects(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, ARM_PREDICATED_SELECTS_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_arm_predicated_selects_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if is_arm32_graph(graph) && graph.format == "elf" {
+        with_arm_predicated_selects(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_arm_subtract_zero_selects(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET, 0)
+}
+
+fn without_arm_subtract_zero_selects(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_arm_subtract_zero_selects_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if is_arm32_graph(graph) && graph.format == "elf" {
+        with_arm_subtract_zero_selects(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_linux_exit(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, LINUX_EXIT_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_linux_exit(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, LINUX_EXIT_PROFILE_OFFSET)
+}
+
+/// Bit 59 where it changes the lift of `graph`: an ELF AArch64 graph that
+/// ends a path at an `exit`, `exit_group` or `rt_sigreturn` system call
+/// (`ir::graph_has_linux_exit`), which only the analyzer of sweep v180 and
+/// one-function commands does. Every other graph keeps the profile below
+/// it, and its text.
+pub(crate) fn with_linux_exit_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_linux_exit(graph, base.ir_schema) {
+        with_linux_exit(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn without_leavew(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, LEAVEW_PROFILE_OFFSET)
+}
+
+pub(crate) fn with_leavew_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_x86_leavew(graph, base.ir_schema) {
+        with_leavew(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_arm64e_x1(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, ARM64E_X1_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_arm64e_x1(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, ARM64E_X1_PROFILE_OFFSET)
+}
+
+/// Bit 63 where it changes the lift of `graph`: an arm64e.x1 graph with a
+/// word only that layer lifts (`ir::graph_has_arm64e_x1_words`). Every
+/// other graph keeps the profile below it, and its text.
+pub(crate) fn with_arm64e_x1_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_arm64e_x1_words(graph, base.ir_schema) {
+        with_arm64e_x1(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_darwin_exit(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, DARWIN_EXIT_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_darwin_exit(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, DARWIN_EXIT_PROFILE_OFFSET)
+}
+
+/// Bit 64 where it changes the lift of `graph`: a Mach-O arm64 graph that
+/// ends a path at an `exit` system call (`ir::graph_has_darwin_exit`), which
+/// only the analyzer of sweeps v150 and v151 and one-function commands
+/// does. Every other graph keeps the profile below it, and its text.
+pub(crate) fn with_darwin_exit_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_darwin_exit(graph, base.ir_schema) {
+        with_darwin_exit(base)
+    } else {
+        base
+    }
+}
+
 /// The Objective-C message twin of a selection for a Mach-O graph, the
 /// only format whose calls the annotation reads; any other graph keeps the
 /// selection, and so the bytes, of its earlier profile.
@@ -2201,13 +3124,13 @@ pub fn profile(id: ProfileId) -> Option<&'static SemanticProfile> {
 /// `current()`'s dispatcher without call-site evidence or readability (IR
 /// schema 48, sweep profile v116).
 pub(crate) fn x86_carried_load() -> &'static SemanticProfile {
-    &TWINS[0][(X86_CARRIED_LOAD_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(X86_CARRIED_LOAD_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// The dispatcher of `current()` for sweep profile v114, without call-site
 /// evidence or readability (IR schema 48).
 pub(crate) fn pe_catch_continuation() -> &'static SemanticProfile {
-    &TWINS[0][(PE_CATCH_CONTINUATION_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(PE_CATCH_CONTINUATION_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Row 73 for a PE32+ x86-64 graph that selected the plain native row, the
@@ -2260,7 +3183,7 @@ pub(crate) fn graph_has_pe_x64_call(graph: &crate::analysis::FunctionGraph) -> b
 /// `current()`'s dispatcher without call-site evidence or readability (IR
 /// schema 48, sweep profile v123).
 pub(crate) fn pe_resource_calls() -> &'static SemanticProfile {
-    &TWINS[0][(PE_RESOURCE_CALLS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(PE_RESOURCE_CALLS_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Row 82 for a PE32+ x86-64 graph that selected the plain native row, the
@@ -2290,26 +3213,26 @@ pub(crate) fn with_pe_resource_calls(
 /// The dispatcher of sweep profile v122 without call-site evidence or
 /// readability (IR schema 48).
 pub(crate) fn x86_guard_dispatch() -> &'static SemanticProfile {
-    &TWINS[0][(X86_GUARD_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(X86_GUARD_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// `current()`'s dispatcher after row 82, without call-site evidence or
 /// readability (IR schema 60, floating-point return values of the System V
 /// AMD64 and AAPCS64 conventions rendered).
 pub(crate) fn system_float_values() -> &'static SemanticProfile {
-    &TWINS[0][(SYSTEM_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(SYSTEM_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// `current()`'s dispatcher after row 83, without call-site evidence or
 /// readability (IR schema 60, PE32 i386 import thunks named).
 pub(crate) fn pe_i386_import_thunks() -> &'static SemanticProfile {
-    &TWINS[0][(PE_I386_IMPORT_THUNKS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(PE_I386_IMPORT_THUNKS_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// `current()`'s dispatcher after row 84, without call-site evidence or
 /// readability (IR schema 61, ARM32 register transfers and frame names).
 pub(crate) fn arm32_indirect() -> &'static SemanticProfile {
-    &TWINS[0][(ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(ARM32_INDIRECT_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Whether `graph` is one an ARM32 lift reads: a graph of the `arm`
@@ -2411,7 +3334,7 @@ pub(crate) fn with_x86_guard_dispatch(
 /// The dispatcher of sweep profile v120 without call-site evidence or
 /// readability (IR schema 49).
 pub(crate) fn i386_abi() -> &'static SemanticProfile {
-    &TWINS[0][(I386_ABI_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(I386_ABI_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Row 79 for a PE i386 graph that selected the plain native row;
@@ -2432,7 +3355,7 @@ pub(crate) fn with_i386_abi(
 /// The dispatcher of sweep profile v121 without call-site evidence or
 /// readability (IR schema 60).
 pub(crate) fn aarch64_pe_gaps() -> &'static SemanticProfile {
-    &TWINS[0][(AARCH64_PE_GAPS_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(AARCH64_PE_GAPS_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// The newest 16-bit real-mode row (126, IR schema 104) for a sweep plan of a
@@ -2440,7 +3363,7 @@ pub(crate) fn aarch64_pe_gaps() -> &'static SemanticProfile {
 /// its own schema, so this is the plan's identity, not a per-function
 /// override. Row 125 is selected explicitly by a v135 plan's frozen key.
 pub(crate) fn x86_16_real_mode() -> &'static SemanticProfile {
-    &TWINS[0][(X86_16_MEMORY_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    profile(X86_16_MEMORY_EXCHANGE_PROFILE).unwrap()
 }
 
 /// Row 80 for a PE or ELF AArch64 graph whose selection is the plain native
@@ -2468,7 +3391,7 @@ pub(crate) fn with_aarch64_pe_gaps(
 /// readability (IR schema 48, floating-point arguments and return values
 /// rendered).
 pub(crate) fn x86_float_values() -> &'static SemanticProfile {
-    &TWINS[0][(X86_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(X86_FLOAT_VALUES_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Row 74 for a PE32+ x86-64 graph that selected the plain native row, the
@@ -2519,7 +3442,7 @@ pub(crate) fn with_x86_carried_load(
 /// The dispatcher of `current()` before sweep profile v114, without
 /// call-site evidence or readability (IR schema 48).
 pub(crate) fn x86_packed_convert() -> &'static SemanticProfile {
-    &TWINS[0][(X86_PACKED_CONVERT_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(X86_PACKED_CONVERT_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// Row 72 for a PE32+ x86-64 graph that selected the plain native row or
@@ -2544,12 +3467,12 @@ pub(crate) fn with_x86_packed_convert(
 /// The dispatcher of `current()` before IR schema 48, without call-site
 /// evidence or readability.
 pub(crate) fn aarch64_system_dispatch() -> &'static SemanticProfile {
-    &TWINS[0][(AARCH64_SYSTEM_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(AARCH64_SYSTEM_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// The Mach-O dispatcher of sweep profile v96, without readability.
 pub(crate) fn macho_aarch64_system_dispatch() -> &'static SemanticProfile {
-    &TWINS[0][(MACHO_AARCH64_SYSTEM_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
+    &BASE_ROWS[(MACHO_AARCH64_SYSTEM_DISPATCH_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
 /// The system twin of a selected native profile when the graph has an A64
@@ -2582,10 +3505,494 @@ pub fn legacy_for_ir(ir_schema: u32) -> &'static SemanticProfile {
     &LEGACY[index]
 }
 
+pub(crate) fn with_tindex_changes(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, TINDEX_CHANGES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_tindex_changes(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, TINDEX_CHANGES_PROFILE_OFFSET)
+}
+
+/// Bit 65 where it changes the lift of `graph`: a Mach-O arm64 graph that
+/// continues after a TCHANGEF or TCHANGEB (`ir::graph_has_tindex_changes`),
+/// which only the analyzer of sweeps v156 and v157 and one-function
+/// commands does. Every other graph keeps the profile below it, and its
+/// text.
+pub(crate) fn with_tindex_changes_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_tindex_changes(graph, base.ir_schema) {
+        with_tindex_changes(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_float_slices(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, FLOAT_SLICES_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_float_slices(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, FLOAT_SLICES_PROFILE_OFFSET)
+}
+
+/// Bit 66 where it can change the text of `graph`: a Mach-O arm64 graph
+/// with an A64 scalar floating-point instruction
+/// (`ir::graph_has_aarch64_scalar_floats`), whose operands the demand of
+/// unknown bits then reads in their slices. Every other graph keeps the
+/// profile below it, and its text.
+pub(crate) fn with_float_slices_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_aarch64_scalar_floats(graph, base.ir_schema) {
+        with_float_slices(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_x1_past_branches(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, X1_PAST_BRANCHES_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_x1_past_branches(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, X1_PAST_BRANCHES_PROFILE_OFFSET)
+}
+
+/// Bit 67 where it can change the text of `graph`: a Mach-O arm64 graph
+/// that may write X1 (`ir::graph_may_write_aarch64_x1`), whose value the pair-results
+/// layer may then show as the high half of a result on the evidence of a
+/// caller that reads X1 past its branches. Every other graph keeps the
+/// profile below it, and its text.
+#[cfg(test)]
+pub(crate) fn with_x1_past_branches_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if base.has_pair_results() && crate::ir::graph_may_write_aarch64_x1(graph, base.ir_schema) {
+        with_x1_past_branches(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn with_slot_calls(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SLOT_CALLS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_slot_calls(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, SLOT_CALLS_PROFILE_OFFSET)
+}
+
+/// The calls of a Mach-O arm64 graph through a slot its chained fixup
+/// rebases to the image's own code, as the graph's
+/// `analysis::SLOT_CALL_WARNING_PREFIX` evidence records them:
+/// `(call, target)`.
+pub(crate) fn slot_calls_of(graph: &crate::analysis::FunctionGraph) -> Vec<(u64, u64)> {
+    if graph.format != "macho" || !crate::aarch64::is_aarch64(&graph.architecture) {
+        return Vec::new();
+    }
+    graph
+        .warnings
+        .iter()
+        .filter_map(|warning| {
+            let rest = warning
+                .strip_prefix(crate::analysis::SLOT_CALL_WARNING_PREFIX)?
+                .strip_prefix("call at 0x")?;
+            let (call, rest) = rest.split_once(" to 0x")?;
+            let (target, _) = rest.split_once(':')?;
+            Some((
+                u64::from_str_radix(call, 16).ok()?,
+                u64::from_str_radix(target, 16).ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// Bit 68 where it can change the text of `graph`: a Mach-O arm64 graph
+/// with a call through a rebased slot (`slot_calls_of`). Every other graph
+/// keeps the profile below it, and its text.
+pub(crate) fn with_slot_calls_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if base.passes.contains(PassSet::CALLS) && !slot_calls_of(graph).is_empty() {
+        with_slot_calls(base)
+    } else {
+        base
+    }
+}
+
 /// The dispatcher for new semantic artifacts, with call-site evidence,
 /// explicit call argument uncertainty, signed AArch64 addition conditions,
 /// and synthetic no-fallthrough labels.
 pub fn current() -> &'static SemanticProfile {
+    static CURRENT: std::sync::OnceLock<&'static SemanticProfile> = std::sync::OnceLock::new();
+    CURRENT.get_or_init(|| with_x64_call_evidence(before_x64_call_evidence()))
+}
+
+pub(crate) fn before_x64_call_evidence() -> &'static SemanticProfile {
+    with_stack_store_coverage(before_stack_store_coverage())
+}
+
+pub(crate) fn with_x64_call_evidence(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, X64_CALL_EVIDENCE_PROFILE_OFFSET, 0)
+}
+
+fn without_x64_call_evidence(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, X64_CALL_EVIDENCE_PROFILE_OFFSET)
+}
+
+/// An indirect call may have no recorded target. The unwind table can
+/// also describe a split part whose graph contains no call at all.
+fn with_x64_call_evidence_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if graph.architecture == "x86_64" {
+        with_x64_call_evidence(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_stack_store_coverage() -> &'static SemanticProfile {
+    with_simd_conversions(before_simd_conversions())
+}
+
+pub(crate) fn with_stack_store_coverage(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, STACK_STORE_COVERAGE_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_stack_store_coverage(
+    base: &'static SemanticProfile,
+) -> &'static SemanticProfile {
+    with_offsets(base, 0, STACK_STORE_COVERAGE_PROFILE_OFFSET)
+}
+
+/// Only a direct call in x86-64 code can consult this callee evidence.
+/// Cleanup calls may live outside the main graph's call target list.
+pub(crate) fn with_stack_store_coverage_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if graph.architecture == "x86_64"
+        && (!graph.call_targets.is_empty() || graph.exception_cleanup.is_some())
+    {
+        with_stack_store_coverage(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_simd_conversions() -> &'static SemanticProfile {
+    with_linux_exit(before_linux_exit())
+}
+
+pub(crate) fn before_linux_exit() -> &'static SemanticProfile {
+    with_arm_subtract_zero_selects(before_arm_subtract_zero_selects())
+}
+
+fn before_arm_subtract_zero_selects() -> &'static SemanticProfile {
+    with_guarded_clamps(before_guarded_clamps())
+}
+
+pub(crate) fn with_simd_conversions(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, SIMD_CONVERSIONS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_simd_conversions(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, SIMD_CONVERSIONS_PROFILE_OFFSET)
+}
+
+/// Bit 74 where it can change the lift of `graph`: a Mach-O AArch64 graph
+/// with an instruction `ir::graph_has_aarch64_simd_conversions` accepts.
+/// Every other graph keeps the profile below it, and its text.
+pub(crate) fn with_simd_conversions_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_aarch64_simd_conversions(graph, base.ir_schema) {
+        with_simd_conversions(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_guarded_clamps() -> &'static SemanticProfile {
+    with_call_reads(before_call_reads())
+}
+
+pub(crate) fn with_guarded_clamps(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, GUARDED_CLAMPS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_guarded_clamps(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, GUARDED_CLAMPS_PROFILE_OFFSET)
+}
+
+/// Bit 73 where it can change the text of `graph`: an AArch64 graph with a
+/// jump table that has a default destination, whose dispatch the switch
+/// recovery may then evaluate through a clamp. Every other graph keeps the
+/// profile below it, and its text.
+pub(crate) fn with_guarded_clamps_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    let guarded_table = graph.architecture == "aarch64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| instruction.jump_table.as_ref())
+            .any(|table| table.default_address.is_some());
+    if guarded_table {
+        with_guarded_clamps(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_call_reads() -> &'static SemanticProfile {
+    with_landing_pads(before_landing_pads())
+}
+
+pub(crate) fn with_call_reads(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, CALL_READS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_call_reads(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, CALL_READS_PROFILE_OFFSET)
+}
+
+/// Bit 72 where it can change the text of `graph`: an AArch64 graph that
+/// may write X1 (`ir::graph_may_write_aarch64_x1`), whose value the
+/// pair-results layer may then show as the high half of a result, or drop,
+/// on the evidence of the callers' later calls and overwrites. Every other
+/// graph keeps the profile below it, and its text.
+#[cfg(test)]
+pub(crate) fn with_call_reads_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if base.has_pair_results() && crate::ir::graph_may_write_aarch64_x1(graph, base.ir_schema) {
+        with_call_reads(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_landing_pads() -> &'static SemanticProfile {
+    with_tail_pointers(before_tail_pointers())
+}
+
+pub(crate) fn with_landing_pads(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, LANDING_PADS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_landing_pads(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, LANDING_PADS_PROFILE_OFFSET)
+}
+
+/// Bit 71 where it can change the text of `graph`: a Mach-O arm64 graph
+/// whose cleanup landing pads are decoded (`pe_catch::has_landing_pads`).
+/// Every other graph keeps the profile below it, and its text.
+pub(crate) fn with_landing_pads_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if super::pe_catch::has_landing_pads(graph) {
+        with_landing_pads(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_tail_pointers() -> &'static SemanticProfile {
+    with_a64_gaps(before_a64_gaps())
+}
+
+pub(crate) fn with_tail_pointers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, TAIL_POINTERS_PROFILE_OFFSET, 0)
+}
+
+pub(crate) fn without_tail_pointers(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, TAIL_POINTERS_PROFILE_OFFSET)
+}
+
+/// Bit 70 where it can change the text of `graph`: a Mach-O arm64 graph
+/// with an indirect branch that has no table
+/// (`ir::graph_has_aarch64_open_jumps`). Every other graph keeps the
+/// profile below it, and its text.
+pub(crate) fn with_tail_pointers_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_aarch64_open_jumps(graph) {
+        with_tail_pointers(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_a64_gaps() -> &'static SemanticProfile {
+    with_slot_calls(before_slot_calls())
+}
+
+pub(crate) fn with_a64_gaps(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, A64_GAPS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn without_a64_gaps(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, 0, A64_GAPS_PROFILE_OFFSET)
+}
+
+/// Bit 69 where it can change the text of `graph`: a Mach-O arm64 graph
+/// with an FCCMP or FCCMPE (`ir::graph_has_aarch64_conditional_compares`),
+/// or one that may write X1 (`ir::graph_may_write_aarch64_x1`), whose
+/// value a caller may read with a FEAT_CPA instruction. Every other graph
+/// keeps the profile below it, and its text.
+#[cfg(test)]
+pub(crate) fn with_a64_gaps_for_graph(
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if crate::ir::graph_has_aarch64_conditional_compares(graph, base.ir_schema)
+        || (base.has_pair_results() && crate::ir::graph_may_write_aarch64_x1(graph, base.ir_schema))
+    {
+        with_a64_gaps(base)
+    } else {
+        base
+    }
+}
+
+// Bits 67, 69 and 72 ask the same question about the original graph.
+// The intervening slot, tail and landing-pad layers neither change the IR
+// schema or pair-results pass nor depend on these three bits. Select them
+// first, then decode for X1 once, even when the answer is negative.
+const X1_LAYERS: ProfileId =
+    X1_PAST_BRANCHES_PROFILE_OFFSET | A64_GAPS_PROFILE_OFFSET | CALL_READS_PROFILE_OFFSET;
+
+fn select_x1_layers(
+    requested: ProfileId,
+    base: &'static SemanticProfile,
+    graph: &crate::analysis::FunctionGraph,
+) -> &'static SemanticProfile {
+    if base.has_pair_results() && crate::ir::graph_may_write_aarch64_x1(graph, base.ir_schema) {
+        with_offsets(base, requested & X1_LAYERS, 0)
+    } else if requested & A64_GAPS_PROFILE_OFFSET != 0
+        && crate::ir::graph_has_aarch64_conditional_compares(graph, base.ir_schema)
+    {
+        with_a64_gaps(base)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn before_slot_calls() -> &'static SemanticProfile {
+    with_x1_past_branches(before_x1_past_branches())
+}
+
+pub(crate) fn before_x1_past_branches() -> &'static SemanticProfile {
+    with_float_slices(before_float_slices())
+}
+
+pub(crate) fn before_float_slices() -> &'static SemanticProfile {
+    with_tindex_changes(before_tindex_changes())
+}
+
+pub(crate) fn before_tindex_changes() -> &'static SemanticProfile {
+    with_darwin_exit(before_darwin_exit())
+}
+
+pub(crate) fn before_darwin_exit() -> &'static SemanticProfile {
+    with_arm64e_x1(before_arm64e_x1())
+}
+
+pub(crate) fn before_arm64e_x1() -> &'static SemanticProfile {
+    with_arm_predicated_selects(before_arm_predicated_selects())
+}
+
+fn before_arm_predicated_selects() -> &'static SemanticProfile {
+    with_leavew(before_leavew())
+}
+
+pub(crate) fn before_leavew() -> &'static SemanticProfile {
+    with_arm_shared_void_exit(before_arm_shared_void_exit())
+}
+
+pub(crate) fn before_arm_shared_void_exit() -> &'static SemanticProfile {
+    with_arm32_tail_entries(before_arm32_tail_entries())
+}
+
+pub(crate) fn before_arm32_tail_entries() -> &'static SemanticProfile {
+    with_same_callee_answers(before_same_callee_answers())
+}
+
+/// The dispatcher of `current()` before the same-answers layer: the
+/// source-conditions twin of the one before.
+pub(crate) fn before_same_callee_answers() -> &'static SemanticProfile {
+    with_source_conditions(before_source_conditions())
+}
+
+/// The dispatcher of `current()` before the source-conditions layer: the
+/// floats-and-saves twin of the one before.
+pub(crate) fn before_source_conditions() -> &'static SemanticProfile {
+    with_floats_and_saves(before_floats_and_saves())
+}
+
+/// The dispatcher of `current()` before the floats-and-saves layer: the
+/// current-signature-reads twin of the one before.
+pub(crate) fn before_floats_and_saves() -> &'static SemanticProfile {
+    with_current_signature_reads(before_current_signature_reads())
+}
+
+/// The dispatcher of `current()` before the current-signature-reads layer:
+/// the call-boundaries twin of the one before.
+pub(crate) fn before_current_signature_reads() -> &'static SemanticProfile {
+    with_call_boundaries(before_call_boundaries())
+}
+
+/// The dispatcher of `current()` before the call-boundaries layer: the
+/// unwind-parts twin of the one before.
+pub(crate) fn before_call_boundaries() -> &'static SemanticProfile {
+    with_unwind_parts(before_unwind_parts())
+}
+
+/// The dispatcher of `current()` before the unwind-parts layer: the
+/// source-expressions twin of the one before.
+pub(crate) fn before_unwind_parts() -> &'static SemanticProfile {
+    with_source_expressions(before_source_expressions())
+}
+
+/// The dispatcher of `current()` before the source-expressions layer: the
+/// entry-spill-types twin of the one before.
+pub(crate) fn before_source_expressions() -> &'static SemanticProfile {
+    with_entry_spill_types(before_entry_spill_types())
+}
+
+/// The dispatcher of `current()` before the entry-spill-types layer: the
+/// called-starts twin of the one before.
+pub(crate) fn before_entry_spill_types() -> &'static SemanticProfile {
+    with_called_starts(before_called_starts())
+}
+
+/// The dispatcher of `current()` before the called-starts layer: the
+/// explicit-operands twin of the one before.
+pub(crate) fn before_called_starts() -> &'static SemanticProfile {
+    with_explicit_operands(before_explicit_operands())
+}
+
+/// The dispatcher of `current()` before the explicit-operands layer: the
+/// loads-read-once twin of the one before.
+pub(crate) fn before_explicit_operands() -> &'static SemanticProfile {
     with_loads_read_once(before_loads_read_once())
 }
 
@@ -2799,22 +4206,6 @@ fn aarch64_aes_variant(base: &'static SemanticProfile) -> Option<&'static Semant
     profile(id)
 }
 
-/// Reuse the established AES eligibility rules without switching other previews
-/// to newer profiles. The graph is already bounded by the preview instruction limit.
-pub(crate) fn with_preview_aarch64_aes(
-    prior: &'static SemanticProfile,
-    graph: &crate::analysis::FunctionGraph,
-    callees: &dyn super::calls::CalleeSource,
-) -> &'static SemanticProfile {
-    if prior == native() && graph_has_aarch64_aes(graph) {
-        let base = for_graph_with_callees(macho_darwin_stack_check_x12_dispatch(), graph, callees);
-        if let Some(variant) = aarch64_aes_variant(base) {
-            return variant;
-        }
-    }
-    prior
-}
-
 pub(crate) fn macho_vector_compare_add() -> &'static SemanticProfile {
     &NATIVE[(MACHO_VECTOR_COMPARE_ADD_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
@@ -3024,6 +4415,155 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.has_x64_call_evidence() {
+        let base = for_graph_with_callees(without_x64_call_evidence(requested), graph, callees);
+        return with_x64_call_evidence_for_graph(base, graph);
+    }
+    if requested.has_stack_store_coverage() {
+        let base = for_graph_with_callees(without_stack_store_coverage(requested), graph, callees);
+        return with_stack_store_coverage_for_graph(base, graph);
+    }
+    if requested.has_simd_conversions() {
+        let base = for_graph_with_callees(without_simd_conversions(requested), graph, callees);
+        return with_simd_conversions_for_graph(base, graph);
+    }
+    if requested.has_linux_exit() {
+        let base = for_graph_with_callees(without_linux_exit(requested), graph, callees);
+        return with_linux_exit_for_graph(base, graph);
+    }
+    if requested.has_arm_subtract_zero_selects() {
+        let base =
+            for_graph_with_callees(without_arm_subtract_zero_selects(requested), graph, callees);
+        return with_arm_subtract_zero_selects_for_graph(base, graph);
+    }
+    if requested.has_guarded_clamps() {
+        let base = for_graph_with_callees(without_guarded_clamps(requested), graph, callees);
+        return with_guarded_clamps_for_graph(base, graph);
+    }
+    if requested.id & X1_LAYERS != 0
+        && let Some(stripped) = twin_slot(requested.id & !X1_LAYERS)
+    {
+        let base = for_graph_with_callees(stripped, graph, callees);
+        return select_x1_layers(requested.id, base, graph);
+    }
+    if requested.has_landing_pads() {
+        let base = for_graph_with_callees(without_landing_pads(requested), graph, callees);
+        return with_landing_pads_for_graph(base, graph);
+    }
+    if requested.has_tail_pointers() {
+        let base = for_graph_with_callees(without_tail_pointers(requested), graph, callees);
+        return with_tail_pointers_for_graph(base, graph);
+    }
+    if requested.has_slot_calls() {
+        let base = for_graph_with_callees(without_slot_calls(requested), graph, callees);
+        return with_slot_calls_for_graph(base, graph);
+    }
+    if requested.has_float_slices() {
+        let base = for_graph_with_callees(without_float_slices(requested), graph, callees);
+        return with_float_slices_for_graph(base, graph);
+    }
+    if requested.has_tindex_changes() {
+        let base = for_graph_with_callees(without_tindex_changes(requested), graph, callees);
+        return with_tindex_changes_for_graph(base, graph);
+    }
+    if requested.has_darwin_exit() {
+        let base = for_graph_with_callees(without_darwin_exit(requested), graph, callees);
+        return with_darwin_exit_for_graph(base, graph);
+    }
+    if requested.has_arm64e_x1() {
+        let base = for_graph_with_callees(without_arm64e_x1(requested), graph, callees);
+        return with_arm64e_x1_for_graph(base, graph);
+    }
+    if requested.has_arm_predicated_selects() {
+        let base =
+            for_graph_with_callees(without_arm_predicated_selects(requested), graph, callees);
+        return with_arm_predicated_selects_for_graph(base, graph);
+    }
+    if requested.has_leavew() {
+        let base = for_graph_with_callees(without_leavew(requested), graph, callees);
+        return with_leavew_for_graph(base, graph);
+    }
+    if requested.has_arm_shared_void_exit() {
+        let base = for_graph_with_callees(without_arm_shared_void_exit(requested), graph, callees);
+        return with_arm_shared_void_exit_for_graph(base, graph);
+    }
+    if requested.has_arm32_tail_entries() {
+        return with_arm32_tail_entries(for_graph_with_callees(
+            without_arm32_tail_entries(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_same_callee_answers() {
+        return with_same_callee_answers(for_graph_with_callees(
+            without_same_callee_answers(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_source_conditions() {
+        return with_source_conditions(for_graph_with_callees(
+            without_source_conditions(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_floats_and_saves() {
+        return with_floats_and_saves(for_graph_with_callees(
+            without_floats_and_saves(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_current_signature_reads() {
+        return with_current_signature_reads(for_graph_with_callees(
+            without_current_signature_reads(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_call_boundaries() {
+        return with_call_boundaries(for_graph_with_callees(
+            without_call_boundaries(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_unwind_parts() {
+        return with_unwind_parts(for_graph_with_callees(
+            without_unwind_parts(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_source_expressions() {
+        return with_source_expressions(for_graph_with_callees(
+            without_source_expressions(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_entry_spill_types() {
+        return with_entry_spill_types(for_graph_with_callees(
+            without_entry_spill_types(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_called_starts() {
+        return with_called_starts(for_graph_with_callees(
+            without_called_starts(requested),
+            graph,
+            callees,
+        ));
+    }
+    if requested.has_explicit_operands() {
+        return with_explicit_operands(for_graph_with_callees(
+            without_explicit_operands(requested),
+            graph,
+            callees,
+        ));
+    }
     if requested.has_loads_read_once() {
         return with_loads_read_once(for_graph_with_callees(
             without_loads_read_once(requested),
@@ -3391,6 +4931,23 @@ pub(crate) fn ordinary_for_macho_cleanup(id: ProfileId) -> Option<&'static Seman
     })
 }
 
+/// The profile whose pipeline gave the ordinary IR, SSA and HIR documents of
+/// a Go panic recovery or Mach-O cleanup artifact: its ordinary row
+/// (`native()` for Go recovery, [`ordinary_for_macho_cleanup`] for a cleanup
+/// row) with every twin offset of `profile_`, so a derived document is built
+/// again under every layer it was written with. Any other profile as it is.
+pub(crate) fn ordinary_with_layers(profile_: &'static SemanticProfile) -> &'static SemanticProfile {
+    let ordinary = if base_profile_id(profile_.id) == GO_PANIC_RECOVERY_PROFILE {
+        native()
+    } else {
+        match ordinary_for_macho_cleanup(profile_.id) {
+            Some(ordinary) => ordinary,
+            None => return profile_,
+        }
+    };
+    with_offsets(ordinary, profile_.id & TWIN_OFFSETS, 0)
+}
+
 pub(crate) fn graph_has_macho_cleanup(graph: &crate::analysis::FunctionGraph) -> bool {
     graph.architecture == "aarch64"
         && graph.format == "macho"
@@ -3470,6 +5027,112 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.has_x64_call_evidence() {
+        let base = for_graph(without_x64_call_evidence(requested), graph);
+        return with_x64_call_evidence_for_graph(base, graph);
+    }
+    if requested.has_stack_store_coverage() {
+        let base = for_graph(without_stack_store_coverage(requested), graph);
+        return with_stack_store_coverage_for_graph(base, graph);
+    }
+    if requested.has_simd_conversions() {
+        let base = for_graph(without_simd_conversions(requested), graph);
+        return with_simd_conversions_for_graph(base, graph);
+    }
+    if requested.has_linux_exit() {
+        let base = for_graph(without_linux_exit(requested), graph);
+        return with_linux_exit_for_graph(base, graph);
+    }
+    if requested.has_arm_subtract_zero_selects() {
+        let base = for_graph(without_arm_subtract_zero_selects(requested), graph);
+        return with_arm_subtract_zero_selects_for_graph(base, graph);
+    }
+    if requested.has_guarded_clamps() {
+        let base = for_graph(without_guarded_clamps(requested), graph);
+        return with_guarded_clamps_for_graph(base, graph);
+    }
+    if requested.id & X1_LAYERS != 0
+        && let Some(stripped) = twin_slot(requested.id & !X1_LAYERS)
+    {
+        let base = for_graph(stripped, graph);
+        return select_x1_layers(requested.id, base, graph);
+    }
+    if requested.has_landing_pads() {
+        let base = for_graph(without_landing_pads(requested), graph);
+        return with_landing_pads_for_graph(base, graph);
+    }
+    if requested.has_tail_pointers() {
+        let base = for_graph(without_tail_pointers(requested), graph);
+        return with_tail_pointers_for_graph(base, graph);
+    }
+    if requested.has_slot_calls() {
+        let base = for_graph(without_slot_calls(requested), graph);
+        return with_slot_calls_for_graph(base, graph);
+    }
+    if requested.has_float_slices() {
+        let base = for_graph(without_float_slices(requested), graph);
+        return with_float_slices_for_graph(base, graph);
+    }
+    if requested.has_tindex_changes() {
+        let base = for_graph(without_tindex_changes(requested), graph);
+        return with_tindex_changes_for_graph(base, graph);
+    }
+    if requested.has_darwin_exit() {
+        let base = for_graph(without_darwin_exit(requested), graph);
+        return with_darwin_exit_for_graph(base, graph);
+    }
+    if requested.has_arm64e_x1() {
+        let base = for_graph(without_arm64e_x1(requested), graph);
+        return with_arm64e_x1_for_graph(base, graph);
+    }
+    if requested.has_arm_predicated_selects() {
+        let base = for_graph(without_arm_predicated_selects(requested), graph);
+        return with_arm_predicated_selects_for_graph(base, graph);
+    }
+    if requested.has_leavew() {
+        let base = for_graph(without_leavew(requested), graph);
+        return with_leavew_for_graph(base, graph);
+    }
+    if requested.has_arm_shared_void_exit() {
+        let base = for_graph(without_arm_shared_void_exit(requested), graph);
+        return with_arm_shared_void_exit_for_graph(base, graph);
+    }
+    if requested.has_arm32_tail_entries() {
+        return with_arm32_tail_entries(for_graph(without_arm32_tail_entries(requested), graph));
+    }
+    if requested.has_same_callee_answers() {
+        return with_same_callee_answers(for_graph(without_same_callee_answers(requested), graph));
+    }
+    if requested.has_source_conditions() {
+        return with_source_conditions(for_graph(without_source_conditions(requested), graph));
+    }
+    if requested.has_floats_and_saves() {
+        return with_floats_and_saves(for_graph(without_floats_and_saves(requested), graph));
+    }
+    if requested.has_current_signature_reads() {
+        return with_current_signature_reads(for_graph(
+            without_current_signature_reads(requested),
+            graph,
+        ));
+    }
+    if requested.has_call_boundaries() {
+        return with_call_boundaries(for_graph(without_call_boundaries(requested), graph));
+    }
+    if requested.has_unwind_parts() {
+        return with_unwind_parts(for_graph(without_unwind_parts(requested), graph));
+    }
+    if requested.has_source_expressions() {
+        return with_source_expressions(for_graph(without_source_expressions(requested), graph));
+    }
+    if requested.has_entry_spill_types() {
+        return with_entry_spill_types(for_graph(without_entry_spill_types(requested), graph));
+    }
+    if requested.has_called_starts() {
+        return with_called_starts(for_graph(without_called_starts(requested), graph));
+    }
+    if requested.has_explicit_operands() {
+        return with_explicit_operands(for_graph(without_explicit_operands(requested), graph));
+    }
     if requested.has_loads_read_once() {
         return with_loads_read_once(for_graph(without_loads_read_once(requested), graph));
     }
@@ -3608,7 +5271,7 @@ pub(crate) fn for_graph(
             if crate::dos::is_format(&graph.format)
                 && graph.architecture == crate::dos::ARCHITECTURE =>
         {
-            &TWINS[0][(X86_16_MEMORY_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize]
+            profile(X86_16_MEMORY_EXCHANGE_PROFILE).unwrap()
         }
         PE_RESOURCE_CALLS_PROFILE => {
             let base = for_graph(x86_guard_dispatch(), graph);
@@ -3733,6 +5396,66 @@ pub(crate) fn for_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Inspect the declarations so a newly added pass is covered before it
+    // has been wired into any particular dispatcher or semantic profile.
+    #[test]
+    fn pass_set_bits_are_unique() {
+        let mut seen = std::collections::BTreeMap::new();
+        let source = include_str!("profile.rs");
+        let (_, implementation) = source.split_once("impl PassSet {").unwrap();
+        let (implementation, _) = implementation.split_once("\n}").unwrap();
+        for declaration in implementation.split("pub const ").skip(1) {
+            if declaration.starts_with("fn ") {
+                continue;
+            }
+            let (name, expression) = declaration.split_once(':').unwrap();
+            let value = expression.split_once(';').unwrap().0;
+            let value = value.split_whitespace().collect::<String>();
+            let bit = if value == "Self=Self(1)" {
+                0
+            } else {
+                value
+                    .strip_prefix("Self=Self(1<<")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .and_then(|number| number.parse::<u32>().ok())
+                    .unwrap_or_else(|| panic!("expected a single bit for PassSet::{name}"))
+            };
+            if let Some(first) = seen.insert(bit, name) {
+                panic!("PassSet bit {bit} is declared by both {first} and {name}");
+            }
+        }
+        assert!(seen.len() >= 68, "PassSet declarations were missed");
+    }
+
+    /// Bit 59 is the Linux `exit` layer over the ARM32 integer select
+    /// dispatcher. A graph selects it only when the analysis ended a path
+    /// at an `exit`, `exit_group` or `rt_sigreturn` system call, so every
+    /// other graph keeps the profile, the lift and the text below it.
+    #[test]
+    fn the_linux_exit_layer_is_bit_59_and_only_exit_graphs_select_it() {
+        let before = before_linux_exit();
+        let now = before_simd_conversions();
+        assert_eq!(now, with_linux_exit(before));
+        assert_eq!(now.id, before.id | LINUX_EXIT_PROFILE_OFFSET);
+        assert_eq!(LINUX_EXIT_PROFILE_OFFSET, 1 << 59);
+        assert_eq!(now.passes, before.passes.union(PassSet::LINUX_EXIT));
+        assert_eq!(without_linux_exit(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert_eq!(profile(before.id), Some(before));
+        assert!(!before.has_linux_exit() && now.has_linux_exit());
+
+        let exit = crate::ir::linux_exit_tests::graph(true);
+        let unmarked = crate::ir::linux_exit_tests::graph(false);
+        let selected = for_graph(now, &exit);
+        assert!(selected.has_linux_exit());
+        assert_eq!(without_linux_exit(selected), for_graph(before, &exit));
+        assert_eq!(for_graph(now, &unmarked), for_graph(before, &unmarked));
+        assert!(!for_graph(now, &unmarked).has_linux_exit());
+        let mut macho = exit.clone();
+        macho.format = "macho".to_owned();
+        assert!(!for_graph(now, &macho).has_linux_exit());
+    }
     use crate::decomp_store::SEMANTIC_PROFILE;
 
     /// The lazy offsets of the former `u32` id: every bit from 0x200000 to
@@ -3802,6 +5525,237 @@ mod tests {
         }
     }
 
+    /// The persisted form of an id through `id_serde`, as text and through
+    /// a `serde_json::Value` (every MCP reply), read back by `id_serde`.
+    fn id_json(id: ProfileId) -> String {
+        let text = serde_json::to_string(&id_serde::Json(id)).unwrap();
+        let value = serde_json::to_value(id_serde::Json(id)).unwrap();
+        assert_eq!(value.to_string(), text);
+        let read = |json: &str| {
+            id_serde::deserialize(&mut serde_json::Deserializer::from_str(json)).unwrap()
+        };
+        assert_eq!(read(&text), id);
+        assert_eq!(id_serde::deserialize(value).unwrap(), id);
+        text
+    }
+
+    #[test]
+    fn every_u64_id_keeps_its_profile_and_its_persisted_form() {
+        let mut ids: Vec<ProfileId> = LEGACY.iter().map(|row| row.id).collect();
+        let lazy_bits: Vec<ProfileId> = (0..64)
+            .map(|bit| 1 << bit)
+            .filter(|bit| LAZY_OFFSETS & bit != 0)
+            .collect();
+        assert!(lazy_bits.len() >= 40, "{}", lazy_bits.len());
+        // The newest profile below the first layer above bit 63.
+        let current_lazy = before_darwin_exit().id & LAZY_OFFSETS;
+        for base in 0..=0xfff {
+            for flags in 0..TWIN_COMBINATIONS as ProfileId {
+                let table = base + (flags << 12);
+                if twin_slot(table).is_none() {
+                    continue;
+                }
+                ids.push(table);
+                ids.push(table | (LAZY_OFFSETS & ProfileId::from(u64::MAX)));
+                ids.push(table | current_lazy);
+                ids.push(table | ARM64E_X1_PROFILE_OFFSET);
+                ids.extend(lazy_bits.iter().map(|bit| table | bit));
+            }
+        }
+        assert!(ids.len() > 100_000, "{}", ids.len());
+        let mut top_bit = 0;
+        for id in ids {
+            let narrow = u64::try_from(id).expect("every former id fits in 64 bits");
+            top_bit += usize::from(narrow >> 63 == 1);
+            let profile_ = profile(id).unwrap_or_else(|| panic!("{id:#x}"));
+            assert_eq!(profile_.id, id);
+            // The manifest, the sweep key, its digest, the HIR page and
+            // the cache name write the id as a `u64` wrote it.
+            assert_eq!(id_json(id), serde_json::to_string(&narrow).unwrap());
+            assert_eq!(format!("{id}"), format!("{narrow}"));
+            // Stripping the twin offsets reads only the low 12 bits.
+            let base = base_profile_id(id);
+            assert!(base <= 0xfff, "{id:#x}");
+        }
+        assert!(top_bit > 0);
+    }
+
+    /// An id with a bit above 63 is written as a string of its digits, so
+    /// it fits a `serde_json::Value`; a reader of `u64` ids refuses it; an
+    /// id no layer has claimed yet names no profile; and only the one form
+    /// of each id is read.
+    #[test]
+    fn ids_above_64_bits_have_one_string_form_that_u64_readers_refuse() {
+        let wide = current().id;
+        assert_eq!(before_x64_call_evidence().id >> 64, 4095);
+        assert_eq!(wide >> 64, 8191);
+        assert_eq!(id_json(wide), format!("\"{wide}\""));
+        assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
+        assert_eq!(id_json(ProfileId::from(u64::MAX)), u64::MAX.to_string());
+        assert_eq!(id_json(1 << 64), "\"18446744073709551616\"");
+        assert!(serde_json::from_str::<u64>(&id_json(wide)).is_err());
+        let read = |json: &str| {
+            id_serde::deserialize(&mut serde_json::Deserializer::from_str(json)).map_err(|_| ())
+        };
+        for refused in [
+            // A narrow id as a string, a wide id as a number.
+            "\"36\"",
+            "\"18446744073709551615\"",
+            "18446744073709551616",
+            // Not canonical digits.
+            "\"018446744073709551616\"",
+            "\"+18446744073709551616\"",
+            "\" 18446744073709551616\"",
+            "\"\"",
+            "\"340282366920938463463374607431768211456\"",
+            "-1",
+            "36.0",
+            "null",
+        ] {
+            assert_eq!(read(refused), Err(()), "{refused}");
+        }
+        assert_eq!(read("36"), Ok(36));
+        assert_eq!(read(&id_json(wide)), Ok(wide));
+        // Bit 64 is the Darwin `exit` layer, bit 65 the TCHANGE layer, bit
+        // 66 the floating-point slice layer, bit 67 the layer of X1 reads
+        // past a caller's branches, bit 68 the layer of calls through
+        // rebased slots, bit 69 the A64 gaps layer, bit 70 the layer of
+        // tail jumps through loaded pointers, bit 71 the landing pad layer,
+        // bit 72 the layer of callers' later calls and overwrites of X1,
+        // bit 73 the guarded clamp layer and bit 74 the SIMD conversion
+        // layer. Bit 75 covers full stack stores and bit 76 adds x86-64
+        // call evidence. Bit 77 remains free.
+        assert_eq!(profile(wide), Some(current()));
+        assert_eq!(profile(wide | 1 << 77), None);
+        assert_eq!(profile(1 << 77 | NATIVE_HIR_PROFILE), None);
+    }
+
+    /// Bit 64, the first above the former `u64` id, is the Darwin `exit`
+    /// layer over the arm64e.x1 dispatcher. A graph selects it only when
+    /// the analysis ended a path at an `exit` call, so every other graph
+    /// keeps the profile, the lift and the text below it.
+    #[test]
+    fn the_darwin_exit_layer_is_bit_64_and_only_exit_graphs_select_it() {
+        let before = before_darwin_exit();
+        let now = before_tindex_changes();
+        assert_eq!(now, with_darwin_exit(before));
+        assert_eq!(now.id, before.id | DARWIN_EXIT_PROFILE_OFFSET);
+        assert_eq!(DARWIN_EXIT_PROFILE_OFFSET, 1 << 64);
+        assert_eq!(now.passes, before.passes.union(PassSet::DARWIN_EXIT));
+        assert_eq!(without_darwin_exit(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert!(u64::try_from(before.id).is_ok() && u64::try_from(now.id).is_err());
+
+        let exit = crate::ir::darwin_exit_tests::graph(true);
+        let unmarked = crate::ir::darwin_exit_tests::graph(false);
+        let selected = for_graph(now, &exit);
+        assert!(selected.has_darwin_exit());
+        assert_eq!(without_darwin_exit(selected), for_graph(before, &exit));
+        assert_eq!(for_graph(now, &unmarked), for_graph(before, &unmarked));
+        assert!(!for_graph(now, &unmarked).has_darwin_exit());
+        let mut elf = exit.clone();
+        elf.format = "elf".to_owned();
+        assert!(!for_graph(now, &elf).has_darwin_exit());
+        // The TCHANGE layer above it selects neither graph.
+        assert_eq!(for_graph(current(), &exit), selected);
+        assert_eq!(
+            for_graph(current(), &unmarked),
+            for_graph(before, &unmarked)
+        );
+    }
+
+    /// Bit 65 is the TCHANGE layer over the Darwin `exit` layer. A graph
+    /// selects it only when the analysis continued after a TCHANGEF or
+    /// TCHANGEB, so every other graph keeps the profile, the lift and the
+    /// text below it; the selected lift reads and writes TIndex where the
+    /// one below is opaque.
+    #[test]
+    fn the_tindex_changes_layer_is_bit_65_and_only_graphs_that_continue_select_it() {
+        let before = before_tindex_changes();
+        let now = before_float_slices();
+        assert_eq!(now, with_tindex_changes(before));
+        assert_eq!(now.id, before.id | TINDEX_CHANGES_PROFILE_OFFSET);
+        assert_eq!(TINDEX_CHANGES_PROFILE_OFFSET, 1 << 65);
+        assert_eq!(now.passes, before.passes.union(PassSet::TINDEX_CHANGES));
+        assert_eq!(without_tindex_changes(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        assert!(!before.has_tindex_changes() && now.has_tindex_changes());
+
+        let continued = crate::ir::tindex_changes_tests::graph("next", "macho");
+        let ended = crate::ir::tindex_changes_tests::graph("opaque", "macho");
+        let selected = for_graph(now, &continued);
+        assert!(selected.has_tindex_changes());
+        assert_eq!(
+            without_tindex_changes(selected),
+            for_graph(before, &continued)
+        );
+        assert_eq!(for_graph(now, &ended), for_graph(before, &ended));
+        assert!(!for_graph(now, &ended).has_tindex_changes());
+        let elf = crate::ir::tindex_changes_tests::graph("next", "elf");
+        assert!(!for_graph(now, &elf).has_tindex_changes());
+
+        let status = |profile: &SemanticProfile, graph| {
+            crate::ir::lift_function_for_profile(graph, profile).blocks[0].instructions[1].status
+        };
+        assert_eq!(status(selected, &continued), crate::ir::LiftStatus::Exact);
+        assert_eq!(
+            status(for_graph(before, &continued), &continued),
+            crate::ir::LiftStatus::Opaque
+        );
+        assert_eq!(status(now, &ended), crate::ir::LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn x1_selection_matches_individual_layers_in_every_combination() {
+        let base = with_offsets(current(), 0, X1_LAYERS);
+        let callees = crate::decompile::calls::NoCallees;
+        // mov x1, #7, a floating conditional compare, and nop.
+        for word in [0xd280_00e1, 0x1e62_7408, 0xd503_201f] {
+            let graph = crate::ir::arm64e_x1_tests::graph(word, 0x1000, "next");
+            for flags in 0..8 {
+                let apply = |mut row| {
+                    if flags & 1 != 0 {
+                        row = with_x1_past_branches_for_graph(row, &graph);
+                    }
+                    if flags & 2 != 0 {
+                        row = with_a64_gaps_for_graph(row, &graph);
+                    }
+                    if flags & 4 != 0 {
+                        row = with_call_reads_for_graph(row, &graph);
+                    }
+                    row
+                };
+                let mut requested = base;
+                if flags & 1 != 0 {
+                    requested = with_x1_past_branches(requested);
+                }
+                if flags & 2 != 0 {
+                    requested = with_a64_gaps(requested);
+                }
+                if flags & 4 != 0 {
+                    requested = with_call_reads(requested);
+                }
+                assert_eq!(for_graph(requested, &graph), apply(for_graph(base, &graph)));
+                assert_eq!(
+                    for_graph_with_callees(requested, &graph, &callees),
+                    apply(for_graph_with_callees(base, &graph, &callees))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_twin_slot_matches_the_eager_table() {
+        for combination in 0..TWIN_COMBINATIONS {
+            let rows = twins(combination);
+            assert!(std::ptr::eq(rows, twins(combination)));
+            for (index, row) in rows.iter().enumerate() {
+                let flags = (combination as ProfileId) << 12;
+                assert_eq!(*row, twin_row(twin_base(index), flags));
+            }
+        }
+    }
+
     #[test]
     fn a_layer_above_32_bits_is_a_twin_like_the_layers_below() {
         // The callee-types layer is the first above the former `u32` id.
@@ -3817,8 +5771,48 @@ mod tests {
             ))))
         );
         assert_eq!(
-            super::current(),
+            before_explicit_operands(),
             with_loads_read_once(with_mba_carry_add(before_mba_carry_add()))
+        );
+        assert_eq!(
+            before_called_starts(),
+            with_explicit_operands(before_explicit_operands())
+        );
+        assert_eq!(
+            before_entry_spill_types(),
+            with_called_starts(before_called_starts())
+        );
+        assert_eq!(
+            before_source_expressions(),
+            with_entry_spill_types(before_entry_spill_types())
+        );
+        assert_eq!(
+            before_unwind_parts(),
+            with_source_expressions(before_source_expressions())
+        );
+        assert_eq!(
+            before_call_boundaries(),
+            with_unwind_parts(before_unwind_parts())
+        );
+        assert_eq!(
+            before_current_signature_reads(),
+            with_call_boundaries(before_call_boundaries())
+        );
+        assert_eq!(
+            before_floats_and_saves(),
+            with_current_signature_reads(before_current_signature_reads())
+        );
+        assert_eq!(
+            before_source_conditions(),
+            with_floats_and_saves(before_floats_and_saves())
+        );
+        assert_eq!(
+            before_same_callee_answers(),
+            with_source_conditions(before_source_conditions())
+        );
+        assert_eq!(
+            before_arm32_tail_entries(),
+            with_same_callee_answers(before_same_callee_answers())
         );
         assert_eq!(probe.id, current.id | CALLEE_TYPES_PROFILE_OFFSET);
         assert!(probe.id > ProfileId::from(u32::MAX));
@@ -3853,9 +5847,19 @@ mod tests {
         let text = serde_json::to_string(&probe.id).unwrap();
         assert_eq!(text, (current.id + (1 << 32)).to_string());
         assert_eq!(profile(serde_json::from_str(&text).unwrap()), Some(probe));
-        // Bits above the layers that exist are not a profile.
-        assert_eq!(profile(current.id | (1 << 46)), None);
-        assert_eq!(profile(super::current().id | (1 << 46)), None);
+        // Bit 63, the last bit of the id, is the arm64e.x1 layer.
+        assert_eq!(
+            profile(current.id | ARM64E_X1_PROFILE_OFFSET),
+            Some(with_arm64e_x1(current))
+        );
+        assert!(super::current().has_arm64e_x1());
+        // A bit of the id that is no layer is not a profile.
+        for bit in 32..64 {
+            if TWIN_OFFSETS & (1 << bit) == 0 {
+                assert_eq!(profile(current.id | (1 << bit)), None, "bit {bit}");
+                assert_eq!(profile(super::current().id | (1 << bit)), None);
+            }
+        }
         assert_eq!(profile(1 << 32), None);
         assert_eq!(profile(1 << 33), None);
         assert_eq!(profile(1 << 34), None);
@@ -3870,6 +5874,53 @@ mod tests {
         assert_eq!(profile(1 << 43), None);
         assert_eq!(profile(1 << 44), None);
         assert_eq!(profile(1 << 45), None);
+        assert_eq!(profile(1 << 46), None);
+        assert_eq!(profile(1 << 47), None);
+        assert_eq!(profile(1 << 48), None);
+        assert_eq!(profile(1 << 49), None);
+        assert_eq!(profile(1 << 50), None);
+        assert_eq!(profile(1 << 51), None);
+        assert_eq!(profile(1 << 52), None);
+        assert_eq!(profile(1 << 53), None);
+        assert_eq!(profile(1 << 55), None);
+        assert_eq!(profile(1 << 54), None);
+        assert_eq!(profile(1 << 56), None);
+        assert_eq!(profile(1 << 57), None);
+    }
+
+    #[test]
+    fn the_arm64e_x1_layer_is_bit_63_over_the_newest_dispatcher() {
+        let before = before_arm64e_x1();
+        let now = before_darwin_exit();
+        assert_eq!(now, with_arm64e_x1(before));
+        assert_eq!(now.id, before.id | ARM64E_X1_PROFILE_OFFSET);
+        assert_eq!(now.passes, before.passes.union(PassSet::ARM64E_X1));
+        assert_eq!(
+            (now.ir_schema, now.ssa_schema, now.decompilation_schema),
+            (
+                before.ir_schema,
+                before.ssa_schema,
+                before.decompilation_schema
+            )
+        );
+        assert_eq!(without_arm64e_x1(now), before);
+        assert_eq!(profile(now.id), Some(now));
+        // It is the last bit of the former `u64` id.
+        assert_eq!(ARM64E_X1_PROFILE_OFFSET, 1 << 63);
+        assert_eq!(u64::try_from(now.id).map(|id| id.leading_zeros()), Ok(0));
+        // A graph selects it only for a word the lift without it leaves
+        // opaque: smax x10, x9, x10 does, add x0, x1, x8 does not.
+        let x1 = crate::ir::arm64e_x1_tests::graph(0x9aca_612a, 0x1000, "next");
+        let plain = crate::ir::arm64e_x1_tests::graph(0x8b08_0020, 0x1000, "next");
+        let selected = for_graph(now, &x1);
+        assert!(selected.has_arm64e_x1());
+        assert_eq!(without_arm64e_x1(selected), for_graph(before, &x1));
+        assert_eq!(for_graph(now, &plain), for_graph(before, &plain));
+        assert!(!for_graph(now, &plain).has_arm64e_x1());
+        assert_eq!(with_arm64e_x1_for_graph(before, &plain), before);
+        let mut elf = x1.clone();
+        elf.format = "elf".to_owned();
+        assert!(!for_graph(now, &elf).has_arm64e_x1());
     }
 
     #[test]
@@ -3949,12 +6000,52 @@ mod tests {
             ))))
         );
         assert_eq!(
-            current(),
+            before_explicit_operands(),
             with_loads_read_once(with_mba_carry_add(with_unoptimized_switches(
                 with_source_returns(with_source_structure(with_valid_c(with_pair_results(
                     with_mba_add(with_use_types(now))
                 ))))
             )))
+        );
+        assert_eq!(
+            before_called_starts(),
+            with_explicit_operands(before_explicit_operands())
+        );
+        assert_eq!(
+            before_entry_spill_types(),
+            with_called_starts(before_called_starts())
+        );
+        assert_eq!(
+            before_source_expressions(),
+            with_entry_spill_types(before_entry_spill_types())
+        );
+        assert_eq!(
+            before_unwind_parts(),
+            with_source_expressions(before_source_expressions())
+        );
+        assert_eq!(
+            before_call_boundaries(),
+            with_unwind_parts(before_unwind_parts())
+        );
+        assert_eq!(
+            before_current_signature_reads(),
+            with_call_boundaries(before_call_boundaries())
+        );
+        assert_eq!(
+            before_floats_and_saves(),
+            with_current_signature_reads(before_current_signature_reads())
+        );
+        assert_eq!(
+            before_source_conditions(),
+            with_floats_and_saves(before_floats_and_saves())
+        );
+        assert_eq!(
+            before_same_callee_answers(),
+            with_source_conditions(before_source_conditions())
+        );
+        assert_eq!(
+            before_arm32_tail_entries(),
+            with_same_callee_answers(before_same_callee_answers())
         );
         assert_eq!(now.id, before.id | RETURN_TYPES_PROFILE_OFFSET);
         assert_eq!(before.id, 0xf_ffff_b055);
@@ -4051,7 +6142,7 @@ mod tests {
             seen += 1;
             let row = legacy_for_ir(ir_schema);
             assert_eq!(row.ir_schema, ir_schema);
-            assert_eq!(row.id, u64::from(ir_schema) + 3);
+            assert_eq!(row.id, ProfileId::from(ir_schema) + 3);
             assert_eq!(row.id, semantic_profile_for_ir(ir_schema));
             assert_eq!(row.ssa_schema, 8);
             assert_eq!(row.decompilation_schema, 10);
@@ -4217,7 +6308,37 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            LOADS_READ_ONCE_PROFILE_OFFSET
+            X64_CALL_EVIDENCE_PROFILE_OFFSET
+                + STACK_STORE_COVERAGE_PROFILE_OFFSET
+                + SIMD_CONVERSIONS_PROFILE_OFFSET
+                + LINUX_EXIT_PROFILE_OFFSET
+                + ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET
+                + GUARDED_CLAMPS_PROFILE_OFFSET
+                + CALL_READS_PROFILE_OFFSET
+                + LANDING_PADS_PROFILE_OFFSET
+                + TAIL_POINTERS_PROFILE_OFFSET
+                + A64_GAPS_PROFILE_OFFSET
+                + SLOT_CALLS_PROFILE_OFFSET
+                + X1_PAST_BRANCHES_PROFILE_OFFSET
+                + FLOAT_SLICES_PROFILE_OFFSET
+                + TINDEX_CHANGES_PROFILE_OFFSET
+                + DARWIN_EXIT_PROFILE_OFFSET
+                + ARM64E_X1_PROFILE_OFFSET
+                + ARM_PREDICATED_SELECTS_PROFILE_OFFSET
+                + LEAVEW_PROFILE_OFFSET
+                + ARM_SHARED_VOID_EXIT_PROFILE_OFFSET
+                + ARM32_TAIL_ENTRIES_PROFILE_OFFSET
+                + SAME_CALLEE_ANSWERS_PROFILE_OFFSET
+                + SOURCE_CONDITIONS_PROFILE_OFFSET
+                + FLOATS_AND_SAVES_PROFILE_OFFSET
+                + CURRENT_SIGNATURE_READS_PROFILE_OFFSET
+                + CALL_BOUNDARIES_PROFILE_OFFSET
+                + UNWIND_PARTS_PROFILE_OFFSET
+                + SOURCE_EXPRESSIONS_PROFILE_OFFSET
+                + ENTRY_SPILL_TYPES_PROFILE_OFFSET
+                + CALLED_STARTS_PROFILE_OFFSET
+                + EXPLICIT_OPERANDS_PROFILE_OFFSET
+                + LOADS_READ_ONCE_PROFILE_OFFSET
                 + MBA_CARRY_ADD_PROFILE_OFFSET
                 + UNOPTIMIZED_SWITCHES_PROFILE_OFFSET
                 + SOURCE_RETURNS_PROFILE_OFFSET
@@ -4262,7 +6383,7 @@ mod tests {
         for base in NATIVE
             .iter()
             .chain(std::iter::once(x86_vex_extract()))
-            .chain(TWINS[1][..NATIVE.len() + 1].iter())
+            .chain(twins(1)[..NATIVE.len() + 1].iter())
         {
             let twin = with_readable(base);
             assert!(twin.is_readable());
@@ -4703,11 +6824,80 @@ mod tests {
             assert_eq!(carry, with_mba_carry_add(switches));
             assert!(carry.has_mba_carry_add() && !switches.has_mba_carry_add());
             assert_eq!(profile(carry.id), Some(carry));
-            // And today's: the loads-read-once twin of that.
-            let now = for_graph(current(), &graph);
-            assert_eq!(now, with_loads_read_once(carry));
-            assert!(now.has_loads_read_once() && !carry.has_loads_read_once());
+            // The loads-read-once twin of that.
+            let read_once = for_graph(before_explicit_operands(), &graph);
+            assert_eq!(read_once, with_loads_read_once(carry));
+            assert!(read_once.has_loads_read_once() && !carry.has_loads_read_once());
+            assert_eq!(profile(read_once.id), Some(read_once));
+            // The explicit-operands twin of that.
+            let operands = for_graph(before_called_starts(), &graph);
+            assert_eq!(operands, with_explicit_operands(read_once));
+            assert!(operands.has_explicit_operands() && !read_once.has_explicit_operands());
+            assert_eq!(profile(operands.id), Some(operands));
+            // The called-starts twin of that.
+            let called = for_graph(before_entry_spill_types(), &graph);
+            assert_eq!(called, with_called_starts(operands));
+            assert!(called.has_called_starts() && !operands.has_called_starts());
+            assert_eq!(profile(called.id), Some(called));
+            // The entry-spill-types twin of that.
+            let spills = for_graph(before_source_expressions(), &graph);
+            assert_eq!(spills, with_entry_spill_types(called));
+            assert!(spills.has_entry_spill_types() && !called.has_entry_spill_types());
+            assert_eq!(profile(spills.id), Some(spills));
+            // The source-expressions twin of that.
+            let expressions = for_graph(before_unwind_parts(), &graph);
+            assert_eq!(expressions, with_source_expressions(spills));
+            assert!(expressions.has_source_expressions() && !spills.has_source_expressions());
+            assert_eq!(profile(expressions.id), Some(expressions));
+            // The unwind-parts twin of that.
+            let unwind = for_graph(before_call_boundaries(), &graph);
+            assert_eq!(unwind, with_unwind_parts(expressions));
+            assert!(unwind.has_unwind_parts() && !expressions.has_unwind_parts());
+            assert_eq!(profile(unwind.id), Some(unwind));
+            // The call-boundaries twin of that.
+            let boundaries = for_graph(before_current_signature_reads(), &graph);
+            assert_eq!(boundaries, with_call_boundaries(unwind));
+            assert!(boundaries.has_call_boundaries() && !unwind.has_call_boundaries());
+            assert_eq!(profile(boundaries.id), Some(boundaries));
+            // The current-signature-reads twin of that.
+            let reads = for_graph(before_floats_and_saves(), &graph);
+            assert_eq!(reads, with_current_signature_reads(boundaries));
+            assert!(
+                reads.has_current_signature_reads() && !boundaries.has_current_signature_reads()
+            );
+            assert_eq!(profile(reads.id), Some(reads));
+            // The floats-and-saves twin of that.
+            let floats = for_graph(before_source_conditions(), &graph);
+            assert_eq!(floats, with_floats_and_saves(reads));
+            assert!(floats.has_floats_and_saves() && !reads.has_floats_and_saves());
+            assert_eq!(profile(floats.id), Some(floats));
+            // The source-conditions twin of that.
+            let conditions = for_graph(before_same_callee_answers(), &graph);
+            assert_eq!(conditions, with_source_conditions(floats));
+            assert!(conditions.has_source_conditions() && !floats.has_source_conditions());
+            assert_eq!(profile(conditions.id), Some(conditions));
+            let same = for_graph(before_arm32_tail_entries(), &graph);
+            assert_eq!(same, with_same_callee_answers(conditions));
+            assert!(same.has_same_callee_answers() && !conditions.has_same_callee_answers());
+            let now = for_graph(before_x64_call_evidence(), &graph);
+            let tail = with_arm32_tail_entries(same);
+            assert_eq!(for_graph(before_arm_shared_void_exit(), &graph), tail);
+            let shared = with_arm_shared_void_exit_for_graph(tail, &graph);
+            let predicated = with_arm_predicated_selects_for_graph(shared, &graph);
+            assert_eq!(
+                now,
+                with_arm_subtract_zero_selects_for_graph(predicated, &graph)
+            );
+            assert_eq!(
+                now.has_arm_subtract_zero_selects(),
+                predicated.has_arm_predicated_selects()
+            );
+            assert_eq!(now.has_arm_shared_void_exit(), is_arm32_graph(&graph));
+            assert!(now.has_arm32_tail_entries() && !same.has_arm32_tail_entries());
             assert_eq!(profile(now.id), Some(now));
+            let latest = for_graph(current(), &graph);
+            assert_eq!(latest, with_x64_call_evidence_for_graph(now, &graph));
+            assert_eq!(latest.has_x64_call_evidence(), architecture == "x86_64");
         }
         // Legacy rows have no twin; an unknown id stays unknown.
         assert_eq!(with_constant_literals(legacy_for_ir(32)), legacy_for_ir(32));
@@ -4717,8 +6907,7 @@ mod tests {
     /// The lazy twins (Objective-C messages, constant literals, ...) each
     /// have their own id bit above the table's, compose in any order, keep
     /// every table row's id and bytes when absent, and are found by id.
-    #[test]
-    fn lazy_twin_offsets_are_distinct_and_compose_over_every_table_row() {
+    fn lazy_twin_combinations() -> Vec<ProfileId> {
         let offsets = [
             OBJC_MESSAGES_PROFILE_OFFSET,
             CONSTANT_LITERALS_PROFILE_OFFSET,
@@ -4746,6 +6935,37 @@ mod tests {
             UNOPTIMIZED_SWITCHES_PROFILE_OFFSET,
             MBA_CARRY_ADD_PROFILE_OFFSET,
             LOADS_READ_ONCE_PROFILE_OFFSET,
+            EXPLICIT_OPERANDS_PROFILE_OFFSET,
+            CALLED_STARTS_PROFILE_OFFSET,
+            ENTRY_SPILL_TYPES_PROFILE_OFFSET,
+            SOURCE_EXPRESSIONS_PROFILE_OFFSET,
+            UNWIND_PARTS_PROFILE_OFFSET,
+            CALL_BOUNDARIES_PROFILE_OFFSET,
+            CURRENT_SIGNATURE_READS_PROFILE_OFFSET,
+            FLOATS_AND_SAVES_PROFILE_OFFSET,
+            SOURCE_CONDITIONS_PROFILE_OFFSET,
+            SAME_CALLEE_ANSWERS_PROFILE_OFFSET,
+            ARM32_TAIL_ENTRIES_PROFILE_OFFSET,
+            ARM_SHARED_VOID_EXIT_PROFILE_OFFSET,
+            ARM_PREDICATED_SELECTS_PROFILE_OFFSET,
+            ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET,
+            LEAVEW_PROFILE_OFFSET,
+            ARM64E_X1_PROFILE_OFFSET,
+            // The first layer above the former 64-bit id.
+            DARWIN_EXIT_PROFILE_OFFSET,
+            TINDEX_CHANGES_PROFILE_OFFSET,
+            FLOAT_SLICES_PROFILE_OFFSET,
+            X1_PAST_BRANCHES_PROFILE_OFFSET,
+            SLOT_CALLS_PROFILE_OFFSET,
+            A64_GAPS_PROFILE_OFFSET,
+            TAIL_POINTERS_PROFILE_OFFSET,
+            LANDING_PADS_PROFILE_OFFSET,
+            CALL_READS_PROFILE_OFFSET,
+            GUARDED_CLAMPS_PROFILE_OFFSET,
+            LINUX_EXIT_PROFILE_OFFSET,
+            SIMD_CONVERSIONS_PROFILE_OFFSET,
+            STACK_STORE_COVERAGE_PROFILE_OFFSET,
+            X64_CALL_EVIDENCE_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -4759,7 +6979,9 @@ mod tests {
         // none, all and each one of the layers from bit 32 to 43, and every
         // combination of those layers with none, all and each one of the
         // offsets below; then each combination of the layers from bit 44 up
-        // (XOR-and-carry addition, loads read once) over none, all and each
+        // (XOR-and-carry addition, loads read once, explicit operands,
+        // called starts, entry spill types, source expressions) over none,
+        // all and each
         // one of the offsets below with none, all and each one of the layers
         // from bit 32 to 43. Every combination of all of them (2^25 per
         // row, each twin made and kept for the life of the process) no
@@ -4767,8 +6989,36 @@ mod tests {
         // layers from bit 32 up double with each layer, so the layers from
         // bit 44 up take the fixed combinations only.
         let low = LAZY_OFFSETS & 0xffff_ffff;
-        let newest = MBA_CARRY_ADD_PROFILE_OFFSET | LOADS_READ_ONCE_PROFILE_OFFSET;
-        let high = LAZY_OFFSETS & !0xffff_ffff & !newest;
+        let newest = MBA_CARRY_ADD_PROFILE_OFFSET
+            | LOADS_READ_ONCE_PROFILE_OFFSET
+            | EXPLICIT_OPERANDS_PROFILE_OFFSET
+            | CALLED_STARTS_PROFILE_OFFSET
+            | ENTRY_SPILL_TYPES_PROFILE_OFFSET
+            | SOURCE_EXPRESSIONS_PROFILE_OFFSET
+            | UNWIND_PARTS_PROFILE_OFFSET
+            | CALL_BOUNDARIES_PROFILE_OFFSET
+            | CURRENT_SIGNATURE_READS_PROFILE_OFFSET
+            | FLOATS_AND_SAVES_PROFILE_OFFSET
+            | SOURCE_CONDITIONS_PROFILE_OFFSET
+            | SAME_CALLEE_ANSWERS_PROFILE_OFFSET;
+        let special = ARM32_TAIL_ENTRIES_PROFILE_OFFSET
+            | ARM_SHARED_VOID_EXIT_PROFILE_OFFSET
+            | ARM_PREDICATED_SELECTS_PROFILE_OFFSET
+            | ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET
+            | LINUX_EXIT_PROFILE_OFFSET
+            | LEAVEW_PROFILE_OFFSET
+            | ARM64E_X1_PROFILE_OFFSET
+            | DARWIN_EXIT_PROFILE_OFFSET
+            | TINDEX_CHANGES_PROFILE_OFFSET
+            // From the caller call-read layer on, each layer joins the
+            // special ones, whose subsets take three combinations each,
+            // rather than doubling the subsets of the high layers.
+            | CALL_READS_PROFILE_OFFSET
+            | GUARDED_CLAMPS_PROFILE_OFFSET
+            | SIMD_CONVERSIONS_PROFILE_OFFSET
+            | STACK_STORE_COVERAGE_PROFILE_OFFSET
+            | X64_CALL_EVIDENCE_PROFILE_OFFSET;
+        let high = LAZY_OFFSETS & !special & !0xffff_ffff & !newest;
         let subsets = |mask: ProfileId| {
             let mut all = Vec::new();
             let mut subset = mask;
@@ -4782,7 +7032,7 @@ mod tests {
         };
         let fixed = |mask: ProfileId| {
             [0, mask].into_iter().chain(
-                (0..64)
+                (0..ProfileId::BITS)
                     .map(|bit| 1 << bit)
                     .filter(move |bit| mask & bit != 0),
             )
@@ -4797,15 +7047,34 @@ mod tests {
                 combinations.extend(fixed(high).map(|above| below | above | top));
             }
         }
+        for layers in subsets(special) {
+            combinations.extend([layers, layers | low, layers | newest]);
+        }
+        combinations.push(LAZY_OFFSETS);
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
         combinations.dedup();
         assert!(combinations.contains(&LAZY_OFFSETS));
-        for row in TWINS[0].iter().chain(TWINS[TWIN_COMBINATIONS - 1].iter()) {
-            if twin_slot(row.id) != Some(row) {
-                continue;
-            }
-            for &lazy in &combinations {
+        for offset in offsets {
+            assert!(combinations.binary_search(&offset).is_ok());
+        }
+        combinations
+    }
+
+    fn lazy_twin_rows() -> impl Iterator<Item = &'static SemanticProfile> {
+        BASE_ROWS
+            .iter()
+            .chain(twins(TWIN_COMBINATIONS - 1).iter())
+            .filter(|&row| twin_slot(row.id) == Some(row))
+    }
+
+    fn check_lazy_twin_rows(
+        rows: &[&'static SemanticProfile],
+        combinations: &[ProfileId],
+    ) -> usize {
+        let mut checked = 0;
+        for &row in rows {
+            for &lazy in combinations {
                 let twin = profile(row.id | lazy).expect("lazy twin");
                 assert_eq!(twin.id, row.id | lazy);
                 assert_eq!(base_profile_id(twin.id), base_profile_id(row.id));
@@ -4930,12 +7199,190 @@ mod tests {
                     twin.passes.contains(PassSet::LOADS_READ_ONCE),
                     lazy & LOADS_READ_ONCE_PROFILE_OFFSET != 0
                 );
+                assert_eq!(
+                    twin.has_explicit_operands(),
+                    lazy & EXPLICIT_OPERANDS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::EXPLICIT_OPERANDS),
+                    lazy & EXPLICIT_OPERANDS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_called_starts(),
+                    lazy & CALLED_STARTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::CALLED_STARTS),
+                    lazy & CALLED_STARTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_entry_spill_types(),
+                    lazy & ENTRY_SPILL_TYPES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::ENTRY_SPILL_TYPES),
+                    lazy & ENTRY_SPILL_TYPES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_source_expressions(),
+                    lazy & SOURCE_EXPRESSIONS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::SOURCE_EXPRESSIONS),
+                    lazy & SOURCE_EXPRESSIONS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_unwind_parts(),
+                    lazy & UNWIND_PARTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::UNWIND_PARTS),
+                    lazy & UNWIND_PARTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_call_boundaries(),
+                    lazy & CALL_BOUNDARIES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::CALL_BOUNDARIES),
+                    lazy & CALL_BOUNDARIES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_current_signature_reads(),
+                    lazy & CURRENT_SIGNATURE_READS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::CURRENT_SIGNATURE_READS),
+                    lazy & CURRENT_SIGNATURE_READS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_floats_and_saves(),
+                    lazy & FLOATS_AND_SAVES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::FLOATS_AND_SAVES),
+                    lazy & FLOATS_AND_SAVES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_source_conditions(),
+                    lazy & SOURCE_CONDITIONS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::SOURCE_CONDITIONS),
+                    lazy & SOURCE_CONDITIONS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_same_callee_answers(),
+                    lazy & SAME_CALLEE_ANSWERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::SAME_CALLEE_ANSWERS),
+                    lazy & SAME_CALLEE_ANSWERS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_arm32_tail_entries(),
+                    lazy & ARM32_TAIL_ENTRIES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_arm_shared_void_exit(),
+                    lazy & ARM_SHARED_VOID_EXIT_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_arm_predicated_selects(),
+                    lazy & ARM_PREDICATED_SELECTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_arm_subtract_zero_selects(),
+                    lazy & ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(twin.has_leavew(), lazy & LEAVEW_PROFILE_OFFSET != 0);
+                assert_eq!(twin.has_arm64e_x1(), lazy & ARM64E_X1_PROFILE_OFFSET != 0);
+                assert_eq!(
+                    twin.has_darwin_exit(),
+                    lazy & DARWIN_EXIT_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_tindex_changes(),
+                    lazy & TINDEX_CHANGES_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_simd_conversions(),
+                    lazy & SIMD_CONVERSIONS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_stack_store_coverage(),
+                    lazy & STACK_STORE_COVERAGE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.passes.contains(PassSet::STACK_STORE_COVERAGE),
+                    lazy & STACK_STORE_COVERAGE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_x64_call_evidence(),
+                    lazy & X64_CALL_EVIDENCE_PROFILE_OFFSET != 0
+                );
+                assert_eq!(twin.has_linux_exit(), lazy & LINUX_EXIT_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
                 assert_eq!(with_offsets(row, lazy, 0), twin);
+                checked += 1;
             }
         }
-        // Fixed order in current(): loads read once over XOR-and-carry
-        // addition over unoptimized
+        checked
+    }
+
+    const TWIN_ROW_ENV: &str = "ZWORD_TEST_LAZY_TWIN_ROW";
+    const TWIN_ROW_TEST: &str = "decompile::profile::tests::lazy_twin_row_worker";
+
+    #[test]
+    fn lazy_twin_row_worker() {
+        // Ordinary test runs also check the fully composed profile for all
+        // rows. Only the exact child invocation reads the row selector.
+        if std::env::args_os().any(|arg| arg == TWIN_ROW_TEST)
+            && std::env::args_os().any(|arg| arg == "--exact")
+            && let Ok(value) = std::env::var(TWIN_ROW_ENV)
+        {
+            let id: ProfileId = value.parse().unwrap();
+            let row = lazy_twin_rows().find(|row| row.id == id).unwrap();
+            let checked = check_lazy_twin_rows(&[row], &lazy_twin_combinations());
+            println!("\nchecked row {id} against {checked} lazy profiles");
+        } else {
+            let rows: Vec<_> = lazy_twin_rows().collect();
+            assert!(!rows.is_empty());
+            assert_eq!(check_lazy_twin_rows(&rows, &[LAZY_OFFSETS]), rows.len());
+        }
+    }
+
+    #[test]
+    fn lazy_twin_offsets_are_distinct_and_compose_over_every_table_row() {
+        // profile() interns every twin for the process lifetime. A fresh
+        // child for each row bounds the number kept alive without sampling
+        // or skipping a single combination. The parent always drives all
+        // the rows, even if the environment already contains a selector.
+        let per_row = lazy_twin_combinations().len();
+        assert!(per_row > 0);
+        let executable = std::env::current_exe().unwrap();
+        let rows: Vec<_> = lazy_twin_rows().collect();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let output = std::process::Command::new(&executable)
+                .args(["--exact", TWIN_ROW_TEST, "--nocapture", "--test-threads=1"])
+                .env(TWIN_ROW_ENV, row.id.to_string())
+                .output()
+                .unwrap();
+            // A typo in the filter can yield a successful run of zero
+            // tests. Require an exact receipt for this row and count.
+            let expected = format!("checked row {} against {per_row} lazy profiles", row.id);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.lines().any(|line| line == expected),
+                "expected {expected}, got {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Fixed order in current(): source expressions over entry spill
+        // types over called starts over explicit operands over loads read
+        // once over XOR-and-carry addition over unoptimized
         // switches over source returns over source structure over valid C over pair results over mixed
         // Boolean-arithmetic over use types
         // over return types over names over cast types
@@ -4972,7 +7419,23 @@ mod tests {
                                 with_use_types(with_mba_add(with_pair_results(with_valid_c(
                                     with_source_structure(with_source_returns(
                                         with_unoptimized_switches(with_mba_carry_add(
-                                            with_loads_read_once(before_objc_messages())
+                                            with_loads_read_once(with_explicit_operands(
+                                                with_called_starts(with_entry_spill_types(
+                                                    with_source_expressions(with_unwind_parts(
+                                                        with_call_boundaries(
+                                                            with_current_signature_reads(
+                                                                with_source_conditions(
+                                                                    with_floats_and_saves(
+                                                                        with_same_callee_answers(
+                                                                            before_objc_messages(),
+                                                                        ),
+                                                                    )
+                                                                )
+                                                            ),
+                                                        ),
+                                                    )),
+                                                )),
+                                            ))
                                         ))
                                     ))
                                 ))))
@@ -4981,7 +7444,7 @@ mod tests {
                     )))
                 )))
             ))),
-            current()
+            before_arm32_tail_entries()
         );
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(before_readable_text().id, 0xff_b055);
@@ -5132,18 +7595,316 @@ mod tests {
         );
         // The loads-read-once layer (bit 45) over XOR-and-carry addition.
         assert_eq!(
-            current().id,
+            before_explicit_operands().id,
             before_loads_read_once().id | LOADS_READ_ONCE_PROFILE_OFFSET
         );
-        assert_eq!(current().id, 0x3fff_ffff_b055);
-        assert_eq!(profile(current().id), Some(current()));
+        assert_eq!(before_explicit_operands().id, 0x3fff_ffff_b055);
         assert_eq!(
-            current().passes,
+            profile(before_explicit_operands().id),
+            Some(before_explicit_operands())
+        );
+        assert_eq!(
+            before_explicit_operands().passes,
             before_loads_read_once()
                 .passes
                 .union(PassSet::LOADS_READ_ONCE)
         );
-        assert!(current().has_loads_read_once() && !before_loads_read_once().has_loads_read_once());
+        assert!(
+            before_explicit_operands().has_loads_read_once()
+                && !before_loads_read_once().has_loads_read_once()
+        );
+        // The explicit-operands layer (bit 46) over loads read once.
+        assert_eq!(
+            before_called_starts().id,
+            before_explicit_operands().id | EXPLICIT_OPERANDS_PROFILE_OFFSET
+        );
+        assert_eq!(before_called_starts().id, 0x7fff_ffff_b055);
+        assert_eq!(
+            profile(before_called_starts().id),
+            Some(before_called_starts())
+        );
+        assert_eq!(
+            before_called_starts().passes,
+            before_explicit_operands()
+                .passes
+                .union(PassSet::EXPLICIT_OPERANDS)
+        );
+        assert!(
+            before_called_starts().has_explicit_operands()
+                && !before_explicit_operands().has_explicit_operands()
+        );
+        // The called-starts layer (bit 47) over explicit operands.
+        assert_eq!(
+            before_entry_spill_types().id,
+            before_called_starts().id | CALLED_STARTS_PROFILE_OFFSET
+        );
+        assert_eq!(before_entry_spill_types().id, 0xffff_ffff_b055);
+        assert_eq!(
+            profile(before_entry_spill_types().id),
+            Some(before_entry_spill_types())
+        );
+        assert_eq!(
+            before_entry_spill_types().passes,
+            before_called_starts().passes.union(PassSet::CALLED_STARTS)
+        );
+        assert!(
+            before_entry_spill_types().has_called_starts()
+                && !before_called_starts().has_called_starts()
+        );
+        // The entry-spill-types layer (bit 48) over called starts.
+        assert_eq!(
+            before_source_expressions().id,
+            before_entry_spill_types().id | ENTRY_SPILL_TYPES_PROFILE_OFFSET
+        );
+        assert_eq!(before_source_expressions().id, 0x1_ffff_ffff_b055);
+        assert_eq!(
+            profile(before_source_expressions().id),
+            Some(before_source_expressions())
+        );
+        assert_eq!(
+            before_source_expressions().passes,
+            before_entry_spill_types()
+                .passes
+                .union(PassSet::ENTRY_SPILL_TYPES)
+        );
+        assert!(
+            before_source_expressions().has_entry_spill_types()
+                && !before_entry_spill_types().has_entry_spill_types()
+        );
+        // The source-expressions layer (bit 50) over entry spill types.
+        assert_eq!(
+            before_unwind_parts().id,
+            before_source_expressions().id | SOURCE_EXPRESSIONS_PROFILE_OFFSET
+        );
+        assert_eq!(before_unwind_parts().id, 0x5_ffff_ffff_b055);
+        assert_eq!(
+            profile(before_unwind_parts().id),
+            Some(before_unwind_parts())
+        );
+        assert_eq!(
+            before_unwind_parts().passes,
+            before_source_expressions()
+                .passes
+                .union(PassSet::SOURCE_EXPRESSIONS)
+        );
+        assert!(
+            before_unwind_parts().has_source_expressions()
+                && !before_source_expressions().has_source_expressions()
+        );
+        // The unwind-parts layer (bit 49) over source expressions,
+        // although its bit is lower.
+        assert_eq!(
+            before_call_boundaries().id,
+            before_unwind_parts().id | UNWIND_PARTS_PROFILE_OFFSET
+        );
+        assert_eq!(before_call_boundaries().id, 0x7_ffff_ffff_b055);
+        assert_eq!(
+            profile(before_call_boundaries().id),
+            Some(before_call_boundaries())
+        );
+        assert_eq!(
+            before_call_boundaries().passes,
+            before_unwind_parts().passes.union(PassSet::UNWIND_PARTS)
+        );
+        assert!(
+            before_call_boundaries().has_unwind_parts()
+                && !before_unwind_parts().has_unwind_parts()
+        );
+        // The call-boundaries layer (bit 52) over unwind parts.
+        assert_eq!(
+            before_current_signature_reads().id,
+            before_call_boundaries().id | CALL_BOUNDARIES_PROFILE_OFFSET
+        );
+        assert_eq!(before_current_signature_reads().id, 0x17_ffff_ffff_b055);
+        assert_eq!(
+            profile(before_current_signature_reads().id),
+            Some(before_current_signature_reads())
+        );
+        assert_eq!(
+            before_current_signature_reads().passes,
+            before_call_boundaries()
+                .passes
+                .union(PassSet::CALL_BOUNDARIES)
+        );
+        assert!(
+            before_current_signature_reads().has_call_boundaries()
+                && !before_call_boundaries().has_call_boundaries()
+        );
+        // The current-signature-reads layer (bit 51) over call boundaries,
+        // although its bit is lower.
+        let reads = before_floats_and_saves();
+        assert_eq!(
+            reads.id,
+            before_current_signature_reads().id | CURRENT_SIGNATURE_READS_PROFILE_OFFSET
+        );
+        assert_eq!(reads.id, 0x1f_ffff_ffff_b055);
+        assert_eq!(profile(reads.id), Some(reads));
+        assert_eq!(
+            reads.passes,
+            before_current_signature_reads()
+                .passes
+                .union(PassSet::CURRENT_SIGNATURE_READS)
+        );
+        assert!(
+            reads.has_current_signature_reads()
+                && !before_current_signature_reads().has_current_signature_reads()
+        );
+        // The floats-and-saves layer (bit 55) over current signature reads.
+        let floats = before_source_conditions();
+        assert_eq!(floats.id, reads.id | FLOATS_AND_SAVES_PROFILE_OFFSET);
+        assert_eq!(floats.id, 0x9f_ffff_ffff_b055);
+        assert_eq!(profile(floats.id), Some(floats));
+        assert_eq!(floats.passes, reads.passes.union(PassSet::FLOATS_AND_SAVES));
+        assert!(floats.has_floats_and_saves() && !reads.has_floats_and_saves());
+        // The source-conditions layer (bit 54; 53 is kept) over floats and
+        // saves, although its bit is lower.
+        let conditions = before_same_callee_answers();
+        assert_eq!(conditions.id, floats.id | SOURCE_CONDITIONS_PROFILE_OFFSET);
+        assert_eq!(conditions.id, 0xdf_ffff_ffff_b055);
+        assert_eq!(profile(conditions.id), Some(conditions));
+        assert_eq!(
+            conditions.passes,
+            floats.passes.union(PassSet::SOURCE_CONDITIONS)
+        );
+        assert!(conditions.has_source_conditions() && !floats.has_source_conditions());
+        // The same-answers layer (bit 56) over source conditions.
+        let same = before_arm32_tail_entries();
+        assert_eq!(same.id, conditions.id | SAME_CALLEE_ANSWERS_PROFILE_OFFSET);
+        assert_eq!(same.id, 0x1df_ffff_ffff_b055);
+        assert_eq!(profile(same.id), Some(same));
+        assert_eq!(
+            same.passes,
+            conditions.passes.union(PassSet::SAME_CALLEE_ANSWERS)
+        );
+        assert!(same.has_same_callee_answers() && !conditions.has_same_callee_answers());
+        let tail = before_arm_shared_void_exit();
+        assert_eq!(tail.id, same.id | ARM32_TAIL_ENTRIES_PROFILE_OFFSET);
+        assert_eq!(tail.id, 0x3df_ffff_ffff_b055);
+        assert_eq!(profile(tail.id), Some(tail));
+        assert!(tail.has_arm32_tail_entries() && !same.has_arm32_tail_entries());
+        let shared = before_leavew();
+        assert_eq!(shared.id, tail.id | ARM_SHARED_VOID_EXIT_PROFILE_OFFSET);
+        assert_eq!(shared.id, 0x7df_ffff_ffff_b055);
+        let leavew = before_arm_predicated_selects();
+        assert_eq!(leavew.id, shared.id | LEAVEW_PROFILE_OFFSET);
+        assert_eq!(leavew.id, 0x7ff_ffff_ffff_b055);
+        let selects = before_arm64e_x1();
+        assert_eq!(
+            selects.id,
+            leavew.id | ARM_PREDICATED_SELECTS_PROFILE_OFFSET
+        );
+        let x1 = before_darwin_exit();
+        assert_eq!(x1.id, selects.id | ARM64E_X1_PROFILE_OFFSET);
+        assert_eq!(x1.id, 0xa7ff_ffff_ffff_b055);
+        let exit = before_tindex_changes();
+        assert_eq!(exit.id, x1.id | DARWIN_EXIT_PROFILE_OFFSET);
+        assert_eq!(exit.id, 0x1_a7ff_ffff_ffff_b055);
+        let tindex = before_float_slices();
+        assert_eq!(tindex.id, exit.id | TINDEX_CHANGES_PROFILE_OFFSET);
+        assert_eq!(tindex.id, 0x3_a7ff_ffff_ffff_b055);
+        let slices = before_x1_past_branches();
+        assert_eq!(slices.id, tindex.id | FLOAT_SLICES_PROFILE_OFFSET);
+        assert_eq!(slices.id, 0x7_a7ff_ffff_ffff_b055);
+        let branches = before_slot_calls();
+        assert_eq!(branches.id, slices.id | X1_PAST_BRANCHES_PROFILE_OFFSET);
+        assert_eq!(branches.id, 0xf_a7ff_ffff_ffff_b055);
+        let slots = before_a64_gaps();
+        assert_eq!(slots.id, branches.id | SLOT_CALLS_PROFILE_OFFSET);
+        assert_eq!(slots.id, 0x1f_a7ff_ffff_ffff_b055);
+        let gaps = before_tail_pointers();
+        assert_eq!(gaps.id, slots.id | A64_GAPS_PROFILE_OFFSET);
+        assert_eq!(gaps.id, 0x3f_a7ff_ffff_ffff_b055);
+        let pointers = before_landing_pads();
+        assert_eq!(pointers.id, gaps.id | TAIL_POINTERS_PROFILE_OFFSET);
+        assert_eq!(pointers.id, 0x7f_a7ff_ffff_ffff_b055);
+        let pads = before_call_reads();
+        assert_eq!(pads.id, pointers.id | LANDING_PADS_PROFILE_OFFSET);
+        assert_eq!(pads.id, 0xff_a7ff_ffff_ffff_b055);
+        let reads = before_guarded_clamps();
+        assert_eq!(reads.id, pads.id | CALL_READS_PROFILE_OFFSET);
+        assert_eq!(reads.id, 0x1ff_a7ff_ffff_ffff_b055);
+        let clamps = before_arm_subtract_zero_selects();
+        assert_eq!(clamps.id, reads.id | GUARDED_CLAMPS_PROFILE_OFFSET);
+        assert_eq!(clamps.id, 0x3ff_a7ff_ffff_ffff_b055);
+        assert_eq!(profile(clamps.id), Some(clamps));
+        let subtract = before_linux_exit();
+        assert_eq!(
+            subtract.id,
+            clamps.id | ARM_SUBTRACT_ZERO_SELECTS_PROFILE_OFFSET
+        );
+        assert_eq!(subtract.id, 0x3ff_e7ff_ffff_ffff_b055);
+        assert_eq!(profile(subtract.id), Some(subtract));
+        let linux = before_simd_conversions();
+        assert_eq!(linux.id, subtract.id | LINUX_EXIT_PROFILE_OFFSET);
+        assert_eq!(linux.id, 0x3ff_efff_ffff_ffff_b055);
+        assert_eq!(profile(linux.id), Some(linux));
+        let simd = before_stack_store_coverage();
+        assert_eq!(simd.id, linux.id | SIMD_CONVERSIONS_PROFILE_OFFSET);
+        assert_eq!(simd.id, 0x7ff_efff_ffff_ffff_b055);
+        assert_eq!(profile(simd.id), Some(simd));
+        let coverage = before_x64_call_evidence();
+        assert_eq!(coverage.id, simd.id | STACK_STORE_COVERAGE_PROFILE_OFFSET);
+        assert_eq!(coverage.id, 0xfff_efff_ffff_ffff_b055);
+        assert_eq!(profile(coverage.id), Some(coverage));
+        assert_eq!(current().id, coverage.id | X64_CALL_EVIDENCE_PROFILE_OFFSET);
+        assert_eq!(current().id, 0x1fff_efff_ffff_ffff_b055);
+        assert_eq!(profile(current().id), Some(current()));
+        assert_eq!(
+            shared.passes,
+            tail.passes.union(PassSet::ARM_SHARED_VOID_EXIT)
+        );
+        assert_eq!(leavew.passes, shared.passes.union(PassSet::LEAVEW));
+        assert_eq!(
+            selects.passes,
+            leavew.passes.union(PassSet::ARM_PREDICATED_SELECTS)
+        );
+        assert_eq!(x1.passes, selects.passes.union(PassSet::ARM64E_X1));
+        assert_eq!(exit.passes, x1.passes.union(PassSet::DARWIN_EXIT));
+        assert_eq!(tindex.passes, exit.passes.union(PassSet::TINDEX_CHANGES));
+        assert_eq!(slices.passes, tindex.passes.union(PassSet::FLOAT_SLICES));
+        assert_eq!(
+            branches.passes,
+            slices.passes.union(PassSet::X1_PAST_BRANCHES)
+        );
+        assert_eq!(slots.passes, branches.passes.union(PassSet::SLOT_CALLS));
+        assert_eq!(gaps.passes, slots.passes.union(PassSet::A64_GAPS));
+        assert_eq!(pointers.passes, gaps.passes.union(PassSet::TAIL_POINTERS));
+        assert_eq!(pads.passes, pointers.passes.union(PassSet::LANDING_PADS));
+        assert_eq!(reads.passes, pads.passes.union(PassSet::CALL_READS));
+        assert_eq!(clamps.passes, reads.passes.union(PassSet::GUARDED_CLAMPS));
+        assert_eq!(
+            subtract.passes,
+            clamps.passes.union(PassSet::ARM_SUBTRACT_ZERO_SELECTS)
+        );
+        assert_eq!(linux.passes, subtract.passes.union(PassSet::LINUX_EXIT));
+        assert_eq!(simd.passes, linux.passes.union(PassSet::SIMD_CONVERSIONS));
+        assert!(!simd.has_stack_store_coverage());
+        assert!(coverage.has_stack_store_coverage());
+        assert_eq!(
+            coverage.passes,
+            simd.passes.union(PassSet::STACK_STORE_COVERAGE)
+        );
+        assert!(current().has_stack_store_coverage());
+        assert!(!coverage.has_x64_call_evidence() && current().has_x64_call_evidence());
+        assert_eq!(
+            current().passes,
+            coverage.passes.union(PassSet::X64_CALL_EVIDENCE)
+        );
+        assert!(!linux.has_simd_conversions());
+        assert!(current().has_simd_conversions());
+        assert!(current().has_arm_subtract_zero_selects());
+        assert!(!clamps.has_arm_subtract_zero_selects());
+        assert!(current().has_arm_shared_void_exit() && !tail.has_arm_shared_void_exit());
+        assert!(current().has_source_conditions());
+        assert!(current().has_floats_and_saves());
+        assert!(current().has_current_signature_reads());
+        assert!(current().has_call_boundaries());
+        assert!(current().has_unwind_parts());
+        assert!(current().has_source_expressions());
+        assert!(current().has_entry_spill_types());
+        assert!(current().has_called_starts());
+        assert!(current().has_explicit_operands());
+        assert!(current().has_loads_read_once());
         assert!(current().has_mba_carry_add());
         assert!(current().has_unoptimized_switches());
         assert!(current().has_source_returns() && current().has_source_structure());
@@ -5218,7 +7979,121 @@ mod tests {
             without_mba_carry_add(before_loads_read_once()),
             before_mba_carry_add()
         );
-        assert_eq!(without_loads_read_once(current()), before_loads_read_once());
+        assert_eq!(
+            without_loads_read_once(before_explicit_operands()),
+            before_loads_read_once()
+        );
+        assert_eq!(
+            without_explicit_operands(before_called_starts()),
+            before_explicit_operands()
+        );
+        assert_eq!(
+            without_called_starts(before_entry_spill_types()),
+            before_called_starts()
+        );
+        assert_eq!(
+            without_entry_spill_types(before_source_expressions()),
+            before_entry_spill_types()
+        );
+        assert_eq!(
+            without_source_expressions(before_unwind_parts()),
+            before_source_expressions()
+        );
+        assert_eq!(
+            without_unwind_parts(before_call_boundaries()),
+            before_unwind_parts()
+        );
+        assert_eq!(
+            without_call_boundaries(before_current_signature_reads()),
+            before_call_boundaries()
+        );
+        assert_eq!(
+            without_current_signature_reads(before_floats_and_saves()),
+            before_current_signature_reads()
+        );
+        assert_eq!(
+            without_floats_and_saves(before_source_conditions()),
+            before_floats_and_saves()
+        );
+        assert_eq!(
+            without_source_conditions(before_same_callee_answers()),
+            before_source_conditions()
+        );
+        assert_eq!(
+            without_same_callee_answers(before_arm32_tail_entries()),
+            before_same_callee_answers()
+        );
+        assert_eq!(
+            without_arm32_tail_entries(before_arm_shared_void_exit()),
+            before_arm32_tail_entries()
+        );
+        assert_eq!(
+            without_arm_shared_void_exit(before_leavew()),
+            before_arm_shared_void_exit()
+        );
+        assert_eq!(
+            without_x64_call_evidence(current()),
+            before_x64_call_evidence()
+        );
+        assert_eq!(
+            without_stack_store_coverage(before_x64_call_evidence()),
+            before_stack_store_coverage()
+        );
+        assert_eq!(
+            without_simd_conversions(before_stack_store_coverage()),
+            before_simd_conversions()
+        );
+        assert_eq!(
+            without_linux_exit(before_simd_conversions()),
+            before_linux_exit()
+        );
+        assert_eq!(
+            without_arm_subtract_zero_selects(before_linux_exit()),
+            before_arm_subtract_zero_selects()
+        );
+        assert_eq!(
+            without_guarded_clamps(before_arm_subtract_zero_selects()),
+            before_guarded_clamps()
+        );
+        assert_eq!(
+            without_call_reads(before_guarded_clamps()),
+            before_call_reads()
+        );
+        assert_eq!(
+            without_landing_pads(before_call_reads()),
+            before_landing_pads()
+        );
+        assert_eq!(
+            without_tail_pointers(before_landing_pads()),
+            before_tail_pointers()
+        );
+        assert_eq!(without_a64_gaps(before_tail_pointers()), before_a64_gaps());
+        assert_eq!(without_slot_calls(before_a64_gaps()), before_slot_calls());
+        assert_eq!(
+            without_x1_past_branches(before_slot_calls()),
+            before_x1_past_branches()
+        );
+        assert_eq!(
+            without_float_slices(before_x1_past_branches()),
+            before_float_slices()
+        );
+        assert_eq!(
+            without_tindex_changes(before_float_slices()),
+            before_tindex_changes()
+        );
+        assert_eq!(
+            without_darwin_exit(before_tindex_changes()),
+            before_darwin_exit()
+        );
+        assert_eq!(without_arm64e_x1(before_darwin_exit()), before_arm64e_x1());
+        assert_eq!(
+            without_arm_predicated_selects(before_arm64e_x1()),
+            before_arm_predicated_selects()
+        );
+        assert_eq!(
+            without_leavew(before_arm_predicated_selects()),
+            before_leavew()
+        );
     }
 
     #[test]
@@ -5979,7 +8854,7 @@ mod tests {
         ));
         // Every twin id is unique and round-trips.
         for row in NATIVE.iter() {
-            let twin = &TWINS[4][(row.id - NATIVE_HIR_PROFILE) as usize];
+            let twin = &twins(4)[(row.id - NATIVE_HIR_PROFILE) as usize];
             assert_eq!(twin.id, row.id + 0x4000);
             let readable = with_readable(with_call_site_evidence(twin));
             assert_eq!(readable.id, row.id + 0x7000);

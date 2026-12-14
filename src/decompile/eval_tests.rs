@@ -2,9 +2,7 @@
 //! documented semantics and the instruction-set manuals.
 
 use super::*;
-use crate::analysis::{
-    AnalysisStatus, BoundaryConfidence, Flow, RecordBytes, Successors,
-};
+use crate::analysis::{AnalysisStatus, BoundaryConfidence, Flow, RecordBytes, Successors};
 use crate::ir::{EffectiveAddressParts, IrBlock, X86BitUpdate, X86RotateCarrySemantics};
 
 const T: Option<bool> = Some(true);
@@ -1822,8 +1820,7 @@ fn dos_far_loads_read_before_replacing_source_segment_and_address_register() {
         let record = crate::analysis::InstructionRecord {
             address: 0x10000,
             size: (bytes.len() / 2) as u32,
-            bytes: RecordBytes::from_hex(bytes)
-                .expect("test instruction bytes are hexadecimal"),
+            bytes: RecordBytes::from_hex(bytes).expect("test instruction bytes are hexadecimal"),
             text: String::new(),
             flow: Flow::default(),
             successors: Successors::new(),
@@ -1899,8 +1896,7 @@ fn enter_frame_copies_stage_through_the_stack_and_use_seg16() {
         let record = crate::analysis::InstructionRecord {
             address: 0x10000,
             size: (bytes.len() / 2) as u32,
-            bytes: RecordBytes::from_hex(bytes)
-                .expect("test instruction bytes are hexadecimal"),
+            bytes: RecordBytes::from_hex(bytes).expect("test instruction bytes are hexadecimal"),
             text: String::new(),
             flow: Flow::default(),
             successors: Successors::new(),
@@ -2114,8 +2110,7 @@ fn schema_103_enter_stages_pushes_copies_and_frame_word_in_order() {
         let record = crate::analysis::InstructionRecord {
             address: 0x10000,
             size: (bytes.len() / 2) as u32,
-            bytes: RecordBytes::from_hex(bytes)
-                .expect("test instruction bytes are hexadecimal"),
+            bytes: RecordBytes::from_hex(bytes).expect("test instruction bytes are hexadecimal"),
             text: String::new(),
             flow: Flow::default(),
             successors: Successors::new(),

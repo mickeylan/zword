@@ -92,7 +92,7 @@ fn literal_load(word: u32, pc: u64) -> (LiftStatus, Vec<Effect>) {
 pub(super) fn transfer(load: bool, target: u32, bits: u8, address: EffectiveAddress) -> Effect {
     let vector = Location::Register {
         slice: RegisterSlice {
-            root: format!("v{target}").into(),
+            root: crate::ir::aarch64_v(target),
             low_bit: 0,
             bits: if load { 128 } else { bits },
         },

@@ -53,7 +53,7 @@ type Lifted = (Aarch64IntrinsicOp, Vec<Value>);
 fn v(number: u32, bits: u8) -> Location {
     Location::Register {
         slice: RegisterSlice {
-            root: format!("v{}", number & 31).into(),
+            root: crate::ir::aarch64_v(number & 31),
             low_bit: 0,
             bits,
         },
@@ -442,7 +442,7 @@ fn smov(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
         value: Box::new(Value::Read {
             location: Box::new(Location::Register {
                 slice: RegisterSlice {
-                    root: format!("v{}", (word >> 5) & 31).into(),
+                    root: crate::ir::aarch64_v((word >> 5) & 31),
                     low_bit: index * lane_bits,
                     bits: lane_bits,
                 },

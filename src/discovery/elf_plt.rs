@@ -642,8 +642,13 @@ mod tests {
                     stub_sections_and_padding: false,
                     user_starts: Vec::new(),
                     pe_any_size_runtime_table: false,
+                    pe_tolerant_runtime_table: false,
+                    pe_bounded_guard_config: false,
                     arm32_elf_core: false,
+                    arm32_literal_pools: false,
                     macho_metadata_starts: false,
+                    macho_unwind_starts: false,
+                    macho_unwind_libunwind_rows: false,
                 },
             );
             assert!(
@@ -664,8 +669,13 @@ mod tests {
                     stub_sections_and_padding: false,
                     user_starts: Vec::new(),
                     pe_any_size_runtime_table: false,
+                    pe_tolerant_runtime_table: false,
+                    pe_bounded_guard_config: false,
                     arm32_elf_core: false,
+                    arm32_literal_pools: false,
                     macho_metadata_starts: false,
+                    macho_unwind_starts: false,
+                    macho_unwind_libunwind_rows: false,
                 },
             );
             let resolver = result

@@ -239,7 +239,7 @@ fn finish(
                 index: index.try_into().ok()?,
                 entry_address: table_address.checked_add(offset)?,
                 file_offset: file_offset.checked_add(offset)?,
-                bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+                bytes: crate::analysis::hex(&row),
                 target_address,
             })
         })

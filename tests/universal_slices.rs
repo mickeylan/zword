@@ -1,6 +1,7 @@
 //! Universal Mach-O files through the `zword` binary: the default slice,
-//! an explicitly named slice, the arm64e.x1 slice zword does not analyze,
-//! and the exit status of a command that produced nothing.
+//! an explicitly named slice, the arm64e.x1 slice (analyzed with the arm64e
+//! rules since sweep v147), and the exit status of a command that produced
+//! nothing.
 //!
 //! `fixtures/universal/x1-universal.macho` has the slices of macOS 27
 //! `/bin/ls`: x86_64 (0), arm64e (1) and arm64e.x1 (2, cpu_subtype
@@ -87,16 +88,13 @@ fn a_universal_binary_is_swept_through_its_default_slice() {
     assert_eq!(slice(selection, 1)["analyzable"], "yes");
     assert_eq!(slice(selection, 0)["architecture"], "x86_64");
     assert_eq!(slice(selection, 0)["analyzable"], "not_checked");
-    // The slice zword does not analyze is listed with its reason, without
-    // being opened.
+    // The arm64e.x1 slice is analyzable now; arm64e stays the default and
+    // x1 is listed without being opened.
     let x1 = slice(selection, 2);
     assert_eq!(x1["architecture"], "arm64e.x1");
     assert_eq!(x1["cpu_subtype"], "0x8000000c");
-    assert_eq!(x1["analyzable"], "no");
-    assert!(
-        x1["reason"].as_str().unwrap().contains("not supported yet"),
-        "{x1}"
-    );
+    assert_eq!(x1["analyzable"], "not_checked", "{x1}");
+    assert!(x1["reason"].is_null(), "{x1}");
     assert!(
         selection["choose_another"]
             .as_str()
@@ -157,27 +155,30 @@ fn one_call_commands_take_the_default_or_the_named_slice() {
     );
     assert_eq!(by_id["binary_id"], default["binary_id"], "{by_id}");
 
-    // A named arm64e.x1 slice is an explicit unsupported answer that names
-    // the slice, the reason and the slices to use instead.
-    for args in [
-        vec!["decompile", path, "--image", "arm64e.x1", "_main"],
-        vec!["macho-slice-select", container.as_str().unwrap(), "2"],
-    ] {
-        let reply = refused(&store, &args);
-        assert_eq!(reply["status"], "unsupported", "{args:?}: {reply}");
-        let message = reply["message"].as_str().unwrap();
-        assert!(message.contains("arm64e.x1"), "{message}");
-        assert!(message.contains("universal slice 2"), "{message}");
-        assert!(message.contains("0x8000000c"), "{message}");
-    }
-    let reply = refused(
+    // A named arm64e.x1 slice is analyzed. Its code is the arm64e slice's
+    // (see fixtures/universal/README.md), and so is its pseudocode.
+    let x1 = ok(
         &store,
-        &["decompile", path, "--image", "arm64e.x1", "_main"],
+        &[
+            "decompile",
+            path,
+            "--image",
+            "arm64e.x1",
+            "0x100000390",
+            "--detail",
+            "full",
+        ],
     );
-    assert!(
-        reply["message"].as_str().unwrap().contains("1: arm64e"),
-        "{reply}"
+    assert_eq!(x1["image_selection"]["architecture"], "arm64e.x1", "{x1}");
+    assert_eq!(x1["image_selection"]["slice_index"], 2);
+    assert_eq!(x1["image_selection"]["selected_by"], "request");
+    assert_ne!(x1["binary_id"], default["binary_id"]);
+    assert_eq!(x1["pseudocode"], default["pseudocode"], "{x1}");
+    let selected = ok(
+        &store,
+        &["macho-slice-select", container.as_str().unwrap(), "2"],
     );
+    assert_eq!(selected["binary_id"], x1["binary_id"], "{selected}");
     // A name no slice has lists the slices.
     let missing = refused(&store, &["decompile", path, "--image", "ppc", "_main"]);
     assert!(
@@ -189,40 +190,86 @@ fn one_call_commands_take_the_default_or_the_named_slice() {
     );
 }
 
-#[test]
-fn a_thin_arm64e_x1_image_is_unsupported_and_its_sweep_exits_non_zero() {
-    let scratch = fixtures::Scratch::new("universal-thin-x1");
-    // The x1 slice of the fixture as a thin file (lipo -thin arm64e.x1):
-    // its fat entry gives offset and size, big-endian.
-    let entry = 8 + 2 * 20;
+/// Slice `index` of the fixture as a thin file (`lipo -thin`): its fat
+/// entry gives offset and size, big-endian.
+fn thin_slice(index: usize) -> &'static [u8] {
+    let entry = 8 + index * 20;
     let word = |at: usize| u32::from_be_bytes(UNIVERSAL[at..at + 4].try_into().unwrap()) as usize;
-    assert_eq!(word(entry + 4), 0x8000_000c);
     let (offset, size) = (word(entry + 8), word(entry + 12));
-    let thin = fixtures::write(&scratch.0, &UNIVERSAL[offset..offset + size]);
-    let thin = thin.to_str().unwrap();
+    &UNIVERSAL[offset..offset + size]
+}
+
+#[test]
+fn a_thin_arm64e_x1_image_is_swept_like_its_arm64e_twin() {
+    let scratch = fixtures::Scratch::new("universal-thin-x1");
+    let x1 = thin_slice(2);
+    assert_eq!(
+        u32::from_le_bytes(x1[8..12].try_into().unwrap()),
+        0x8000_000c
+    );
+    let arm64e = thin_slice(1);
+    assert_eq!(
+        u32::from_le_bytes(arm64e[8..12].try_into().unwrap()),
+        0x8000_0002
+    );
+    let x1 = fixtures::write(&scratch.0, x1);
+    let arm64e = fixtures::write(&scratch.0, arm64e);
+    let (x1, arm64e) = (x1.to_str().unwrap(), arm64e.to_str().unwrap());
     let store = scratch.0.join("store");
 
-    let decompiled = refused(&store, &["decompile", thin, "0x100000390"]);
-    assert_eq!(decompiled["status"], "unsupported", "{decompiled}");
-    let prepared = refused(&store, &["sweep-prepare", thin]);
-    assert_eq!(prepared["status"], "unsupported", "{prepared}");
-    assert_eq!(prepared["discovery_status"], "unsupported");
-    assert_eq!(prepared["candidate_count"], 0);
+    let decompiled = ok(&store, &["decompile", x1, "0x100000390"]);
     assert!(
-        prepared["message"].as_str().unwrap().contains("arm64e.x1"),
-        "{prepared}"
+        decompiled["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("add_one"),
+        "{decompiled}"
     );
-    let output = scratch.0.join("x1.tsv");
-    let export = refused(
-        &store,
-        &["sweep-export", thin, "--output", output.to_str().unwrap()],
+    let prepared = ok(&store, &["sweep-prepare", x1]);
+    assert_eq!(prepared["discovery_status"], "complete", "{prepared}");
+    let rows = |path: &str, name: &str| {
+        let output = scratch.0.join(name);
+        let export = ok(
+            &store,
+            &[
+                "sweep-export",
+                path,
+                "--output",
+                output.to_str().unwrap(),
+                "--workers",
+                "1",
+            ],
+        );
+        assert_ne!(export["status"], "failed", "{export}");
+        (export, std::fs::read_to_string(&output).unwrap())
+    };
+    let (x1_export, x1_rows) = rows(x1, "x1.tsv");
+    let (arm64e_export, arm64e_rows) = rows(arm64e, "arm64e.tsv");
+    // The same code gives the same candidates, statuses and pseudocode; the
+    // plans differ (v184 and v183).
+    assert_eq!(
+        x1_export["candidate_count"],
+        arm64e_export["candidate_count"]
     );
-    assert_eq!(export["status"], "unsupported", "{export}");
-    assert_eq!(export["candidate_count"], 0);
-    assert!(export["exported"].is_null(), "{export}");
-    let found = refused(&store, &["functions", thin]);
-    assert_eq!(found["status"], "unsupported", "{found}");
-    assert_eq!(found["total"], 0);
+    assert_ne!(x1_export["sweep_id"], arm64e_export["sweep_id"]);
+    let text = |rows: &str| -> Vec<(String, String, String)> {
+        rows.lines()
+            .map(|row| {
+                let fields: Vec<&str> = row.split('\t').collect();
+                (
+                    fields[0].to_owned(),
+                    fields[1].to_owned(),
+                    fields[2].to_owned(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(text(&x1_rows), text(&arm64e_rows));
+    for start in ["0x100000388", "0x100000390", "0x1000003a8"] {
+        assert!(x1_rows.contains(start), "{start} missing from\n{x1_rows}");
+    }
+    let found = ok(&store, &["functions", x1]);
+    assert!(found["total"].as_u64().unwrap() >= 3, "{found}");
 }
 
 #[test]

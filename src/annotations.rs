@@ -256,7 +256,7 @@ struct Derived {
 }
 
 fn entry_bytes(kind: &str, key: &str, value: &Value) -> usize {
-    kind.len() + key.len() + serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+    kind.len() + key.len() + json_size(value).unwrap_or(0)
 }
 
 impl AnnotationSet {
@@ -320,6 +320,21 @@ impl AnnotationSet {
                 .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
                 .take_while(move |(key, _)| key.starts_with(prefix))
                 .map(|(key, entry)| (key.as_str(), entry))
+        })
+    }
+
+    /// Every entry whose key starts with `prefix` (compared byte for byte)
+    /// as `(kind, key, entry)`, in kind and key order. Reads only the
+    /// matching keys of each kind.
+    pub fn iter_prefixed<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a str, &'a Entry)> + 'a {
+        self.entries.iter().flat_map(move |(kind, entries)| {
+            entries
+                .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+                .take_while(move |(key, _)| key.starts_with(prefix))
+                .map(move |(key, entry)| (kind.as_str(), key.as_str(), entry))
         })
     }
 
@@ -431,20 +446,30 @@ impl AnnotationSet {
     /// Insert an entry into an in-memory set (tests of other modules).
     #[cfg(test)]
     pub(crate) fn insert_for_tests(&mut self, kind: &str, key: &str, entry: Entry) {
-        self.insert(kind, key, entry);
+        let _ = self.insert(kind, key, entry);
     }
 
-    fn insert(&mut self, kind: &str, key: &str, entry: Entry) {
+    /// Insert or replace an entry. Returns the entry it replaced.
+    fn insert(&mut self, kind: &str, key: &str, entry: Entry) -> Option<Entry> {
         let added = entry_bytes(kind, key, &entry.value);
         let kind_entries = match self.entries.get_mut(kind) {
             Some(entries) => entries,
             None => self.entries.entry(kind.to_owned()).or_default(),
         };
-        match kind_entries.insert(key.to_owned(), entry) {
+        // Replacing keeps the stored key: no allocation.
+        let old = match kind_entries.get_mut(key) {
+            Some(slot) => Some(std::mem::replace(slot, entry)),
+            None => {
+                kind_entries.insert(key.to_owned(), entry);
+                None
+            }
+        };
+        match &old {
             Some(old) => self.bytes -= entry_bytes(kind, key, &old.value),
             None => self.count += 1,
         }
         self.bytes += added;
+        old
     }
 
     fn remove(&mut self, kind: &str, key: &str) -> Option<Entry> {
@@ -849,12 +874,13 @@ pub struct WriteOptions<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Created,
-    /// The entry had this value, author and time before.
-    Changed(Entry),
+    /// The entry had this value, author and time before. Boxed: a batch's
+    /// outcomes are mostly `Created`, which then take two words each.
+    Changed(Box<Entry>),
     /// The entry already had the value.
     Unchanged,
     /// The removed entry.
-    Removed(Entry),
+    Removed(Box<Entry>),
     /// Nothing to remove.
     Absent,
 }
@@ -872,7 +898,7 @@ impl Outcome {
 
     pub fn previous(&self) -> Option<&Entry> {
         match self {
-            Self::Changed(entry) | Self::Removed(entry) => Some(entry),
+            Self::Changed(entry) | Self::Removed(entry) => Some(entry.as_ref()),
             _ => None,
         }
     }
@@ -1157,6 +1183,97 @@ fn annotation_store_root(directory: &Path) -> Result<&Path> {
     Ok(root)
 }
 
+/// A writer that counts the bytes it passes on.
+struct Counted<W> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A writer that hashes the bytes it passes on.
+struct Hashed<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.hasher.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The length of `value` as JSON, computed without keeping the bytes.
+fn json_len(value: &impl Serialize) -> Result<u64> {
+    let mut counted = Counted {
+        inner: std::io::sink(),
+        written: 0,
+    };
+    serde_json::to_writer(&mut counted, value)?;
+    Ok(counted.written)
+}
+
+/// The length of `value` as JSON (`serde_json::to_vec(value)?.len()`),
+/// counted without building the bytes.
+pub(crate) fn json_size(value: &impl Serialize) -> Option<usize> {
+    json_len(value).ok().map(|length| length as usize)
+}
+
+/// Write `value` as JSON, a newline, the SHA-256 of the JSON in hex, and a
+/// newline (the framing [`read_framed`] checks) without building the bytes
+/// in memory. Returns the length of the JSON.
+fn write_framed(out: &mut dyn Write, value: &impl Serialize) -> Result<u64> {
+    let mut hashed = Hashed {
+        inner: Counted {
+            inner: out,
+            written: 0,
+        },
+        hasher: Sha256::new(),
+    };
+    let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, &mut hashed);
+    serde_json::to_writer(&mut buffered, value)?;
+    buffered.flush()?;
+    drop(buffered);
+    let Hashed { inner, hasher } = hashed;
+    let body = inner.written;
+    let out = inner.inner;
+    let mut trailer = Vec::with_capacity(66);
+    trailer.push(b'\n');
+    trailer.extend_from_slice(format!("{:x}", hasher.finalize()).as_bytes());
+    trailer.push(b'\n');
+    out.write_all(&trailer)?;
+    Ok(body)
+}
+
+/// Write a staging file's bytes with `write` and count them.
+fn stage_file(file: &File, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<u64> {
+    let mut counted = Counted {
+        inner: file,
+        written: 0,
+    };
+    write(&mut counted)?;
+    counted.flush()?;
+    Ok(counted.written)
+}
+
+/// `body` framed as [`write_framed`] frames JSON (tests write damaged files).
+#[cfg(test)]
 fn framed(body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(body.len() + 66);
     bytes.extend_from_slice(body);
@@ -1164,6 +1281,12 @@ fn framed(body: &[u8]) -> Vec<u8> {
     bytes.extend_from_slice(format!("{:x}", Sha256::digest(body)).as_bytes());
     bytes.push(b'\n');
     bytes
+}
+
+/// [`publish`] of bytes already in memory.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+fn publish_bytes(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
+    publish(directory, target, |out| Ok(out.write_all(bytes)?))
 }
 
 fn staging_path(directory: &Path) -> PathBuf {
@@ -1178,21 +1301,27 @@ fn staging_path(directory: &Path) -> PathBuf {
     ))
 }
 
-/// Stage `bytes` and publish them under `target`, which must not exist.
-/// `Ok(false)` when it exists: another writer published first.
+/// Stage the bytes `write` writes and publish them under `target`, which
+/// must not exist. `Ok(false)` when it exists: another writer published
+/// first. `write` streams into the staging file, so a large file is never
+/// held in memory.
 #[cfg(all(not(target_os = "macos"), not(windows)))]
-fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
+fn publish(
+    directory: &Path,
+    target: &Path,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<bool> {
     let staged = staging_path(directory);
-    let write = || -> Result<()> {
-        let mut file = OpenOptions::new()
+    let stage = || -> Result<()> {
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)?;
-        file.write_all(bytes)?;
+        stage_file(&file, write)?;
         file.sync_all()?;
         Ok(())
     };
-    if let Err(error) = write() {
+    if let Err(error) = stage() {
         let _ = fs::remove_file(&staged);
         return Err(error).context("staging an annotation file");
     }
@@ -1216,24 +1345,28 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
 }
 
 #[cfg(windows)]
-fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
+fn publish(
+    directory: &Path,
+    target: &Path,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<bool> {
     let temporary_directory = directory.join("tmp");
     let parent = target.parent().context("annotation target has no parent")?;
     for path in [directory, &temporary_directory, parent] {
         windows_profile::verify_confidential_directory(path)?;
     }
     let staged = staging_path(directory);
-    let mut file = windows_profile::create_private_generated_file(&staged)
+    let file = windows_profile::create_private_generated_file(&staged)
         .context("creating a private annotation staging file")?;
     let result = (|| -> Result<bool> {
         for path in [directory, &temporary_directory, parent] {
             windows_profile::verify_confidential_directory(path)?;
         }
-        file.write_all(bytes)?;
+        let length = stage_file(&file, write)?;
         file.sync_all()?;
         windows_profile::verify_private_file(&file)?;
         ensure!(
-            file.metadata()?.len() == bytes.len() as u64,
+            file.metadata()?.len() == length,
             "annotation staging length changed"
         );
         for path in [directory, &temporary_directory, parent] {
@@ -1244,7 +1377,7 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
                 let published = File::open(target)?;
                 windows_profile::verify_private_file(&published)?;
                 ensure!(
-                    published.metadata()?.len() == bytes.len() as u64,
+                    published.metadata()?.len() == length,
                     "published annotation length changed"
                 );
                 store::sync_directory(parent)?;
@@ -1269,7 +1402,11 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
+fn publish(
+    directory: &Path,
+    target: &Path,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<bool> {
     let directory_handle = private_annotation_directory(directory)?;
     let temporary_directory = directory.join("tmp");
     let temporary_handle = private_annotation_directory(&temporary_directory)?;
@@ -1278,7 +1415,7 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
     let staged = staging_path(directory);
     let mut options = store::private_file_options();
     options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let mut file = options
+    let file = options
         .open(&staged)
         .context("creating a private annotation staging file")?;
     let result = (|| -> Result<bool> {
@@ -1286,10 +1423,11 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
         verify_annotation_directory(directory, &directory_handle)?;
         verify_annotation_directory(&temporary_directory, &temporary_handle)?;
         verify_annotation_directory(parent, &parent_handle)?;
-        file.write_all(bytes)?;
+        let length = stage_file(&file, write)?;
         file.sync_all()?;
         private_annotation_file(&file)?;
         let opened = file.metadata()?;
+        ensure!(opened.len() == length, "annotation staging length changed");
         let named = fs::symlink_metadata(&staged)?;
         ensure!(
             named.is_file()
@@ -1313,7 +1451,7 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
                 ensure!(
                     metadata.dev() == opened.dev()
                         && metadata.ino() == opened.ino()
-                        && metadata.len() == bytes.len() as u64,
+                        && metadata.len() == length,
                     "published annotation is not the staged file"
                 );
                 store::sync_directory(parent)?;
@@ -1418,17 +1556,19 @@ fn read_log(directory: &Path, binary_id: &str, revision: u64) -> Result<Option<R
 fn replay(set: &mut AnnotationSet, revision: Revision) -> Result<()> {
     for edit in revision.edits {
         match edit.value {
-            Some(value) => set.insert(
-                &edit.kind,
-                &edit.key,
-                Entry {
-                    value,
-                    by: edit.by,
-                    author: edit.author,
-                    time_ms: edit.time_ms,
-                    revision: revision.revision,
-                },
-            ),
+            Some(value) => {
+                let _ = set.insert(
+                    &edit.kind,
+                    &edit.key,
+                    Entry {
+                        value,
+                        by: edit.by,
+                        author: edit.author,
+                        time_ms: edit.time_ms,
+                        revision: revision.revision,
+                    },
+                );
+            }
             None => {
                 set.remove(&edit.kind, &edit.key);
             }
@@ -1469,7 +1609,7 @@ fn read_snapshot(directory: &Path, binary_id: &str, revision: u64) -> Result<Ann
             stored.entry.revision <= revision,
             "an entry is from the future"
         );
-        set.insert(&stored.kind, &stored.key, stored.entry);
+        let _ = set.insert(&stored.kind, &stored.key, stored.entry);
     }
     ensure!(
         set.bytes <= MAX_SET_BYTES,
@@ -1744,10 +1884,11 @@ fn validate_edit(edit: &Edit) -> std::result::Result<(), String> {
     }
 }
 
-struct Staged<'a> {
+struct Staged {
     next: AnnotationSet,
-    outcomes: Vec<Outcome>,
-    stored: Vec<WrittenEdit<'a>>,
+    outcomes: Outcomes,
+    /// The edits the revision logs, by index into the batch, in order.
+    stored: Vec<u32>,
 }
 
 /// A [`StoredEdit`] as written: it borrows the batch's values instead of
@@ -1778,17 +1919,492 @@ struct WrittenRevision<'a> {
     by: Source,
     #[serde(skip_serializing_if = "Option::is_none")]
     author: Option<&'a str>,
-    edits: Vec<WrittenEdit<'a>>,
+    edits: WrittenEdits<'a>,
 }
 
-/// Apply a batch to a copy of `current`. Errors list every refused edit.
-fn stage<'a>(
-    current: &AnnotationSet,
-    edits: &'a [Edit],
-    options: &WriteOptions<'_>,
-    time_ms: u64,
-) -> std::result::Result<Staged<'a>, Vec<EditError>> {
-    let mut errors: Vec<EditError> = edits
+/// The logged edits of a staged batch, serialized one by one as
+/// [`WrittenEdit`]s: a set's value is borrowed from the staged set, where
+/// staging moved it, or from `values` (see [`Spare`]) when a later edit
+/// of the batch replaced or removed it.
+struct WrittenEdits<'a> {
+    edits: &'a Batch,
+    values: &'a Spare,
+    next: &'a AnnotationSet,
+    stored: &'a [u32],
+}
+
+impl Serialize for WrittenEdits<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut sequence = serializer.serialize_seq(Some(self.stored.len()))?;
+        for &index in self.stored {
+            let index = index as usize;
+            let edit = self.edits.get(index);
+            let (kind, key) = (edit.kind(), edit.key());
+            let (op, value, (by, author, time_ms)) = if edit.is_remove() {
+                ("remove", None, (None, None, None))
+            } else {
+                let value = match self.values.get(index) {
+                    Some(value) => value,
+                    None => {
+                        &self
+                            .next
+                            .get(kind, key)
+                            .ok_or_else(|| S::Error::custom("a staged value is missing"))?
+                            .value
+                    }
+                };
+                ("set", Some(value), edit.own())
+            };
+            sequence.serialize_element(&WrittenEdit {
+                op,
+                kind,
+                key,
+                value,
+                by,
+                author,
+                time_ms,
+            })?;
+        }
+        sequence.end()
+    }
+}
+
+/// A [`StoredEntry`] as written: borrowed from the set.
+#[derive(Serialize)]
+struct WrittenEntry<'a> {
+    kind: &'a str,
+    key: &'a str,
+    #[serde(flatten)]
+    entry: &'a Entry,
+}
+
+/// The entries of a set, serialized as [`WrittenEntry`]s one by one.
+struct WrittenEntries<'a>(&'a AnnotationSet);
+
+impl Serialize for WrittenEntries<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|(kind, key, entry)| WrittenEntry {
+            kind,
+            key,
+            entry,
+        }))
+    }
+}
+
+/// A [`StoredSnapshot`] as written: borrowed from the set.
+#[derive(Serialize)]
+struct WrittenSnapshot<'a> {
+    format: &'static str,
+    version: u32,
+    binary_id: &'a str,
+    revision: u64,
+    entries: WrittenEntries<'a>,
+}
+
+/// A batch while it is staged: its edits without their values (see
+/// [`split_batch`]). Keys are kept in one buffer and kinds once each, so a
+/// large batch takes a fraction of the memory of its [`Edit`]s.
+#[derive(Debug, Default)]
+struct Batch {
+    kinds: Vec<String>,
+    keys: String,
+    edits: Vec<Pending>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    /// The key: `keys[key_start..key_start + key_len]`.
+    key_start: u32,
+    key_len: u32,
+    /// Index into `kinds`.
+    kind: u32,
+    remove: bool,
+    /// What a [`Edit::Restore`] keeps of the entry; `None` for a set.
+    restore: Option<Box<Restored>>,
+}
+
+/// The source, author and time a restored entry keeps.
+#[derive(Debug)]
+struct Restored {
+    by: Option<Source>,
+    author: Option<String>,
+    time_ms: Option<u64>,
+}
+
+/// One edit of a [`Batch`].
+#[derive(Clone, Copy)]
+struct PendingEdit<'a> {
+    kind: &'a str,
+    key: &'a str,
+    remove: bool,
+    restore: Option<&'a Restored>,
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        self.edits.len()
+    }
+
+    fn get(&self, index: usize) -> PendingEdit<'_> {
+        let edit = &self.edits[index];
+        let start = edit.key_start as usize;
+        PendingEdit {
+            kind: &self.kinds[edit.kind as usize],
+            key: &self.keys[start..start + edit.key_len as usize],
+            remove: edit.remove,
+            restore: edit.restore.as_deref(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = PendingEdit<'_>> + '_ {
+        (0..self.len()).map(|index| self.get(index))
+    }
+}
+
+impl<'a> PendingEdit<'a> {
+    fn kind(&self) -> &'a str {
+        self.kind
+    }
+
+    fn key(&self) -> &'a str {
+        self.key
+    }
+
+    fn is_remove(&self) -> bool {
+        self.remove
+    }
+
+    /// The source, author and time the edit states for its entry.
+    fn own(&self) -> (Option<Source>, Option<&'a str>, Option<u64>) {
+        match self.restore {
+            Some(restored) => (restored.by, restored.author.as_deref(), restored.time_ms),
+            None => (None, None, None),
+        }
+    }
+}
+
+/// Split a batch into its edits and their values: slot `i` holds the value
+/// of edit `i` (`None` for a removal).
+fn split_batch(edits: Vec<Edit>) -> (Batch, Slots) {
+    let key_bytes = edits.iter().map(|edit| edit.key().len()).sum();
+    let mut batch = Batch {
+        kinds: Vec::new(),
+        keys: String::with_capacity(key_bytes),
+        edits: Vec::with_capacity(edits.len()),
+    };
+    let mut kinds: HashMap<String, u32> = HashMap::new();
+    let mut values = Slots::with_capacity(edits.len());
+    for edit in edits {
+        let (kind, key, restore, value) = match edit {
+            Edit::Set { kind, key, value } => (kind, key, None, Some(value)),
+            Edit::Restore {
+                kind,
+                key,
+                value,
+                by,
+                author,
+                time_ms,
+            } => (
+                kind,
+                key,
+                Some(Box::new(Restored {
+                    by,
+                    author,
+                    time_ms,
+                })),
+                Some(value),
+            ),
+            Edit::Remove { kind, key } => (kind, key, None, None),
+        };
+        let kind = match kinds.get(&kind) {
+            Some(&known) => known,
+            None => {
+                let index = batch.kinds.len() as u32;
+                batch.kinds.push(kind.clone());
+                kinds.insert(kind, index);
+                index
+            }
+        };
+        // A batch holds at most MAX_ENTRIES keys of MAX_KEY_BYTES each:
+        // offsets fit 32 bits.
+        let key_start = batch.keys.len() as u32;
+        batch.keys.push_str(&key);
+        batch.edits.push(Pending {
+            key_start,
+            key_len: key.len() as u32,
+            kind,
+            remove: value.is_none(),
+            restore,
+        });
+        values.push(value);
+    }
+    (batch, values)
+}
+
+/// The value slots of a staged batch, in chunks: staging moves the values
+/// in batch order, and a chunk whose values all moved is freed at once, so
+/// the slots do not stay allocated beside the staged set. A value put back
+/// into a freed chunk is kept apart.
+#[derive(Debug, Default)]
+struct Slots {
+    chunks: Vec<Vec<Option<Value>>>,
+    apart: HashMap<u32, Value>,
+    len: usize,
+}
+
+impl Slots {
+    const CHUNK: usize = 4096;
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            chunks: Vec::with_capacity(capacity.div_ceil(Self::CHUNK)),
+            apart: HashMap::new(),
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, value: Option<Value>) {
+        if self.len % Self::CHUNK == 0 {
+            self.chunks.push(Vec::with_capacity(Self::CHUNK));
+        }
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.push(value);
+        }
+        self.len += 1;
+    }
+
+    fn slot(&mut self, index: usize) -> Option<&mut Option<Value>> {
+        self.chunks
+            .get_mut(index / Self::CHUNK)?
+            .get_mut(index % Self::CHUNK)
+    }
+
+    fn take(&mut self, index: usize) -> Option<Value> {
+        match self.slot(index) {
+            Some(slot) => slot.take(),
+            None => self.apart.remove(&(index as u32)),
+        }
+    }
+
+    fn put(&mut self, index: usize, value: Value) {
+        match self.slot(index) {
+            Some(slot) => *slot = Some(value),
+            None => {
+                self.apart.insert(index as u32, value);
+            }
+        }
+    }
+
+    fn is_some(&self, index: usize) -> bool {
+        match self
+            .chunks
+            .get(index / Self::CHUNK)
+            .and_then(|chunk| chunk.get(index % Self::CHUNK))
+        {
+            Some(slot) => slot.is_some(),
+            None => self.apart.contains_key(&(index as u32)),
+        }
+    }
+
+    /// Free the chunk before `index` when `index` starts a chunk and every
+    /// value of the one before has moved.
+    fn release_before(&mut self, index: usize) {
+        if index == 0 || index % Self::CHUNK != 0 {
+            return;
+        }
+        if let Some(chunk) = self.chunks.get_mut(index / Self::CHUNK - 1)
+            && chunk.iter().all(Option::is_none)
+        {
+            *chunk = Vec::new();
+        }
+    }
+
+    /// The values still held, by index, in order.
+    fn into_held(self) -> Vec<(u32, Value)> {
+        let mut held: Vec<(u32, Value)> = self.apart.into_iter().collect();
+        for (number, chunk) in self.chunks.into_iter().enumerate() {
+            for (offset, value) in chunk.into_iter().enumerate() {
+                if let Some(value) = value {
+                    held.push(((number * Self::CHUNK + offset) as u32, value));
+                }
+            }
+        }
+        held.sort_unstable_by_key(|(index, _)| *index);
+        held
+    }
+
+    #[cfg(test)]
+    fn into_vec(self) -> Vec<Option<Value>> {
+        let len = self.len;
+        let mut values: Vec<Option<Value>> = std::iter::repeat_with(|| None).take(len).collect();
+        for (index, value) in self.into_held() {
+            values[index as usize] = Some(value);
+        }
+        values
+    }
+}
+
+/// The values a staging left in the batch's slots (those a later edit
+/// replaced or removed, and unchanged ones), by edit index: after staging,
+/// almost every value is in the staged set.
+struct Spare(Vec<(u32, Value)>);
+
+impl Spare {
+    /// Keep the values left in `values` and free its slots.
+    fn take(values: Slots) -> Self {
+        Self(values.into_held())
+    }
+
+    fn get(&self, index: usize) -> Option<&Value> {
+        let at = self
+            .0
+            .binary_search_by_key(&(index as u32), |(slot, _)| *slot)
+            .ok()?;
+        Some(&self.0[at].1)
+    }
+
+    /// The slots back, for a batch of `len` edits.
+    fn restore(self, len: usize) -> Slots {
+        let mut values = Slots::with_capacity(len);
+        let mut held = self.0.into_iter().peekable();
+        for index in 0..len {
+            let value = held
+                .next_if(|(slot, _)| *slot as usize == index)
+                .map(|(_, value)| value);
+            values.push(value);
+        }
+        values
+    }
+}
+
+/// Give the values a staging moved into `next` back to `values`, so the
+/// batch can be staged again on another state.
+fn unstage(mut next: AnnotationSet, edits: &Batch, values: &mut Slots, stored: &[u32]) {
+    for &index in stored {
+        let index = index as usize;
+        let edit = edits.get(index);
+        if edit.is_remove() || values.is_some(index) {
+            continue;
+        }
+        if let Some(entry) = next
+            .entries
+            .get_mut(edit.kind())
+            .and_then(|entries| entries.get_mut(edit.key()))
+        {
+            values.put(index, std::mem::take(&mut entry.value));
+        }
+    }
+}
+
+/// An entry of a staged set whose revision is the new one was set by an
+/// earlier edit of the batch: give its value back to that edit's slot so
+/// the revision can still log it. That edit is the last one before
+/// `index` that set the key and was stored. `by_key` (the batch's sets in
+/// key order, then batch order) is built on the first key a batch sets
+/// twice, which most batches never do.
+fn give_back(
+    by_key: &mut Option<Vec<u32>>,
+    edits: &Batch,
+    stored: &[u32],
+    values: &mut Slots,
+    index: usize,
+    value: Value,
+) -> std::result::Result<u32, Value> {
+    let order = |slot: u32| {
+        let edit = edits.get(slot as usize);
+        (edit.kind(), edit.key(), slot)
+    };
+    let by_key = by_key.get_or_insert_with(|| {
+        let mut sets: Vec<u32> = (0..edits.len() as u32)
+            .filter(|&slot| !edits.get(slot as usize).is_remove())
+            .collect();
+        sets.sort_unstable_by(|&left, &right| order(left).cmp(&order(right)));
+        sets
+    });
+    let edit = edits.get(index);
+    let (kind, key) = (edit.kind(), edit.key());
+    let end = by_key.partition_point(|&slot| order(slot) < (kind, key, index as u32));
+    for &slot in by_key[..end].iter().rev() {
+        let earlier = edits.get(slot as usize);
+        if (earlier.kind(), earlier.key()) != (kind, key) {
+            break;
+        }
+        if stored.binary_search(&slot).is_ok() {
+            values.put(slot as usize, value);
+            return Ok(slot);
+        }
+    }
+    Err(value)
+}
+
+/// The outcomes of a batch while it is staged: one byte per edit, and the
+/// previous entries apart. The [`Vec<Outcome>`] is built when the batch is
+/// done, after the staging buffers are freed. A previous entry an earlier
+/// edit of the batch set has its value in that edit's slot (the second
+/// field) until then, not a copy of it.
+struct Outcomes {
+    kinds: Vec<u8>,
+    previous: Vec<(Box<Entry>, Option<u32>)>,
+}
+
+impl Outcomes {
+    const CREATED: u8 = 0;
+    const CHANGED: u8 = 1;
+    const UNCHANGED: u8 = 2;
+    const REMOVED: u8 = 3;
+    const ABSENT: u8 = 4;
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            kinds: Vec::with_capacity(capacity),
+            previous: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, kind: u8) {
+        self.kinds.push(kind);
+    }
+
+    /// A change or removal of `entry`, whose value is in `slot` when an
+    /// earlier edit of the batch set it.
+    fn push_previous(&mut self, kind: u8, entry: Entry, slot: Option<u32>) {
+        self.previous.push((Box::new(entry), slot));
+        self.kinds.push(kind);
+    }
+
+    /// The outcomes, with the values kept in slots copied from `spare`.
+    fn into_vec(self, spare: &Spare) -> Vec<Outcome> {
+        let mut previous = self.previous.into_iter();
+        let mut entry = || {
+            let (mut entry, slot) = previous.next().expect("one previous entry per change");
+            if let Some(value) = slot.and_then(|slot| spare.get(slot as usize)) {
+                entry.value = value.clone();
+            }
+            entry
+        };
+        self.kinds
+            .into_iter()
+            .map(|kind| match kind {
+                Self::CHANGED => Outcome::Changed(entry()),
+                Self::REMOVED => Outcome::Removed(entry()),
+                Self::UNCHANGED => Outcome::Unchanged,
+                Self::ABSENT => Outcome::Absent,
+                _ => Outcome::Created,
+            })
+            .collect()
+    }
+}
+
+/// Every edit a batch may not hold, whatever the state it is applied to.
+fn invalid_edits(edits: &[Edit]) -> Vec<EditError> {
+    edits
         .iter()
         .enumerate()
         .filter_map(|(index, edit)| {
@@ -1796,72 +2412,86 @@ fn stage<'a>(
                 .err()
                 .map(|message| EditError { index, message })
         })
-        .collect();
-    if !errors.is_empty() {
-        return Err(errors);
-    }
+        .collect()
+}
+
+/// Apply a batch of valid edits to a copy of `current`. Errors list every
+/// refused edit.
+///
+/// The values of the batch are in `values` (see [`split_batch`]). Staging
+/// moves each value it stores into the new set instead of copying it: one
+/// copy of a large batch is held, not two. A value that a later edit of
+/// the same batch replaces or removes goes back to its slot in `values`, so
+/// the revision can still log it; [`unstage`] gives the rest back.
+fn stage(
+    current: &AnnotationSet,
+    edits: &Batch,
+    values: &mut Slots,
+    options: &WriteOptions<'_>,
+    time_ms: u64,
+) -> std::result::Result<Staged, Vec<EditError>> {
+    let mut errors = Vec::new();
     let revision = current.revision + 1;
     let mut next = current.clone();
     next.derived = OnceLock::new();
-    let mut outcomes = Vec::with_capacity(edits.len());
-    let mut stored = Vec::new();
-    for edit in edits {
+    let mut outcomes = Outcomes::with_capacity(edits.len());
+    let mut stored: Vec<u32> = Vec::new();
+    // See `give_back`.
+    let mut by_key: Option<Vec<u32>> = None;
+    for (index, edit) in edits.iter().enumerate() {
+        values.release_before(index);
         let (kind, key) = (edit.kind(), edit.key());
-        match edit {
-            Edit::Remove { .. } => match next.remove(kind, key) {
-                Some(old) => {
-                    stored.push(WrittenEdit {
-                        op: "remove",
-                        kind,
-                        key,
-                        value: None,
-                        by: None,
-                        author: None,
-                        time_ms: None,
-                    });
-                    outcomes.push(Outcome::Removed(old));
+        if edit.is_remove() {
+            match next.remove(kind, key) {
+                Some(mut old) => {
+                    let mut slot = None;
+                    if old.revision == revision {
+                        let value = std::mem::take(&mut old.value);
+                        match give_back(&mut by_key, edits, &stored, values, index, value) {
+                            Ok(setter) => slot = Some(setter),
+                            Err(value) => old.value = value,
+                        }
+                    }
+                    stored.push(index as u32);
+                    outcomes.push_previous(Outcomes::REMOVED, old, slot);
                 }
-                None => outcomes.push(Outcome::Absent),
-            },
-            Edit::Set { value, .. } | Edit::Restore { value, .. } => {
-                let (own_by, own_author, own_time) = match edit {
-                    Edit::Restore {
-                        by,
-                        author,
-                        time_ms,
-                        ..
-                    } => (*by, author.as_deref(), *time_ms),
-                    _ => (None, None, None),
-                };
-                let old = next.get(kind, key).cloned();
-                if old.as_ref().is_some_and(|old| &old.value == value) {
-                    outcomes.push(Outcome::Unchanged);
-                    continue;
+                None => outcomes.push(Outcomes::ABSENT),
+            }
+        } else {
+            let (own_by, own_author, own_time) = edit.own();
+            let Some(value) = values.take(index) else {
+                continue;
+            };
+            if next.get(kind, key).is_some_and(|old| old.value == value) {
+                values.put(index, value);
+                outcomes.push(Outcomes::UNCHANGED);
+                continue;
+            }
+            let old = next.insert(
+                kind,
+                key,
+                Entry {
+                    value,
+                    by: own_by.unwrap_or(options.by),
+                    author: own_author.or(options.author).map(str::to_owned),
+                    time_ms: own_time.unwrap_or(time_ms),
+                    revision,
+                },
+            );
+            stored.push(index as u32);
+            match old {
+                Some(mut old) => {
+                    let mut slot = None;
+                    if old.revision == revision {
+                        let value = std::mem::take(&mut old.value);
+                        match give_back(&mut by_key, edits, &stored, values, index, value) {
+                            Ok(setter) => slot = Some(setter),
+                            Err(value) => old.value = value,
+                        }
+                    }
+                    outcomes.push_previous(Outcomes::CHANGED, old, slot);
                 }
-                next.insert(
-                    kind,
-                    key,
-                    Entry {
-                        value: value.clone(),
-                        by: own_by.unwrap_or(options.by),
-                        author: own_author.or(options.author).map(str::to_owned),
-                        time_ms: own_time.unwrap_or(time_ms),
-                        revision,
-                    },
-                );
-                stored.push(WrittenEdit {
-                    op: "set",
-                    kind,
-                    key,
-                    value: Some(value),
-                    by: own_by,
-                    author: own_author,
-                    time_ms: own_time,
-                });
-                outcomes.push(match old {
-                    Some(old) => Outcome::Changed(old),
-                    None => Outcome::Created,
-                });
+                None => outcomes.push(Outcomes::CREATED),
             }
         }
     }
@@ -1891,10 +2521,12 @@ fn stage<'a>(
         }
     }
     for (index, edit) in edits.iter().enumerate() {
-        if matches!(edit, Edit::Remove { .. }) {
+        if edit.is_remove() {
             continue;
         }
-        if let Some(message) = clashes.get(&(edit.kind().to_owned(), edit.key().to_owned())) {
+        if !clashes.is_empty()
+            && let Some(message) = clashes.get(&(edit.kind().to_owned(), edit.key().to_owned()))
+        {
             errors.push(EditError {
                 index,
                 message: message.clone(),
@@ -1947,28 +2579,17 @@ fn stage<'a>(
 /// Write the snapshot of `set` and drop snapshots older than the previous
 /// one. A snapshot is a cache: failures are not errors.
 fn write_snapshot(directory: &Path, binary_id: &str, set: &AnnotationSet) {
-    let stored = StoredSnapshot {
-        format: SNAPSHOT_FORMAT.to_owned(),
+    let stored = WrittenSnapshot {
+        format: SNAPSHOT_FORMAT,
         version: FORMAT_VERSION,
-        binary_id: binary_id.to_owned(),
+        binary_id,
         revision: set.revision,
-        entries: set
-            .iter()
-            .map(|(kind, key, entry)| StoredEntry {
-                kind: kind.to_owned(),
-                key: key.to_owned(),
-                entry: entry.clone(),
-            })
-            .collect(),
+        entries: WrittenEntries(set),
     };
-    let Ok(body) = serde_json::to_vec(&stored) else {
-        return;
-    };
-    if publish(
-        directory,
-        &snapshot_path(directory, set.revision),
-        &framed(&body),
-    )
+    // Streamed: the snapshot of a large set is not built in memory.
+    if publish(directory, &snapshot_path(directory, set.revision), |out| {
+        write_framed(out, &stored).map(drop)
+    })
     .is_err()
     {
         return;
@@ -2020,11 +2641,34 @@ pub fn apply(
     apply_at(root, binary_id, edits, options, now_ms())
 }
 
+/// [`apply`] of a batch the caller gives up: its values move into the new
+/// set instead of being copied, so a large batch (a debug-file import) is
+/// held once while it is written.
+pub fn apply_owned(
+    root: &Path,
+    binary_id: &str,
+    edits: Vec<Edit>,
+    options: &WriteOptions<'_>,
+) -> Result<Applied> {
+    apply_owned_at(root, binary_id, edits, options, now_ms())
+}
+
 /// [`apply`] with the batch's time given by the caller.
 pub fn apply_at(
     root: &Path,
     binary_id: &str,
     edits: &[Edit],
+    options: &WriteOptions<'_>,
+    time_ms: u64,
+) -> Result<Applied> {
+    apply_owned_at(root, binary_id, edits.to_vec(), options, time_ms)
+}
+
+/// [`apply_owned`] with the batch's time given by the caller.
+pub fn apply_owned_at(
+    root: &Path,
+    binary_id: &str,
+    edits: Vec<Edit>,
     options: &WriteOptions<'_>,
     time_ms: u64,
 ) -> Result<Applied> {
@@ -2035,6 +2679,8 @@ pub fn apply_at(
         edits.len() <= MAX_ENTRIES,
         "a batch holds at most {MAX_ENTRIES} edits"
     );
+    let mut invalid = Some(invalid_edits(&edits));
+    let (edits, mut values) = split_batch(edits);
     let mut directory = None;
     for _ in 0..MAX_PUBLISH_ATTEMPTS {
         let current = load(root, &binary_id)?;
@@ -2046,7 +2692,15 @@ pub fn apply_at(
                 expected,
             });
         }
-        let staged = match stage(&current, edits, options, time_ms) {
+        if let Some(errors) = invalid.take()
+            && !errors.is_empty()
+        {
+            return Ok(Applied::Rejected {
+                revision: current.revision,
+                errors,
+            });
+        }
+        let staged = match stage(&current, &edits, &mut values, options, time_ms) {
             Ok(staged) => staged,
             Err(errors) => {
                 return Ok(Applied::Rejected {
@@ -2058,11 +2712,12 @@ pub fn apply_at(
         if staged.stored.is_empty() {
             return Ok(Applied::Unchanged {
                 revision: current.revision,
-                outcomes: staged.outcomes,
+                outcomes: staged.outcomes.into_vec(&Spare(Vec::new())),
             });
         }
         let revision = staged.next.revision;
-        let body = serde_json::to_vec(&WrittenRevision {
+        let spare = Spare::take(std::mem::take(&mut values));
+        let written = WrittenRevision {
             format: REVISION_FORMAT,
             version: FORMAT_VERSION,
             binary_id: &binary_id,
@@ -2070,10 +2725,19 @@ pub fn apply_at(
             time_ms,
             by: options.by,
             author: options.author,
-            edits: staged.stored,
-        })?;
+            edits: WrittenEdits {
+                edits: &edits,
+                values: &spare,
+                next: &staged.next,
+                stored: &staged.stored,
+            },
+        };
+        // The revision is written twice, never held: once to measure it
+        // (before the set directory is created), once into the staging
+        // file.
+        let length = json_len(&written)?;
         ensure!(
-            body.len() as u64 <= MAX_REVISION_BYTES,
+            length <= MAX_REVISION_BYTES,
             "the batch serializes to more than {MAX_REVISION_BYTES} bytes"
         );
         let directory = match &directory {
@@ -2082,14 +2746,15 @@ pub fn apply_at(
                 set_directory(root, &binary_id, true)?.context("creating the annotation set")?,
             ),
         };
-        // Framed in place: a large revision is not copied.
-        let mut body = body;
-        let digest = format!("{:x}", Sha256::digest(&body));
-        body.push(b'\n');
-        body.extend_from_slice(digest.as_bytes());
-        body.push(b'\n');
-        if !publish(directory, &log_path(directory, revision), &body)? {
+        let published = publish(directory, &log_path(directory, revision), |out| {
+            let body = write_framed(out, &written)?;
+            ensure!(body == length, "the revision changed while it was written");
+            Ok(())
+        })?;
+        if !published {
             // Another writer published this revision. Apply on its state.
+            values = spare.restore(edits.len());
+            unstage(staged.next, &edits, &mut values, &staged.stored);
             continue;
         }
         let next = Arc::new(staged.next);
@@ -2097,9 +2762,10 @@ pub fn apply_at(
         if revision % SNAPSHOT_INTERVAL == 0 {
             write_snapshot(directory, &binary_id, &next);
         }
+        drop(edits);
         return Ok(Applied::Applied {
             revision,
-            outcomes: staged.outcomes,
+            outcomes: staged.outcomes.into_vec(&spare),
         });
     }
     bail!("the annotation set changed {MAX_PUBLISH_ATTEMPTS} times while this batch waited")
@@ -2163,7 +2829,7 @@ mod private_windows_output_tests {
         assert!(set_directory(&root, &binary_id, false)?.is_some());
         assert!(set_directory(&root, &binary_id, true).is_err());
         let target = log_path(&directory, 1);
-        assert!(publish(&directory, &target, b"private annotation").is_err());
+        assert!(publish_bytes(&directory, &target, b"private annotation").is_err());
         assert!(!target.exists());
         assert_eq!(fs::read_dir(&temporary)?.count(), 1);
         fs::remove_dir_all(root)?;
@@ -2185,7 +2851,7 @@ mod private_windows_output_tests {
         );
         assert!(set_directory(&root, &binary_id, true).is_err());
         let target = log_path(&directory, 1);
-        assert!(publish(&directory, &target, b"private annotation").is_err());
+        assert!(publish_bytes(&directory, &target, b"private annotation").is_err());
         assert!(!target.exists());
         assert_eq!(fs::read_dir(directory.join("tmp"))?.count(), 0);
         fs::remove_dir_all(root)?;
@@ -2200,7 +2866,7 @@ mod private_windows_output_tests {
         set_directory(&root, &binary_id, true)?;
         windows_profile::verify_confidential_directory(&temporary)?;
         let target = log_path(&directory, 1);
-        assert!(publish(&directory, &target, b"private annotation")?);
+        assert!(publish_bytes(&directory, &target, b"private annotation")?);
         let file = File::open(&target)?;
         windows_profile::verify_private_file(&file)?;
         assert_eq!(fs::read(&target)?, b"private annotation");
@@ -2305,13 +2971,13 @@ mod private_output_tests {
         store::private_directory_builder(false).create(root.join("log"))?;
         store::private_directory_builder(false).create(root.join("tmp"))?;
         let target = root.join("log").join("0000000001.json");
-        assert!(publish(&root, &target, b"private annotation")?);
+        assert!(publish_bytes(&root, &target, b"private annotation")?);
         let file = File::open(&target)?;
         private_annotation_file(&file)?;
         assert_eq!(fs::read(&target)?, b"private annotation");
-        assert!(!publish(&root, &target, b"second writer")?);
+        assert!(!publish_bytes(&root, &target, b"second writer")?);
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
-        assert!(publish(&root, &target, b"must not publish").is_err());
+        assert!(publish_bytes(&root, &target, b"must not publish").is_err());
         assert_eq!(fs::read(&target)?, b"private annotation");
         fs::remove_dir_all(root)?;
         Ok(())
@@ -2329,7 +2995,7 @@ mod private_output_tests {
         store::private_directory_builder(false).create(root.join("tmp"))?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o777))?;
         let target = root.join("log").join("0000000001.json");
-        assert!(publish(&root, &target, b"confidential").is_err());
+        assert!(publish_bytes(&root, &target, b"confidential").is_err());
         assert!(!target.exists());
         assert_eq!(fs::read_dir(root.join("tmp"))?.count(), 0);
         fs::remove_dir_all(root)?;

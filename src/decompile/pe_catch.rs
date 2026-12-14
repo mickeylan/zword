@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::{
     AnalysisStatus, Block, CONTINUATION_ENTRY_WARNING, DETACHED_WARNING_PREFIX, ExceptionCleanup,
-    FunctionGraph,
+    FunctionGraph, MACHO_DETACHED_WARNING_PREFIX, MACHO_PAD_ENTRY_WARNING,
 };
 
 use super::SourceLine;
@@ -147,9 +147,49 @@ pub(super) fn warnings(graph: &FunctionGraph) -> Vec<String> {
     warnings
 }
 
+/// What a section renders: a PE continuation, or a Mach-O arm64 cleanup
+/// landing pad (semantic profile bit 71).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Continuation,
+    LandingPad,
+}
+
+impl Kind {
+    /// The words the function's reasons use for the section.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Continuation => "exception continuation",
+            Self::LandingPad => "landing pad",
+        }
+    }
+
+    /// The registers the routine may read before writing them: every one
+    /// for a continuation (each is shown by its name), and for a landing
+    /// pad those the Itanium C++ ABI and libunwind define at its entry.
+    pub(super) fn defined_live_ins(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Continuation => None,
+            Self::LandingPad => Some(&LANDING_PAD_LIVE_INS),
+        }
+    }
+}
+
+/// The registers defined at a Mach-O arm64 landing pad's entry: X0 (the
+/// exception object) and X1 (the selector), which the personality sets,
+/// and the stack pointer, the frame pointer, X19 to X28 and the low halves
+/// of V8 to V15 (D8 to D15), which the unwinder restores to their values at
+/// the protected call. The vector names here are SSA roots; the check in
+/// [`undefined_live_ins`] limits them to the restored bits.
+const LANDING_PAD_LIVE_INS: [&str; 22] = [
+    "x0", "x1", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "sp",
+    "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+];
+
 /// One continuation: the comment lines that say what names it, and the
 /// graph of the routine that starts there or the reason there is none.
 pub(super) struct Section {
+    pub kind: Kind,
     pub address: u64,
     pub notes: Vec<String>,
     pub graph: Result<FunctionGraph, String>,
@@ -206,6 +246,84 @@ fn open_filters(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
     open.into_iter().collect()
 }
 
+/// The cleanup evidence of a Mach-O arm64 graph whose LSDA names landing
+/// pads.
+fn macho_cleanup(graph: &FunctionGraph) -> Option<&ExceptionCleanup> {
+    if graph.format != "macho" || graph.architecture != "aarch64" {
+        return None;
+    }
+    let cleanup = graph.exception_cleanup.as_deref()?;
+    let evidence = &cleanup.evidence;
+    (evidence.lsda_address.is_some()
+        && evidence.pe_scope_table.is_none()
+        && evidence.go_recovery.is_none())
+    .then_some(cleanup)
+}
+
+/// The landing pads of the LSDA's cleanup rows (no action), in address
+/// order.
+fn pad_addresses(cleanup: &ExceptionCleanup) -> BTreeSet<u64> {
+    cleanup
+        .evidence
+        .call_sites
+        .iter()
+        .filter(|row| row.action.is_none())
+        .filter_map(|row| row.landing_pad)
+        .collect()
+}
+
+/// Whether the graph is a Mach-O arm64 function that the graph analysis
+/// left partial because the entry state of its cleanup landing pads is not
+/// modeled. Such a graph selects semantic profile bit 71.
+pub(crate) fn has_landing_pads(graph: &FunctionGraph) -> bool {
+    graph
+        .warnings
+        .iter()
+        .any(|warning| warning == MACHO_PAD_ENTRY_WARNING)
+        && macho_cleanup(graph).is_some_and(|cleanup| !pad_addresses(cleanup).is_empty())
+}
+
+/// The graph's warnings as they apply once the landing pads are rendered:
+/// without the warning that their entry state is unmodeled, and with each
+/// warning of their detached traversal under its own text. A traversal the
+/// evidence calls partial with no warning of its own is a gap of its own.
+pub(super) fn pad_warnings(graph: &FunctionGraph) -> Vec<String> {
+    let mut warnings: Vec<String> = graph
+        .warnings
+        .iter()
+        .filter(|warning| *warning != MACHO_PAD_ENTRY_WARNING)
+        .map(|warning| {
+            warning
+                .strip_prefix(MACHO_DETACHED_WARNING_PREFIX)
+                .unwrap_or(warning)
+                .to_owned()
+        })
+        .collect();
+    let silent = macho_cleanup(graph)
+        .is_some_and(|cleanup| cleanup.evidence.status != AnalysisStatus::Complete)
+        && !graph.warnings.iter().any(|warning| {
+            warning != MACHO_PAD_ENTRY_WARNING && warning.starts_with("Mach-O exception cleanup")
+        });
+    if silent {
+        warnings.push("Mach-O exception cleanup traversal is partial".to_owned());
+    }
+    warnings
+}
+
+/// The cleanup landing pads of `graph`, in address order. Empty unless
+/// `has_landing_pads`.
+pub(super) fn pad_sections(graph: &FunctionGraph) -> Vec<Section> {
+    if !has_landing_pads(graph) {
+        return Vec::new();
+    }
+    let Some(cleanup) = macho_cleanup(graph) else {
+        return Vec::new();
+    };
+    let warnings = pad_warnings(graph);
+    let pads = pad_addresses(cleanup);
+    build_sections(graph, cleanup, &pads, &warnings, Kind::LandingPad)
+}
+
 /// The continuations of `graph`, in address order. Empty unless
 /// `has_continuations`.
 pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
@@ -217,34 +335,61 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
     };
     let warnings = warnings(graph);
     let continuations = addresses(cleanup);
+    build_sections(
+        graph,
+        cleanup,
+        &continuations,
+        &warnings,
+        Kind::Continuation,
+    )
+}
+
+fn build_sections(
+    graph: &FunctionGraph,
+    cleanup: &ExceptionCleanup,
+    continuations: &BTreeSet<u64>,
+    warnings: &[String],
+    kind: Kind,
+) -> Vec<Section> {
     let budget = graph
         .instruction_count
         .saturating_mul(SECTION_INSTRUCTION_FACTOR)
         .max(MIN_SECTION_INSTRUCTIONS);
     let mut spent = 0usize;
+    let no_boundaries = BTreeSet::new();
     continuations
         .iter()
         .copied()
         .enumerate()
         .map(|(index, address)| {
+            let label = kind.label();
             let graph = if index >= MAX_SECTIONS {
-                Err(format!(
-                    "the function has more than {MAX_SECTIONS} exception continuations"
-                ))
+                Err(format!("the function has more than {MAX_SECTIONS} {label}s"))
             } else {
-                routine(graph, cleanup, address, &continuations, &warnings).and_then(|routine| {
+                // A landing pad that runs into another pad's code takes that
+                // code in: the registers there are what this pad left, not
+                // what the unwinder restores, so the other pad's routine
+                // would not model the transfer.
+                let boundaries = match kind {
+                    Kind::Continuation => continuations,
+                    Kind::LandingPad => &no_boundaries,
+                };
+                routine(graph, cleanup, address, boundaries, warnings).and_then(|routine| {
                     spent = spent.saturating_add(routine.instruction_count);
                     if spent > budget {
                         Err(format!(
-                            "the exception continuations together repeat more than {budget} instructions"
+                            "the {label}s together repeat more than {budget} instructions"
                         ))
                     } else {
                         Ok(routine)
                     }
                 })
             };
-            let mut open = open_filters(cleanup, address);
-            if let Ok(routine) = &graph {
+            let mut open = match kind {
+                Kind::Continuation => open_filters(cleanup, address),
+                Kind::LandingPad => Vec::new(),
+            };
+            if let (Kind::Continuation, Ok(routine)) = (kind, &graph) {
                 // A piece that ends at another continuation leaves the edge
                 // out instead of absorbing its code. The transfer is not
                 // modeled, and the function says so.
@@ -257,12 +402,16 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                     }
                 }
                 open.extend(edges.into_iter().map(|edge| format!(
-                    "the recovered control flow at exception continuation 0x{address:x} reaches exception continuation 0x{edge:x}; its code is analyzed as a separate routine, and the transfer is not modeled"
+                    "the recovered control flow at {label} 0x{address:x} reaches {label} 0x{edge:x}; its code is analyzed as a separate routine, and the transfer is not modeled"
                 )));
             }
-            let mut notes = notes(cleanup, address);
+            let mut notes = match kind {
+                Kind::Continuation => notes(cleanup, address),
+                Kind::LandingPad => pad_notes(cleanup, address),
+            };
             notes.extend(open.iter().map(|reason| format!("// not analyzed: {reason}")));
             Section {
+                kind,
                 address,
                 notes,
                 graph,
@@ -514,12 +663,94 @@ fn notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
     notes
 }
 
+/// The comment lines in front of a landing pad's routine.
+fn pad_notes(cleanup: &ExceptionCleanup, address: u64) -> Vec<String> {
+    let evidence = &cleanup.evidence;
+    let rows: Vec<_> = evidence
+        .call_sites
+        .iter()
+        .filter(|row| row.action.is_none() && row.landing_pad == Some(address))
+        .collect();
+    vec![
+        format!(
+            "// landing pad 0x{address:x}: cleanup code of this function that only an exception reaches, shown as a routine of its own"
+        ),
+        format!(
+            "// observed: the LSDA at 0x{:x} names this landing pad, with no action (cleanup), for the calls in {}",
+            evidence.lsda_address.unwrap_or(0),
+            listed(&rows, |row| format!(
+                "0x{:x}..0x{:x} (call-site record at file offset 0x{:x}, bytes {})",
+                row.protected_start, row.protected_end, row.file_offset, row.bytes
+            ))
+        ),
+        "// inferred (Itanium C++ ABI, libunwind): the personality enters here when an exception unwinds through one of those calls; x0 is the exception object and x1 the selector, sp, x29, x19 to x28 and d8 to d15 hold their values at that call, as the unwinder restores them, and every other register is undefined: the routine is partial if it reads one before writing it. A register shown by its name holds that entry value".to_owned(),
+    ]
+}
+
 /// The name the pipeline gives the routine and the name the text shows.
 pub(super) fn routine_names(address: u64) -> (String, String) {
     (
         format!("sub_{address:x}"),
         format!("exception_continuation_{address:x}"),
     )
+}
+
+/// [`routine_names`] for a section of `kind`.
+pub(super) fn routine_names_of(kind: Kind, address: u64) -> (String, String) {
+    match kind {
+        Kind::Continuation => routine_names(address),
+        Kind::LandingPad => (
+            format!("sub_{address:x}"),
+            format!("landing_pad_{address:x}"),
+        ),
+    }
+}
+
+/// The registers outside `defined` whose entry value the routine's text
+/// reads: a live-in value the printed text uses (`summary::real_uses`, as
+/// the routine's parameters are found under the same profile), named by
+/// its register, and `flags` or `nzcv` for the flags. `None` when the routine
+/// has no simplified function or emitter output, or bit demand is unknown.
+pub(super) fn undefined_live_ins(
+    function: Option<&super::hir::Function>,
+    emitted: Option<&super::pipeline::Emitted>,
+    call_boundaries: bool,
+    defined: &[&str],
+) -> Option<Vec<String>> {
+    use super::hir::Op;
+    use crate::ssa::Variable;
+    let function = function?;
+    let used = super::summary::real_uses(function, &emitted?.calls, call_boundaries);
+    let mut names = BTreeSet::new();
+    let demand = std::cell::OnceCell::new();
+    for (id, value) in function.values.iter().enumerate() {
+        if !used.get(id).copied().unwrap_or(false) {
+            continue;
+        }
+        let Op::LiveIn(var) = value.op else {
+            continue;
+        };
+        match function.vars.get(usize::from(var)).map(|var| &var.variable) {
+            Some(Variable::Register { root }) if !defined.contains(&root.as_str()) => {
+                names.insert(root.clone());
+            }
+            // Only the Mach-O arm64 set includes vector roots, V8-V15.
+            // Ask once per routine, and only for a live one of those.
+            Some(Variable::Register { root }) if root.starts_with('v') => {
+                let bits = demand
+                    .get_or_init(|| super::condense_demand::demanded_bits(function, true))
+                    .as_ref()?;
+                if bits[id] >> 64 != 0 {
+                    names.insert(format!("the upper half of {root}"));
+                }
+            }
+            Some(Variable::Nzcv | Variable::Flags) => {
+                names.insert(function.var_name(var));
+            }
+            _ => {}
+        }
+    }
+    Some(names.into_iter().collect())
 }
 
 pub(super) fn comment(text: String) -> SourceLine {
@@ -535,3 +766,7 @@ pub(super) fn comment(text: String) -> SourceLine {
 #[cfg(test)]
 #[path = "pe_catch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pe_catch_pad_tests.rs"]
+mod pad_tests;

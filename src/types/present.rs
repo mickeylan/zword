@@ -297,8 +297,13 @@ struct Context<'a> {
     /// Member lookups given up at the layout step budget on this page.
     member_lookups_cut: usize,
     /// The bytes of each field the struct-types layer's definitions name
-    /// (`field_10`); `None` when two structures give one name two widths.
-    struct_fields: HashMap<String, Option<u64>>,
+    /// (`field_10`), by name and by structure.
+    struct_fields: StructFields,
+    /// The struct-types layer's structure each identifier the text declares
+    /// a pointer to (`struct s_1000_1 *x0`): a field read through it has
+    /// that structure's width even when another structure gives the same
+    /// name another width.
+    struct_pointees: HashMap<String, Option<String>>,
     /// The bytes of the frame slots and globals the inferred-types layer
     /// names, from their declarations on the page (`named_widths`).
     named_widths: HashMap<String, u64>,
@@ -361,20 +366,44 @@ enum StoredDecl {
 
 /// The fields of the structures the struct-types layer defines above a
 /// function (`struct s_<entry>_<n> {` ... `uint32_t field_10;` ... `};`),
-/// with their bytes; a name two definitions give two widths is `None`.
-fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Option<u64>> {
-    let mut fields: HashMap<String, Option<u64>> = HashMap::new();
-    let mut inside = false;
+/// with their bytes, by name across every definition and by structure.
+#[derive(Debug, Default)]
+struct StructFields {
+    /// Each field name's bytes; a name two definitions give two widths is
+    /// `None`.
+    by_name: HashMap<String, Option<u64>>,
+    /// Each structure's fields (`s_1000_1` -> `field_0` -> bytes); a name
+    /// two definitions of one structure give two widths is `None`.
+    by_struct: HashMap<String, HashMap<String, Option<u64>>>,
+}
+
+fn note_width(fields: &mut HashMap<String, Option<u64>>, name: &str, bytes: u64) {
+    fields
+        .entry(name.to_owned())
+        .and_modify(|known| {
+            if *known != Some(bytes) {
+                *known = None;
+            }
+        })
+        .or_insert(Some(bytes));
+}
+
+fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> StructFields {
+    let mut fields = StructFields::default();
+    let mut inside: Option<String> = None;
     for line in lines {
         if line.starts_with("struct s_") && line.ends_with(" {") {
-            inside = true;
+            inside = line
+                .strip_prefix("struct ")
+                .and_then(|rest| rest.strip_suffix(" {"))
+                .map(str::to_owned);
             continue;
         }
-        if !inside {
+        let Some(structure) = inside.as_deref() else {
             continue;
-        }
+        };
         if line == "};" {
-            inside = false;
+            inside = None;
             continue;
         }
         let Some(rest) = line.trim().strip_suffix(';') else {
@@ -398,16 +427,81 @@ fn struct_fields<'l>(lines: impl Iterator<Item = &'l str>) -> HashMap<String, Op
         if !name.starts_with("field_") {
             continue;
         }
-        fields
-            .entry(name.to_owned())
-            .and_modify(|known| {
-                if *known != Some(bytes) {
-                    *known = None;
-                }
-            })
-            .or_insert(Some(bytes));
+        note_width(&mut fields.by_name, name, bytes);
+        note_width(
+            fields.by_struct.entry(structure.to_owned()).or_default(),
+            name,
+            bytes,
+        );
     }
     fields
+}
+
+/// The struct-types layer's structure a pointer declaration names
+/// (`struct s_1000_1 *` gives `s_1000_1`); None for any other type, a
+/// pointer to a pointer included.
+fn inferred_struct_pointee(declaration: &str) -> Option<&str> {
+    let head = declaration.trim().strip_suffix('*')?.trim_end();
+    let name = head.strip_prefix("struct ")?;
+    (name.starts_with("s_") && !name.contains([' ', '*'])).then_some(name)
+}
+
+/// The struct-types layer's structure each identifier the text declares
+/// as a pointer to one points to (`struct s_1000_1 *x0` in a header,
+/// `struct s_1000_1 *v1 = ...`), read like [`pointer_declarations`]. A name
+/// two declarations give two structures is `None`.
+fn struct_pointees<'a>(
+    lines: impl Iterator<Item = &'a SourceLine>,
+) -> HashMap<String, Option<String>> {
+    let mut pointees: HashMap<String, Option<String>> = HashMap::new();
+    for line in lines {
+        let mut tokens: Vec<_> = line.tokens.iter().collect();
+        tokens.sort_by_key(|token| token.start);
+        for (index, token) in tokens.iter().enumerate() {
+            if !matches!(token.kind, TokenKind::Param | TokenKind::Local) {
+                continue;
+            }
+            let start = token.start as usize;
+            let end = start + usize::from(token.len);
+            let Some(ident) = line.text.get(start..end) else {
+                continue;
+            };
+            let typed = previous_nonempty(&tokens, index).and_then(|previous| {
+                if previous.kind != TokenKind::Type {
+                    return None;
+                }
+                let previous_start = previous.start as usize;
+                let previous_end = previous_start + usize::from(previous.len);
+                if previous_end != start {
+                    return None;
+                }
+                let text = line.text.get(previous_start..previous_end)?;
+                (text.ends_with('*') && !text.starts_with('(')).then_some(text)
+            });
+            let header = (token.kind == TokenKind::Param)
+                .then(|| header_parameter_type(line, start, end))
+                .flatten()
+                .map(|(_, ty)| ty);
+            let Some(declaration) = typed
+                .or(header)
+                .or_else(|| declaration_prefix(&line.text, start, end))
+            else {
+                continue;
+            };
+            let Some(structure) = inferred_struct_pointee(declaration) else {
+                continue;
+            };
+            pointees
+                .entry(ident.to_owned())
+                .and_modify(|known| {
+                    if known.as_deref() != Some(structure) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(structure.to_owned()));
+        }
+    }
+    pointees
 }
 
 /// The bytes of each frame slot and global the inferred-types layer names
@@ -1274,6 +1368,7 @@ pub fn apply(
                 .chain(lines)
                 .map(|line| line.text.as_str()),
         ),
+        struct_pointees: struct_pointees(definitions.iter().chain(lines)),
         named_widths: named_widths(lines.iter().map(|line| line.text.as_str()), pointer_size),
         printed_pointers,
         used_variables: std::collections::BTreeSet::new(),
@@ -1648,6 +1743,23 @@ fn integer_class(ty: &Ty, abi: &Abi, resolver: &dyn Resolver, depth: usize) -> b
 }
 
 impl Context<'_> {
+    /// The bytes of the struct-types layer's field `name` read through
+    /// `ident` (`x0->field_0`): from the structure the text declares `ident`
+    /// to point to when it defines that field there, else from the name
+    /// when every definition gives it one width. None when neither tells.
+    fn inferred_field_width(&self, ident: &str, name: &str) -> Option<u64> {
+        let declared = self
+            .struct_pointees
+            .get(ident)
+            .and_then(Option::as_deref)
+            .and_then(|structure| self.struct_fields.by_struct.get(structure))
+            .and_then(|fields| fields.get(name).copied());
+        match declared {
+            Some(width) => width,
+            None => self.struct_fields.by_name.get(name).copied().flatten(),
+        }
+    }
+
     /// A reason the stored text's field accesses through the signature's
     /// parameter registers do not fit the signature's pointee types. None
     /// when every `param->field_<hex>` is a member of exactly that width at
@@ -1712,7 +1824,7 @@ impl Context<'_> {
                     ));
                     break 'lines;
                 };
-                let Some(Some(size)) = self.struct_fields.get(field_name).copied() else {
+                let Some(size) = self.inferred_field_width(ident, field_name) else {
                     conflict = Some(format!(
                         "the text reads {field_name} through {ident}, and its width is not known here"
                     ));
@@ -1916,8 +2028,20 @@ impl Context<'_> {
     fn function_name(&self, address: u64) -> Option<String> {
         if address == self.entry && self.signature_withheld {
             // The stored signature is not shown: its name must not rename
-            // the header either.
-            return None;
+            // the header either, unless a matched debug file gives it. Such
+            // a name is a symbol of the binary, evidence of its own that
+            // the prototype's types not fitting the text does not weaken
+            // (a stripped PDB names a function whose struct layouts it
+            // does not have).
+            let observed = self
+                .set
+                .get(store::SIGNATURE, &annotations::address_key(address))
+                .is_some_and(|entry| {
+                    store::provenance(self.set, &entry.value) == store::DEBUG_INFO
+                });
+            if !observed {
+                return None;
+            }
         }
         if self.set.function_name(address).is_some() {
             return None;
@@ -2030,17 +2154,19 @@ impl Context<'_> {
             .or(name)
             .map(|name| crate::ident::display(name).into_owned())
             .unwrap_or_else(|| original.to_owned());
-        // Parameter names as the body shows them.
+        // Parameter names as the body shows them. A parameter the
+        // prototype leaves unnamed (a decorated C++ name states no names)
+        // is printed as the body refers to it, its register.
         let mut shown_sig = sig.clone();
         if !counts_agree {
             shown_sig.params.truncate(covered);
         }
         for (index, (param, _)) in shown_sig.params.iter_mut().enumerate() {
             if let Some(register) = registers.get(index)
-                && self
-                    .vars
-                    .get(*register)
-                    .is_some_and(|var| var.name.as_deref() == Some(param.as_str()))
+                && self.vars.get(*register).is_some_and(|var| {
+                    var.name.as_deref() == Some(param.as_str())
+                        || (param.is_empty() && var.name.is_none())
+                })
             {
                 *param = self.display(register);
             }
@@ -2332,7 +2458,7 @@ impl Context<'_> {
         let start = base.start as usize;
         let arrow_at = start + usize::from(base.len);
         let ident = text.get(start..arrow_at)?;
-        if self.struct_fields.is_empty() || !self.vars.contains_key(ident) {
+        if self.struct_fields.by_name.is_empty() || !self.vars.contains_key(ident) {
             return None;
         }
         let (arrow, field) = (tokens.get(index + 1)?, tokens.get(index + 2)?);
@@ -2348,7 +2474,7 @@ impl Context<'_> {
         let end = field_at + usize::from(field.len);
         let name = text.get(field_at..end)?;
         let offset = i64::from_str_radix(name.strip_prefix("field_")?, 16).ok()?;
-        let size = (*self.struct_fields.get(name)?)?;
+        let size = self.inferred_field_width(ident, name)?;
         let ty = self.vars.get(ident)?.ty.clone();
         let pointee = match self.strip(&ty) {
             Ty::Pointer { to, .. } => *to,
@@ -4925,6 +5051,51 @@ mod tests {
         assert_eq!(shown[1], "    return (char*)out + 5;");
     }
 
+    /// A step of a pointer to a struct with no definition (a stripped PDB
+    /// names the class but not its layout) cannot be printed in elements.
+    /// It is left as printed and listed, so the answer stays partial: a
+    /// `(char*)` here would leave the variable's other uses scaled by a
+    /// size C does not know.
+    #[test]
+    fn a_step_of_an_undefined_pointee_is_left_and_reported() {
+        let set = signature_set("", "long add(const char *s, struct opaque *self)");
+        let body = tokened(
+            "    return rsi + 0x198;",
+            &[
+                (4, 6, TokenKind::Keyword),
+                (11, 3, TokenKind::Param),
+                (15, 1, TokenKind::Operator),
+                (17, 5, TokenKind::Literal),
+            ],
+        );
+        let (shown, summary) = shown_lines(&set, &[h3_header(), body], true);
+        assert_eq!(shown[1], "    return self + 0x198;");
+        assert_eq!(summary["pointer_steps"]["status"], "partial", "{summary}");
+        let rows = summary["pointer_steps"]["unresolved"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|row| row["variable"] == "rsi"
+                && row["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("no known element size"))),
+            "{summary}"
+        );
+        assert!(unresolved_step_reason(&summary).is_some());
+    }
+
+    /// A prototype parameter without a name (a decorated C++ name states
+    /// none) is printed as the body refers to it.
+    #[test]
+    fn an_unnamed_prototype_parameter_keeps_its_register_name() {
+        let set = signature_set("", "long add(const char *, int)");
+        let body = tokened(
+            "    return rsi;",
+            &[(4, 6, TokenKind::Keyword), (11, 3, TokenKind::Param)],
+        );
+        let (shown, _) = shown_lines(&set, &[h3_header(), body], true);
+        assert_eq!(shown[0], "long add(const char *rdi, int rsi) {");
+        assert_eq!(shown[1], "    return rsi;");
+    }
+
     /// `Add` of a wrapped negative constant is a negative step, and
     /// `Subtract` of one is a positive step.
     #[test]
@@ -5238,6 +5409,104 @@ mod tests {
         assert_eq!(shown[4], "    return rdi->field_4;");
         assert!(summary["signature"]["withheld"].is_string(), "{summary}");
         assert_eq!(summary["partial"], true, "{summary}");
+    }
+
+    /// Two guessed structures that give one field name two widths (issue
+    /// #66): the header says which one each parameter points to, so a
+    /// prototype whose types match is shown with its members, and one whose
+    /// types do not is still withheld.
+    #[test]
+    fn a_field_name_two_guessed_structures_share_takes_the_declared_ones_width() {
+        let declarations = "struct A { unsigned long long first; unsigned long long second; };\
+             struct B { unsigned int first; unsigned int second; };";
+        let lines = || -> Vec<SourceLine> {
+            [
+                "struct s_1000_1 {",
+                "    uint64_t field_0;",
+                "    uint64_t field_8;",
+                "};",
+                "struct s_1000_2 {",
+                "    uint32_t field_0;",
+                "    uint32_t field_4;",
+                "};",
+                "uint64_t sub_1000(struct s_1000_1 *rdi, struct s_1000_2 *rsi) {",
+                "    return rdi->field_8 + rdi->field_0 + (rsi->field_0 + (uint64_t)rsi->field_4);",
+                "}",
+            ]
+            .into_iter()
+            .map(lexed)
+            .collect()
+        };
+        let set = signature_set(
+            declarations,
+            "unsigned long long mix(struct A *a, struct B *b)",
+        );
+        let (shown, summary) = shown_lines(&set, &lines(), true);
+        assert!(summary["signature"]["withheld"].is_null(), "{summary}");
+        assert_eq!(
+            shown[8],
+            "unsigned long long mix(struct A *a, struct B *b) {"
+        );
+        assert_eq!(
+            shown[9],
+            "    return a->second + a->first + (b->first + (uint64_t)b->second);"
+        );
+
+        // The structures swapped: `a->first` would be 4 bytes where the
+        // text reads 8, so the prototype is withheld as before.
+        let set = signature_set(
+            declarations,
+            "unsigned long long mix(struct B *a, struct A *b)",
+        );
+        let (shown, summary) = shown_lines(&set, &lines(), true);
+        assert!(summary["signature"]["withheld"].is_string(), "{summary}");
+        assert_eq!(summary["partial"], true, "{summary}");
+        assert_eq!(
+            shown[8],
+            "uint64_t sub_1000(struct s_1000_1 *rdi, struct s_1000_2 *rsi) {"
+        );
+
+        // Without a declaration that names the structure, the name alone
+        // gives no width: withheld, as before.
+        let mut undeclared = lines();
+        undeclared[8] = lexed("uint64_t sub_1000(uint64_t rdi, uint64_t rsi) {");
+        let set = signature_set(
+            declarations,
+            "unsigned long long mix(struct A *a, struct B *b)",
+        );
+        let (_, summary) = shown_lines(&set, &undeclared, true);
+        assert!(summary["signature"]["withheld"].is_string(), "{summary}");
+    }
+
+    /// A typed local's inferred field takes the width of the guessed
+    /// structure its declaration names when another one gives the same
+    /// field name another width.
+    #[test]
+    fn a_typed_locals_shared_field_name_takes_its_structures_width() {
+        let set = pointer_set(
+            "struct A { unsigned long long first; unsigned long long second; };\
+             struct B { unsigned int first; unsigned int second; };",
+            "v1",
+            "struct B *",
+        );
+        let lines: Vec<SourceLine> = [
+            "struct s_1000_1 {",
+            "    uint64_t field_0;",
+            "};",
+            "struct s_1000_2 {",
+            "    uint32_t field_0;",
+            "    uint32_t field_4;",
+            "};",
+            "uint64_t sub_1000(uint64_t rdi) {",
+            "    struct s_1000_2 *v1 = rdi;",
+            "    return v1->field_0 + v1->field_4;",
+            "}",
+        ]
+        .into_iter()
+        .map(lexed)
+        .collect();
+        let (shown, _) = shown_lines(&set, &lines, true);
+        assert_eq!(shown[9], "    return v1->first + v1->second;");
     }
 
     /// Tokens as the native emitter gives them: a type token before a body

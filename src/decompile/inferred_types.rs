@@ -278,6 +278,10 @@ type Readers = super::by_value::ByValue<User>;
 struct Pass<'a> {
     function: &'a Function,
     tree: &'a Tree,
+    /// The entry-spill-types layer: whether the library-types pass prints
+    /// a value as a pointer. An addition with such a value is no step of an
+    /// integer: C has no pointer plus pointer.
+    library_pointer: Option<&'a dyn Fn(ValueId) -> bool>,
     users: Readers,
     /// The readers the text prints: `users` without the operands the HIR
     /// keeps for state the text does not show (a call's or a return's
@@ -327,10 +331,12 @@ pub fn infer(
     arrays: bool,
     casts: bool,
     uses: bool,
+    library_pointer: Option<&dyn Fn(ValueId) -> bool>,
 ) -> Inferred {
     let mut pass = Pass {
         function,
         tree,
+        library_pointer,
         users: Readers::default(),
         printed: Readers::default(),
         exact,
@@ -391,14 +397,15 @@ pub fn infer(
             }
         }
     }
-    let mut entry: Vec<(VarId, Vec<ValueId>)> = Vec::new();
+    // Most registers have one entry value: the lists stay inline.
+    let mut entry: Vec<(VarId, smallvec::SmallVec<[ValueId; 2]>)> = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         if let Op::LiveIn(var) = value.op
             && value.class == Class::Int
         {
             match entry.iter_mut().find(|(register, _)| *register == var) {
                 Some((_, values)) => values.push(id as ValueId),
-                None => entry.push((var, vec![id as ValueId])),
+                None => entry.push((var, smallvec::smallvec![id as ValueId])),
             }
         }
     }
@@ -453,7 +460,7 @@ pub fn infer(
             && !typed_param(register)
             && values.iter().all(|&id| function.value(id).bits == 64)
         {
-            nodes.push((Owner::Param(register), values));
+            nodes.push((Owner::Param(register), values.into_vec()));
         }
     }
     if !pointers {

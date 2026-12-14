@@ -275,6 +275,29 @@ pub(crate) struct MachSymtab {
 pub(crate) struct MachDysymtab {
     pub external_defined: (u32, u32),
     pub undefined: (u32, u32),
+    /// `indirectsymoff` and `nindirectsyms`, when the command holds them.
+    pub indirect: Option<(u64, u32)>,
+}
+
+/// One section header as its segment command declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MachSection {
+    pub segment: String,
+    pub name: String,
+    pub address: u64,
+    pub size: u64,
+    /// The header's `offset` field (image-relative; 0 for no file bytes).
+    pub offset: u64,
+    pub flags: u32,
+}
+
+/// Where a load command places the export trie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MachExportTrie {
+    /// `LC_DYLD_EXPORTS_TRIE` or `LC_DYLD_INFO` (`export_off`).
+    pub command: &'static str,
+    pub offset: u64,
+    pub size: u64,
 }
 
 pub(crate) struct Mach {
@@ -288,6 +311,11 @@ pub(crate) struct Mach {
     pub libraries: Vec<String>,
     /// Section names in load-command order (`n_sect` 1 first).
     pub section_names: Vec<String>,
+    /// Every section header in load-command order, zero-fill included.
+    pub section_table: Vec<MachSection>,
+    /// Export tries the load commands declare with a nonzero size, in
+    /// load-command order (at most four are kept).
+    pub export_tries: Vec<MachExportTrie>,
 }
 
 pub(crate) enum Details {
@@ -680,6 +708,9 @@ const LC_SEGMENT: u32 = 0x1;
 const LC_SYMTAB: u32 = 0x2;
 const LC_DYSYMTAB: u32 = 0xb;
 const LC_SEGMENT_64: u32 = 0x19;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 const DYLIB_COMMANDS: [u32; 5] = [0xc, 0x8000_0018, 0x8000_001f, 0x20, 0x8000_0023];
 
 fn parse_macho(source: &mut Source, endian: Endian) -> Result<Layout> {
@@ -703,6 +734,8 @@ fn parse_macho(source: &mut Source, endian: Endian) -> Result<Layout> {
     let mut libraries = Vec::new();
     let mut symtab = None;
     let mut dysymtab = None;
+    let mut export_tries = Vec::new();
+    let mut section_table = Vec::new();
     let mut at = 0_usize;
     for index in 0..command_count {
         if at + 8 > commands.len() {
@@ -787,6 +820,14 @@ fn parse_macho(source: &mut Source, endian: Endian) -> Result<Layout> {
                         name.clone()
                     };
                     section_names.push(format!("{owner},{section_name}"));
+                    section_table.push(MachSection {
+                        segment: owner.clone(),
+                        name: section_name.clone(),
+                        address: section_address,
+                        size,
+                        offset,
+                        flags,
+                    });
                     // Zero-fill section types have no file bytes.
                     if matches!(flags & 0xff, 0x1 | 0xc | 0x12) || size == 0 || offset == 0 {
                         continue;
@@ -815,7 +856,29 @@ fn parse_macho(source: &mut Source, endian: Endian) -> Result<Layout> {
                 dysymtab = Some(MachDysymtab {
                     external_defined: (endian.u32(body, 16), endian.u32(body, 20)),
                     undefined: (endian.u32(body, 24), endian.u32(body, 28)),
+                    indirect: (body.len() >= 64)
+                        .then(|| (endian.u32(body, 56) as u64, endian.u32(body, 60))),
                 });
+            }
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY if body.len() >= 48 => {
+                let (offset, size) = (endian.u32(body, 40) as u64, endian.u32(body, 44) as u64);
+                if size != 0 && export_tries.len() < 4 {
+                    export_tries.push(MachExportTrie {
+                        command: "LC_DYLD_INFO",
+                        offset,
+                        size,
+                    });
+                }
+            }
+            LC_DYLD_EXPORTS_TRIE if body.len() >= 16 => {
+                let (offset, size) = (endian.u32(body, 8) as u64, endian.u32(body, 12) as u64);
+                if size != 0 && export_tries.len() < 4 {
+                    export_tries.push(MachExportTrie {
+                        command: "LC_DYLD_EXPORTS_TRIE",
+                        offset,
+                        size,
+                    });
+                }
             }
             command if DYLIB_COMMANDS.contains(&command) && body.len() >= 24 => {
                 let name_at = endian.u32(body, 8) as usize;
@@ -846,6 +909,8 @@ fn parse_macho(source: &mut Source, endian: Endian) -> Result<Layout> {
             dysymtab,
             libraries,
             section_names,
+            section_table,
+            export_tries,
         }),
     })
 }

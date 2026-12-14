@@ -2136,7 +2136,28 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 return self.finish_float(destination, result & mask(width));
             }
             Aarch64FloatOp::SquareRoot => f(0)?.sqrt(),
-            Aarch64FloatOp::Compare | Aarch64FloatOp::CompareSignaling => {
+            // FPAbs keeps a NaN's sign under FEAT_AFP's FPCR.AH.
+            Aarch64FloatOp::AbsoluteDifference if fpcr & 0b10 != 0 => {
+                return Err(Stop::Unmodeled("FABD under FPCR.AH".to_owned()));
+            }
+            Aarch64FloatOp::AbsoluteDifference => {
+                let difference = f(0)? - f(1)?;
+                let encoded = if bits == 32 {
+                    u128::from((difference as f32).to_bits())
+                } else {
+                    u128::from(difference.to_bits())
+                };
+                return self.finish_float(destination, encoded & !(1u128 << (bits - 1)));
+            }
+            Aarch64FloatOp::ConditionalCompare { code, fallback, .. }
+                if !aarch64_condition(&self.machine.nzcv, code)? =>
+            {
+                self.pending.push(Pending::Nzcv(Nzcv::from_bits(fallback)));
+                return Ok(());
+            }
+            Aarch64FloatOp::Compare
+            | Aarch64FloatOp::CompareSignaling
+            | Aarch64FloatOp::ConditionalCompare { .. } => {
                 let (a, b) = (f(0)?, f(1)?);
                 let nzcv = if a.is_nan() || b.is_nan() {
                     0b0011

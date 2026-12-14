@@ -131,6 +131,9 @@ pub const COMPARE_ZERO_EXTENDED: RuleId = 77;
 pub const SELECT_CONSTANT_CONDITION: RuleId = 80;
 pub const SELECT_SAME: RuleId = 81;
 pub const SELECT_BOOL: RuleId = 82;
+pub const SELECT_REPEATED_INTEGER_COMPARE: RuleId = 83;
+pub const SELECT_EQUAL_ZERO: RuleId = 84;
+pub const SELECT_EQUAL_SUBTRACT_ZERO: RuleId = 85;
 pub const FLAGS_ZERO_COUNT: RuleId = 90;
 pub const FLAG_BIT_RECIPE: RuleId = 91;
 pub const FLAG_BIT_OVER_SELECT: RuleId = 92;
@@ -220,6 +223,17 @@ pub static RULES: &[Rule] = &[
     rule!(SELECT_CONSTANT_CONDITION, Select, select_constant_condition),
     rule!(SELECT_SAME, Select, select_same),
     rule!(SELECT_BOOL, Select, select_bool),
+    rule!(
+        SELECT_REPEATED_INTEGER_COMPARE,
+        Select,
+        select_repeated_integer_compare
+    ),
+    rule!(SELECT_EQUAL_ZERO, Select, select_equal_zero),
+    rule!(
+        SELECT_EQUAL_SUBTRACT_ZERO,
+        Select,
+        select_equal_subtract_zero
+    ),
     rule!(FLAGS_ZERO_COUNT, Flags, flags_zero_count),
     rule!(FLAG_BIT_RECIPE, FlagBit, flag_bit_recipe, condition),
     rule!(
@@ -1154,6 +1168,177 @@ fn select_bool(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     }))
 }
 
+fn integer_compare(cx: &mut Cx<'_>, value: ValueId) -> Option<(Pred, ValueId, ValueId)> {
+    let Op::Cmp { pred, a, b } = cx.op(value) else {
+        return None;
+    };
+    (cx.bits(value) == 1
+        && cx.class(value) == Class::Int
+        && cx.class(a) == Class::Int
+        && cx.class(b) == Class::Int
+        && cx.bits(a) == cx.bits(b))
+    .then_some((pred, a, b))
+}
+
+/// An arm can stop referring to a leaf or to an integer view of a value
+/// the surviving condition still reads. An independent load must survive.
+fn compare_arm_can_drop(cx: &mut Cx<'_>, mut value: ValueId, a: ValueId, b: ValueId) -> bool {
+    for _ in 0..4 {
+        if cx.same(value, a) || cx.same(value, b) {
+            return true;
+        }
+        match cx.op(value) {
+            Op::Ext { v, .. } | Op::Extract { v, .. } => value = v,
+            op => return op.is_leaf(),
+        }
+    }
+    false
+}
+
+/// Consecutive predicated writes can leave an unreachable fallback in a
+/// nested select. Resolve the inner select only under the outer arm's
+/// proven integer predicate.
+fn select_repeated_integer_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Select { c, t, f } = cx.op(v) else {
+        return None;
+    };
+    (cx.class(v) == Class::Int).then_some(())?;
+    let (outer_pred, a, b) = integer_compare(cx, c)?;
+    for (outer_truth, inner) in [(true, t), (false, f)] {
+        let Op::Select {
+            c: inner_condition,
+            t: inner_true,
+            f: inner_false,
+        } = cx.op(inner)
+        else {
+            continue;
+        };
+        let Some((inner_pred, x, y)) = integer_compare(cx, inner_condition) else {
+            continue;
+        };
+        let inner_pred = if cx.same(a, x) && cx.same(b, y) {
+            inner_pred
+        } else if cx.same(a, y) && cx.same(b, x) {
+            swap(inner_pred)
+        } else {
+            continue;
+        };
+        let inner_truth = if inner_pred == outer_pred {
+            outer_truth
+        } else if inner_pred == negate(outer_pred) {
+            !outer_truth
+        } else {
+            continue;
+        };
+        let (chosen, discarded) = if inner_truth {
+            (inner_true, inner_false)
+        } else {
+            (inner_false, inner_true)
+        };
+        if cx.constant(chosen).is_none() || !compare_arm_can_drop(cx, discarded, a, b) {
+            continue;
+        }
+        cx.consume(inner);
+        cx.consume(inner_condition);
+        return Some(Action::Rewrite(if outer_truth {
+            Op::Select { c, t: chosen, f }
+        } else {
+            Op::Select { c, t, f: chosen }
+        }));
+    }
+    None
+}
+
+/// On the equality arm of `x == 0`, the value of `x` and its
+/// integer extensions or extracts is zero.
+fn select_equal_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Select { c, t, f } = cx.op(v) else {
+        return None;
+    };
+    (cx.class(v) == Class::Int).then_some(())?;
+    let (pred, a, b) = integer_compare(cx, c)?;
+    let (compared, zero) = if cx.constant(b) == Some(0) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (cx.constant(zero) == Some(0)).then_some(())?;
+    let (fallback, other) = match pred {
+        Pred::Eq => (t, f),
+        Pred::Ne => (f, t),
+        _ => return None,
+    };
+    cx.constant(other)?;
+    let mut value = fallback;
+    for _ in 0..4 {
+        if cx.same(value, compared) {
+            let bits = cx.bits(v);
+            let zero = cx.make_const(0, bits)?;
+            cx.consume(fallback);
+            return Some(Action::Rewrite(match pred {
+                Pred::Eq => Op::Select { c, t: zero, f },
+                _ => Op::Select { c, t, f: zero },
+            }));
+        }
+        match cx.op(value) {
+            Op::Ext { v, .. } | Op::Extract { v, .. } => value = v,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// On the equality arm of `x == k`, `x - k` is zero: an ARM32 `SUBS`
+/// that sets both the destination and Z, then a predicated write of an
+/// immediate on NE. The subtraction must read the compared SSA value
+/// itself at the comparison's width, so a narrower view of a wider value
+/// never qualifies; `x + c` qualifies when `c` is `-k` at that width, the
+/// form `sub_constant` gives `x - k`. Modular wraparound keeps `k - k`
+/// zero. Only the pure subtraction leaves the arm: the comparison still
+/// reads `x`, including a load or call result.
+fn select_equal_subtract_zero(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
+    let Op::Select { c, t, f } = cx.op(v) else {
+        return None;
+    };
+    (cx.class(v) == Class::Int).then_some(())?;
+    let (pred, a, b) = integer_compare(cx, c)?;
+    let (difference, other) = match pred {
+        Pred::Eq => (t, f),
+        Pred::Ne => (f, t),
+        _ => return None,
+    };
+    cx.constant(other)?;
+    let bits = cx.bits(v);
+    let (op, x, right) = cx.bin(difference)?;
+    if cx.class(difference) != Class::Int
+        || cx.bits(difference) != bits
+        || cx.bits(a) != bits
+        || cx.bits(x) != bits
+        || cx.bits(right) != bits
+    {
+        return None;
+    }
+    let subtracted = match op {
+        BinaryOp::Subtract => cx.constant(right)?,
+        BinaryOp::Add => cx.constant(right)?.wrapping_neg() & low_mask(bits),
+        _ => return None,
+    };
+    let tested = if cx.same(x, a) {
+        cx.constant(b)?
+    } else if cx.same(x, b) {
+        cx.constant(a)?
+    } else {
+        return None;
+    };
+    (tested == subtracted).then_some(())?;
+    let zero = cx.make_const(0, bits)?;
+    cx.consume(difference);
+    Some(Action::Rewrite(match pred {
+        Pred::Eq => Op::Select { c, t: zero, f },
+        _ => Op::Select { c, t, f: zero },
+    }))
+}
+
 // Flags.
 
 struct FlagsDef {
@@ -1422,7 +1607,7 @@ fn cond_float_compare(cx: &mut Cx<'_>, v: ValueId) -> Option<Action> {
     };
     let compares = match cx.intrinsic(name)? {
         IntrinsicDef::Effect { effect, writes, .. } => {
-            matches!(effect.as_ref(), Effect::Aarch64Float { op, .. } if op.is_comparison())
+            matches!(effect.as_ref(), Effect::Aarch64Float { op, .. } if op.is_unconditional_comparison())
                 && writes
                     .get(usize::from(index))
                     .is_some_and(|&var| cx.is_variable(var, &Variable::Nzcv))

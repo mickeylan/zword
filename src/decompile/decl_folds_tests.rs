@@ -1,9 +1,10 @@
 //! Declaration typing and expression folds of the use-types layer
 //! (`PassSet::USE_TYPES`, profile bit 37): each case is an ELF x86-64
 //! function given by its instruction bytes, printed under the dispatcher
-//! before the layer and under `current()`. The expected text is worked out
-//! from the listing beside the case: what C computes from the new text is
-//! the value the old text states.
+//! before the layer and under the one before the source-expressions
+//! layer. The expected text is worked out from the listing beside the
+//! case: what C computes from the new text is the value the old text
+//! states.
 
 use super::calls::CalleeSource;
 use super::literals::{LiteralSource, StringWindow};
@@ -140,7 +141,9 @@ fn run_with(graph: &FunctionGraph, dispatcher: &'static SemanticProfile, image: 
 /// The text before the layer and with it.
 fn texts(graph: FunctionGraph, image: &Image) -> (String, String) {
     let before = run_with(&graph, profile::before_use_types(), image);
-    let after = run_with(&graph, profile::current(), image);
+    // The layers above use types up to the source-expressions layer,
+    // which prints an `if` whose arms only set one variable as `?:`.
+    let after = run_with(&graph, profile::before_source_expressions(), image);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);

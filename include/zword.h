@@ -237,6 +237,15 @@ static void zw_store(int bits, zw_u128 addr, zw_u128 v) {
     unsigned char *p = (unsigned char *)(uintptr_t)(uint64_t)addr;
     for (int i = 0; i < bits / 8; i++) p[i] = (unsigned char)(v >> (8 * i));
 }
+/* The System V x86-64 variadic prologue, `__x86_save_vector_arguments(p, c)`
+ * (source-expressions layer): when `c` holds (al, the number of vector
+ * registers the caller passed, is not zero), xmm0..xmm7 as they were at
+ * entry are stored from `p` on, 16 bytes each, in order. */
+static void zw_save_vector_arguments(zw_u128 area, int c) {
+    const uint128_t *saved[8] = {&xmm0, &xmm1, &xmm2, &xmm3, &xmm4, &xmm5, &xmm6, &xmm7};
+    if (!c) return;
+    for (int i = 0; i < 8; i++) zw_store(128, area + (zw_u128)(16 * i), *saved[i]);
+}
 static zw_u128 zw_bswap(int lane, int bits, zw_u128 a) {
     zw_u128 r = 0;
     for (int base = 0; base < bits; base += lane)
@@ -789,17 +798,35 @@ static zw_state zw_x86_float(const char *name, zw_state s) {
 }
 #endif
 
-/* X86WideMultiply and X86Divide at 32 and 64 bits on a register operand,
- * x86 string stores and moves (direction flag clear), CPUID and RDTSC on an
- * x86-64 host, AArch64 RBIT and the x86 bit counts above. Everything else
- * stops: its operands are not all in the text. */
+/* The explicit operand of an x86 one-operand multiply or divide
+ * (`x86_wide_multiply_`, `x86_divide_`), which also read RAX, and RDX for a
+ * divide. Text of the explicit-operands layer (profile bit 46) gives the
+ * operand as `src`, the value the instruction reads, whatever it is
+ * (`src=rdx`, `src=*(uint64_t*)(rcx + 8)`), and names only those implicit
+ * registers. Earlier text named every register the instruction reads, so an
+ * operand that is RAX or RDX left no register of its own (`mul rdx` printed
+ * `rax=..., rdx=...`) and a memory operand left only its address registers;
+ * there the one general register besides RAX and RDX is taken, as before,
+ * and every other form stops. */
+static uint64_t zw_explicit_operand(zw_state s, int divide) {
+    zw_u128 implicit = ZW_HAS(rax) | (divide ? ZW_HAS(rdx) : 0);
+    if ((s.set & implicit) != implicit) zr_stop("effect input is not in the text");
+    if (s.set & ZW_HAS(src)) return s.src;
+    return zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx));
+}
+
+/* X86WideMultiply and X86Divide at 32 and 64 bits on the operand `src`
+ * gives, or a register operand of the text before it (above), x86 string
+ * stores and moves (direction flag clear), CPUID and RDTSC on an x86-64
+ * host, AArch64 RBIT and the x86 bit counts above. Everything else stops:
+ * its operands are not all in the text. */
 static zw_state zw_effect(const char *name, zw_state s) {
     zw_state o = s;
     int bits = zw_bits_of(name);
     if (zw_starts(name, "x86_bit_count_")) return zw_x86_bit_count(name, bits, s);
     if (zw_starts(name, "aarch64_reverse_bits_")) return zw_a64_reverse_bits(bits, s);
     if (zw_starts(name, "x86_wide_multiply_") && (bits == 32 || bits == 64)) {
-        uint64_t m = zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx));
+        uint64_t m = zw_explicit_operand(s, 0);
         if (zw_has(name, "signed")) {
             int128_t p = (int128_t)(int64_t)(uint64_t)zw_sign(bits, s.rax) * (int128_t)(int64_t)(uint64_t)zw_sign(bits, m);
             o.rax = (uint64_t)((zw_u128)p & zw_mask(bits));
@@ -812,7 +839,7 @@ static zw_state zw_effect(const char *name, zw_state s) {
         return o;
     }
     if (zw_starts(name, "x86_divide_") && (bits == 32 || bits == 64)) {
-        uint64_t d = zw_operand(s, ZW_HAS(rax) | ZW_HAS(rdx)) & (uint64_t)zw_mask(bits);
+        uint64_t d = zw_explicit_operand(s, 1) & (uint64_t)zw_mask(bits);
         if (d == 0) zr_stop("divide by zero");
         zw_u128 n = ((zw_u128)(s.rdx & (uint64_t)zw_mask(bits)) << bits) | (s.rax & (uint64_t)zw_mask(bits));
         if (zw_has(name, "signed")) {

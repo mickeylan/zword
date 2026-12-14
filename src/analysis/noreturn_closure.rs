@@ -43,8 +43,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    FunctionGraph, InstructionSet, NoReturnProof, direct_record_target, examine_no_return,
-    hybrid_scope, named_noreturn_target, noreturn_calls_by, proof_evidence, proof_graph, stub_slot,
+    FunctionGraph, InstructionSet, NoReturnProof, closure_limits, direct_record_target,
+    examine_no_return, hybrid_scope, named_noreturn_target, noreturn_calls_by, proof_evidence,
+    proof_graph, stub_slot,
 };
 use crate::image::Image;
 
@@ -74,7 +75,7 @@ pub(super) fn calls(
     graph: &FunctionGraph,
     isa: InstructionSet,
 ) -> Vec<(u64, String)> {
-    noreturn_calls_by(image, graph, isa, &mut |target| {
+    noreturn_calls_by(image, graph, isa, true, &mut |target| {
         target_evidence(image, target, isa)
     })
     .into_iter()
@@ -91,15 +92,22 @@ fn target_evidence(image: &Image, target: u64, isa: InstructionSet) -> Option<(S
 
 /// The closure's proof that the function at `target` does not return.
 pub(super) fn proof(image: &Image, target: u64, isa: InstructionSet) -> Option<NoReturnProof> {
-    if let Some(known) = image.noreturn_closure_proof(target) {
+    let limits = closure_limits::active();
+    // Mach-O varies by the treatment of truncated traversals, ELF by
+    // whether a system call continues. Each image has only one format,
+    // so its two existing slots suffice. The latter never changes limits.
+    let slot = limits || super::linux_syscalls::active();
+    if let Some(known) = image.noreturn_closure_proof(target, slot) {
         return known;
     }
-    if image.noreturn_closure_closed() || !is_candidate(image, target, isa) {
+    if image.noreturn_closure_closed(slot) || !is_candidate(image, target, isa) {
         return None;
     }
     let mut search = Search {
         image,
         isa,
+        limits,
+        slot,
         unstored: HashMap::new(),
         open: HashMap::new(),
         callees: Vec::new(),
@@ -190,6 +198,10 @@ struct Frame {
 struct Search<'a> {
     image: &'a Image,
     isa: InstructionSet,
+    /// Whether to examine truncated Mach-O traversals.
+    limits: bool,
+    /// The cache slot for this image and proof setting.
+    slot: bool,
     /// Answers the image did not take because its closure closed during
     /// this search (see the module's bounds): kept so that the search ends
     /// with what it found.
@@ -210,7 +222,7 @@ impl Search<'_> {
         self.unstored
             .get(&target)
             .copied()
-            .or_else(|| self.image.noreturn_closure_proof(target))
+            .or_else(|| self.image.noreturn_closure_proof(target, self.slot))
     }
 
     /// Settle the answers of one component and remember them for the
@@ -218,7 +230,10 @@ impl Search<'_> {
     /// answer settled after that may be "may return" only because the
     /// search stopped looking.
     fn conclude(&mut self, answers: &[(u64, Option<NoReturnProof>)]) {
-        if !self.image.record_noreturn_closure_proofs(answers) {
+        if !self
+            .image
+            .record_noreturn_closure_proofs(answers, self.slot)
+        {
             self.unstored.extend(answers.iter().copied());
         }
     }
@@ -230,13 +245,24 @@ impl Search<'_> {
             && named_noreturn_target(self.image, callee, self.isa).is_none()
     }
 
+    /// Whether the indirect call at `index` of `block` is a call of PE code
+    /// through an import slot whose well-known name says it does not
+    /// return (`ExitProcess`, `abort`, ...): PE code calls an import
+    /// through its slot, where ELF code calls a PLT stub directly. Only PE
+    /// images ask, so the answers for ELF images stay as they were.
+    fn ends_through_slot(&self, block: &super::Block, index: usize) -> bool {
+        self.image.info.format == "pe"
+            && crate::pe_import_calls::find_slot(self.isa, block, index)
+                .is_some_and(|slot| self.image.noreturn_slot_name(slot.slot_address).is_some())
+    }
+
     /// Start on `target`: a frame when its answer depends on its callees,
     /// none when it is settled at once.
     fn enter(&mut self, target: u64, waiting: usize) -> Option<Frame> {
         if self.open.len() >= MAX_OPEN {
-            self.image.close_noreturn_closure();
+            self.image.close_noreturn_closure(self.slot);
         }
-        if self.image.noreturn_closure_closed() {
+        if self.image.noreturn_closure_closed(self.slot) {
             self.unstored.insert(target, None);
             return None;
         }
@@ -244,7 +270,19 @@ impl Search<'_> {
         let graph = proof_graph(self.image, target, self.isa, &BTreeMap::new())
             .ok()
             .filter(|graph| {
-                !returns_whatever_its_callees_do(graph, self.isa, |callee| self.returns(callee))
+                // A Mach-O arm64 path also ends at a branch to the stub of
+                // an import that does not return (`super::darwin_ends`).
+                let ends = super::darwin_ends::Ends::of(self.image, self.isa, graph);
+                !returns_whatever_its_callees_do(
+                    graph,
+                    self.isa,
+                    self.limits && stopped_at_limit(graph),
+                    |callee| self.returns(callee),
+                    |block, index| {
+                        self.ends_through_slot(block, index)
+                            || ends.enters_stub(self.isa, &block.instructions[index])
+                    },
+                )
             });
         let Some(graph) = graph else {
             self.conclude(&[(target, None)]);
@@ -388,7 +426,12 @@ impl Search<'_> {
         asked_member: &mut bool,
     ) -> Option<NoReturnProof> {
         let (image, isa) = (self.image, self.isa);
-        let strengths = noreturn_calls_by(image, graph, isa, &mut |callee| {
+        // A PE x64 callee is grounded only where no handler covers it
+        // (`handler_free`): a call in it that raises (`_CxxThrowException`)
+        // then leaves it as surely as one that exits, and counts. ELF
+        // callees keep the rule they had.
+        let catchable_weak = image.info.format != "pe";
+        let strengths = noreturn_calls_by(image, graph, isa, catchable_weak, &mut |callee| {
             named_noreturn_target(image, callee, isa).or_else(|| {
                 let proof = match facts.get(&callee) {
                     Some(fact) => {
@@ -400,20 +443,38 @@ impl Search<'_> {
                 proof.map(proof_evidence)
             })
         });
-        examine_no_return(image, target, isa, graph, strengths, |judged| {
-            handler_free(image, target, judged)
-        })
+        // Only a Mach-O arm64 image of `AnalysisProfile::Current` (or
+        // `PreSystemSummaries`, `PreCalleeKeeps`, `PreClosureLimits` or
+        // `PreTindexChanges`) settles its calls over
+        // the closure, and it also ends a path at the Darwin ends of
+        // `super::darwin_ends`.
+        let darwin_ends = image.info.format == "macho";
+        examine_no_return(
+            image,
+            target,
+            isa,
+            graph,
+            strengths,
+            darwin_ends,
+            |judged| handler_free(image, target, judged),
+        )
     }
 }
 
 /// Whether no exception handler covers the function at `target` or any
 /// call of `graph`: each lies in a frame description entry without a
 /// language-specific data area, or in none, by an unwind index that was
-/// read (see [`crate::unwind_fragments::UnwindCover`]). What a call raises
-/// then leaves the function, so no landing pad of its own can turn a path
-/// that ends in a call that does not return into one that returns.
+/// read (see [`crate::unwind_fragments::UnwindCover`]); on PE x64, in a
+/// row of the exception directory whose `UNWIND_INFO` declares no handler
+/// and no chain, or in none (`Image::pe_x64_handler_cover`). What a call
+/// raises then leaves the function, so no landing pad or exception filter
+/// of its own can turn a path that ends in a call that does not return
+/// into one that returns.
 fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
-    let Some(cover) = image.unwind_cover() else {
+    let Some(cover) = image
+        .unwind_cover()
+        .or_else(|| image.pe_x64_handler_cover().map(|pe| &pe.cover))
+    else {
         return false;
     };
     cover.handler_free(target)
@@ -425,17 +486,36 @@ fn handler_free(image: &Image, target: u64, graph: &FunctionGraph) -> bool {
             .all(|record| cover.handler_free(record.address))
 }
 
+/// Whether the traversal of `graph` stopped at its limits, leaving
+/// successors it did not decode.
+fn stopped_at_limit(graph: &FunctionGraph) -> bool {
+    graph.warnings.iter().any(|warning| {
+        warning.starts_with("instruction limit ") || warning.starts_with("block limit ")
+    })
+}
+
 /// Whether `graph`, a traversal with every call falling through, reaches
 /// something other than a call that could end a path, without a direct
 /// call on the way that might not return: a return, a jump the traversal
 /// did not resolve, a successor outside the graph. No answer about a callee
 /// removes such a path, so the function is not proven whatever its callees
 /// do, and they need not be visited for it. `returns` names the direct
-/// call targets known to return.
+/// call targets known to return; `ends` names the indirect calls and the
+/// direct branches (by block and index) whose own evidence ends a path.
+///
+/// Under [`closure_limits`] (`truncated`, the traversal stopped at its
+/// limits) a successor the traversal did not decode is no such path: it
+/// may lie past a call that does not return, as it does for dyld's
+/// `__assert_rtn`, whose first traversal spends the limit in the functions
+/// after it. The examination then decides, on a traversal whose proven
+/// calls end their paths; it proves nothing unless that traversal is
+/// complete. Earlier profiles take such a function to return.
 fn returns_whatever_its_callees_do(
     graph: &FunctionGraph,
     isa: InstructionSet,
+    truncated: bool,
     returns: impl Fn(u64) -> bool,
+    ends: impl Fn(&super::Block, usize) -> bool,
 ) -> bool {
     let block_at = |address: u64| {
         graph
@@ -452,8 +532,12 @@ fn returns_whatever_its_callees_do(
     while let Some(index) = work.pop() {
         let block = &graph.blocks[index];
         let mut ended = false;
-        for record in &block.instructions {
+        for (index, record) in block.instructions.iter().enumerate() {
             match record.flow.as_str() {
+                "indirect_call" | "branch" if ends(block, index) => {
+                    ended = true;
+                    break;
+                }
                 "next" | "indirect_call" | "conditional_branch" | "branch" => {}
                 // A direct call may be one that does not return, unless
                 // its target is known to return.
@@ -479,6 +563,9 @@ fn returns_whatever_its_callees_do(
         }
         for &successor in &block.successors {
             let Some(next) = block_at(successor) else {
+                if truncated {
+                    continue;
+                }
                 return true;
             };
             if !seen[next] {
@@ -668,15 +755,15 @@ mod tests {
     fn a_closed_closure_answers_may_return_for_what_it_had_not_settled() {
         with_image("closure-closed", |image| {
             assert!(proof(image, CHAIN[0], InstructionSet::X86).is_some());
-            image.close_noreturn_closure();
-            assert!(image.noreturn_closure_closed());
+            image.close_noreturn_closure(false);
+            assert!(image.noreturn_closure_closed(false));
             // Settled before: remembered.
             assert!(proof(image, CHAIN[0], InstructionSet::X86).is_some());
             assert!(proof(image, LEAF, InstructionSet::X86).is_some());
             // Not settled before: not proven now, and nothing is recorded.
             assert_eq!(proof(image, CHAIN[4], InstructionSet::X86), None);
-            assert_eq!(image.noreturn_closure_proof(CHAIN[4]), None);
-            assert!(!image.record_noreturn_closure_proofs(&[(CHAIN[4], None)]));
+            assert_eq!(image.noreturn_closure_proof(CHAIN[4], false), None);
+            assert!(!image.record_noreturn_closure_proofs(&[(CHAIN[4], None)], false));
             let graph = analyze_function_with_profile(
                 image,
                 CHAIN[4],
@@ -712,5 +799,118 @@ mod tests {
         }
         assert_eq!((stack.len(), stack.pop()), (0, None));
         assert!(stack.last_mut().is_none());
+    }
+
+    /// A Mach-O arm64 image whose `__text` (0x100000300 to 0x1000013c0)
+    /// holds:
+    ///
+    /// - `_main` (`NEVER`, 0x100000300): `brk #1`, which nothing returns
+    ///   from;
+    /// - `_local_helper` (`CALLER`, 0x100000304): `bl TRUNCATED; brk #1`;
+    /// - `TRUNCATED` (0x10000030c): `cbnz x0, 0x100000314; nop;
+    ///   bl _main`, then 300 `nop`s and `ret`.
+    ///
+    /// The first traversal of `TRUNCATED`, every call falling through,
+    /// follows the taken branch first and runs on through the `nop`s past
+    /// `NORETURN_PROOF_LIMITS` before it decodes the `nop` at 0x100000310,
+    /// as the one of dyld's `__assert_rtn` does.
+    fn truncated_image_bytes() -> Vec<u8> {
+        const TEXT_END: usize = 0x13c0;
+        const LINKEDIT: usize = 0x1400;
+        let put32 = |bytes: &mut [u8], at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let put64 = |bytes: &mut [u8], at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let mut bytes = fixtures::macho64();
+        let linkedit_data = bytes[0x400..0x500].to_vec();
+        bytes.resize(LINKEDIT + 0x100, 0);
+        bytes[0x300..LINKEDIT].fill(0);
+        bytes[LINKEDIT..].copy_from_slice(&linkedit_data);
+        put32(&mut bytes, 4, 0x0100_000c); // CPU_TYPE_ARM64
+        put32(&mut bytes, 8, 0); // CPU_SUBTYPE_ARM64_ALL
+        // __TEXT: vmsize and filesize; __text and __cstring.
+        let text = 0x20;
+        put64(&mut bytes, text + 32, 0x2000);
+        put64(&mut bytes, text + 48, LINKEDIT as u64);
+        put64(&mut bytes, text + 72 + 40, (TEXT_END - 0x300) as u64);
+        put64(&mut bytes, text + 152 + 32, 0x1_0000_0000 + TEXT_END as u64);
+        put32(&mut bytes, text + 152 + 48, TEXT_END as u32);
+        // __LINKEDIT and the symbol and string tables in it.
+        let linkedit = text + 232;
+        put64(&mut bytes, linkedit + 24, 0x1_0000_2000);
+        put64(&mut bytes, linkedit + 40, LINKEDIT as u64);
+        let symtab = linkedit + 72;
+        put32(&mut bytes, symtab + 8, LINKEDIT as u32);
+        put32(&mut bytes, symtab + 16, LINKEDIT as u32 + 0x40);
+        // _local_helper's n_value.
+        put64(&mut bytes, LINKEDIT + 8, CALLER);
+        let at = |address: u64| (address - 0x1_0000_0000) as usize;
+        let bl =
+            |from: u64, to: u64| 0x9400_0000 | ((to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff);
+        put32(&mut bytes, at(NEVER), 0xd420_0020);
+        put32(&mut bytes, at(CALLER), bl(CALLER, TRUNCATED));
+        put32(&mut bytes, at(CALLER) + 4, 0xd420_0020);
+        put32(&mut bytes, at(TRUNCATED), 0xb500_0040); // cbnz x0, +8
+        put32(&mut bytes, at(TRUNCATED) + 4, 0xd503_201f);
+        put32(&mut bytes, at(TRUNCATED) + 8, bl(TRUNCATED + 8, NEVER));
+        for index in 0..300 {
+            put32(&mut bytes, at(TRUNCATED) + 12 + index * 4, 0xd503_201f);
+        }
+        put32(&mut bytes, at(TRUNCATED) + 12 + 300 * 4, 0xd65f_03c0);
+        bytes
+    }
+
+    const NEVER: u64 = 0x1_0000_0300;
+    const CALLER: u64 = 0x1_0000_0304;
+    const TRUNCATED: u64 = 0x1_0000_030c;
+
+    /// The no-return warnings of `_local_helper`'s graph.
+    fn caller_noreturn(image: &Image, profile: AnalysisProfile) -> Vec<String> {
+        analyze_function_with_profile(image, CALLER, LIMITS, profile, None)
+            .unwrap()
+            .warnings
+            .into_iter()
+            .filter(|warning| warning.starts_with("noreturn: "))
+            .collect()
+    }
+
+    /// Under `Current` (sweeps from v158) the truncated first traversal of
+    /// `TRUNCATED` is examined, and its cut traversal (the `nop`, then the
+    /// call of `_main`, which ends the path) proves it does not return;
+    /// `PreClosureLimits` (sweeps v156 and v157) took it to return. One
+    /// image asked under both, in either order, answers each as a fresh
+    /// image does: the image keeps the closure of each setting apart.
+    #[test]
+    fn a_truncated_first_traversal_is_examined_only_under_current() {
+        let with_macho = |name: &str, test: &mut dyn FnMut(&Image)| {
+            let root = fixtures::Scratch::new(name);
+            let binary_id = import_fixture(&root.0, &truncated_image_bytes());
+            let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+            test(&Image::open(&snapshot).unwrap());
+        };
+        let profiles = [AnalysisProfile::PreClosureLimits, AnalysisProfile::Current];
+        let mut fresh = Vec::new();
+        for profile in profiles {
+            with_macho("closure-limits-fresh", &mut |image| {
+                fresh.push(caller_noreturn(image, profile));
+            });
+        }
+        assert!(fresh[0].is_empty(), "{fresh:?}");
+        assert_eq!(fresh[1].len(), 1, "{fresh:?}");
+        assert!(
+            fresh[1][0].starts_with(&format!(
+                "noreturn: call at 0x{CALLER:x} to 0x{TRUNCATED:x}: "
+            )),
+            "{fresh:?}"
+        );
+        for order in [[0, 1, 0, 1], [1, 0, 1, 0]] {
+            with_macho("closure-limits-shared", &mut |image| {
+                for index in order {
+                    assert_eq!(caller_noreturn(image, profiles[index]), fresh[index]);
+                }
+            });
+        }
     }
 }

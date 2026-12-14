@@ -43,18 +43,20 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Mutex;
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
+    OpKind, Register,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::image::Image;
+use crate::image::input::CaptureReader;
 
 use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, RetLoc, Terminator};
-use super::pair_results::SecondResult;
+use super::pair_results::{SecondResult, SecondResultView};
 use crate::ir::FunctionIr;
 
 /// Executable bytes one index reads.
@@ -129,12 +131,15 @@ impl UnreadResult {
 /// x86-64 image, read once from its bytes (see the module documentation).
 #[derive(Debug, Default)]
 pub struct CallerIndex {
-    /// The executable segments' bytes, by start address, ascending.
-    code: Vec<(u64, Vec<u8>)>,
+    /// The executable segments' bytes, read again where a walk needs them.
+    code: Code,
     /// `(target, return address)` of every `call rel32`, sorted.
     calls: Sites,
     /// `(target, jump address)` of every direct jump, sorted.
     jumps: Sites,
+    /// The rows of `jumps` that are `jmp rel32` (opcode 0xe9): the jumps
+    /// the call order takes as tail calls.
+    tail_jumps: Sites,
     /// Addresses some instruction or datum may take, sorted.
     taken: Vec<u64>,
     /// The Cortex-M exception handlers of a linked ARM32 ELF whose core
@@ -144,6 +149,186 @@ pub struct CallerIndex {
     /// sorted and without the parts a function runs in another's frame:
     /// where a caller that hands a result on starts.
     functions: Vec<(u64, u64)>,
+}
+
+/// The executable bytes of a [`CallerIndex`]: held whole, or, for an image
+/// read from a paged verified capture, read from the capture again where a
+/// walk needs them. An image's code is about one byte in six of a sweep's
+/// peak memory (shell32: 6.2 MiB), while the walks after call sites read a
+/// few instructions around each.
+#[derive(Debug)]
+enum Code {
+    /// The executable segments' bytes, by start address, ascending.
+    Held(Vec<(u64, Vec<u8>)>),
+    Paged(PagedCode),
+}
+
+impl Default for Code {
+    fn default() -> Self {
+        Self::Held(Vec::new())
+    }
+}
+
+/// Bytes a walk decodes one instruction from.
+const WINDOW: usize = 16;
+
+/// Executable segments read from a paged verified capture.
+#[derive(Debug)]
+struct PagedCode {
+    /// `(address, length, file offset)` of each executable segment, by
+    /// address, ascending; each is read whole from consecutive file bytes.
+    segments: Vec<(u64, u64, u64)>,
+    reader: CaptureReader,
+    /// The capture pages the walks read last.
+    pages: Mutex<CodePages>,
+}
+
+/// Capture pages a [`PagedCode`] keeps: an eighth of the code's pages,
+/// from 8 to 64 (32 to 256 KiB; two in unit tests, so that they replace
+/// pages). The walks read around call sites all over the code, but a
+/// small image's code is mostly resident in the capture already.
+fn code_pages(code_bytes: u64) -> usize {
+    if cfg!(test) {
+        return 2;
+    }
+    usize::try_from(code_bytes / CODE_PAGE_BYTES / 8)
+        .unwrap_or(usize::MAX)
+        .clamp(8, 64)
+}
+/// Bytes per kept page, the capture's page size.
+const CODE_PAGE_BYTES: u64 = 4096;
+
+/// The pages a [`PagedCode`] keeps, by page index, replaced in clock order.
+#[derive(Default)]
+struct CodePages {
+    pages: Vec<(u64, Box<[u8]>, bool)>,
+    hand: usize,
+    /// The most pages kept ([`code_pages`]).
+    capacity: usize,
+}
+
+impl std::fmt::Debug for CodePages {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CodePages")
+            .field("pages", &self.pages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CodePages {
+    /// Copy what the page `page` holds from `within` on into `out`; the
+    /// bytes copied, `None` when the page cannot be read.
+    fn copy(
+        &mut self,
+        reader: &CaptureReader,
+        page: u64,
+        within: usize,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let slot = match self.pages.iter().position(|(index, ..)| *index == page) {
+            Some(slot) => slot,
+            None => {
+                let start = page.checked_mul(CODE_PAGE_BYTES)?;
+                let size = reader.len().checked_sub(start)?.min(CODE_PAGE_BYTES) as usize;
+                let mut bytes = vec![0u8; size].into_boxed_slice();
+                reader.read_exact_at_unkept(start, &mut bytes).ok()?;
+                if self.pages.len() < self.capacity.max(1) {
+                    self.pages.push((page, bytes, true));
+                    self.pages.len() - 1
+                } else {
+                    loop {
+                        let hand = self.hand;
+                        self.hand = (hand + 1) % self.pages.len();
+                        let used = &mut self.pages[hand].2;
+                        if *used {
+                            *used = false;
+                        } else {
+                            self.pages[hand] = (page, bytes, true);
+                            break hand;
+                        }
+                    }
+                }
+            }
+        };
+        let (_, bytes, used) = &mut self.pages[slot];
+        *used = true;
+        let take = bytes.len().checked_sub(within)?.min(out.len());
+        out[..take].copy_from_slice(&bytes[within..within + take]);
+        Some(take)
+    }
+}
+
+impl Code {
+    /// The segment whose start is the nearest at or below `address`: its
+    /// start and length.
+    fn segment(&self, address: u64) -> Option<(u64, u64)> {
+        match self {
+            Self::Held(code) => {
+                let at = code.partition_point(|(start, _)| *start <= address);
+                let (start, bytes) = code.get(at.checked_sub(1)?)?;
+                Some((*start, bytes.len() as u64))
+            }
+            Self::Paged(paged) => {
+                let at = paged
+                    .segments
+                    .partition_point(|(start, ..)| *start <= address);
+                let &(start, length, _) = paged.segments.get(at.checked_sub(1)?)?;
+                Some((start, length))
+            }
+        }
+    }
+
+    /// Whether `address` lies in that segment or at its end.
+    fn contains(&self, address: u64) -> bool {
+        self.segment(address)
+            .is_some_and(|(start, length)| address - start <= length)
+    }
+
+    /// The first [`WINDOW`] bytes from `address` on, fewer at the end of
+    /// its segment; `None` outside the code, or when the capture cannot be
+    /// read (the capture is then marked as failed).
+    fn window(&self, address: u64) -> Option<([u8; WINDOW], usize)> {
+        let mut window = [0u8; WINDOW];
+        match self {
+            Self::Held(code) => {
+                let at = code.partition_point(|(start, _)| *start <= address);
+                let (start, bytes) = code.get(at.checked_sub(1)?)?;
+                let bytes = bytes.get(usize::try_from(address - start).ok()?..)?;
+                let length = bytes.len().min(WINDOW);
+                window[..length].copy_from_slice(&bytes[..length]);
+                Some((window, length))
+            }
+            Self::Paged(paged) => {
+                let at = paged
+                    .segments
+                    .partition_point(|(start, ..)| *start <= address);
+                let &(start, length, file_offset) = paged.segments.get(at.checked_sub(1)?)?;
+                let offset = address - start;
+                let wanted = length.checked_sub(offset)?.min(WINDOW as u64) as usize;
+                let mut file = file_offset.checked_add(offset)?;
+                let mut pages = paged
+                    .pages
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let mut filled = 0;
+                while filled < wanted {
+                    let copied = pages.copy(
+                        &paged.reader,
+                        file / CODE_PAGE_BYTES,
+                        (file % CODE_PAGE_BYTES) as usize,
+                        &mut window[filled..wanted],
+                    )?;
+                    if copied == 0 {
+                        return None;
+                    }
+                    filled += copied;
+                    file += copied as u64;
+                }
+                Some((window, wanted))
+            }
+        }
+    }
 }
 
 /// The exception handlers of a Cortex-M ELF that only their vector names:
@@ -409,10 +594,48 @@ pub struct CallOrder {
     ranks: Vec<u32>,
     /// The callers of each candidate, as a compressed list: those of the
     /// candidate at `index` are `callers[first_caller[index]..first_caller[index + 1]]`.
-    callers: Vec<u32>,
+    callers: Callers,
     first_caller: Vec<u32>,
     /// By candidate index: whether the sweep has started it.
     started: Vec<std::sync::atomic::AtomicBool>,
+}
+
+/// The candidate indices in the reverse call graph. Bounds in
+/// `CallOrder::first_caller` still count edges and may need 32 bits.
+#[derive(Debug)]
+enum Callers {
+    Narrow(Vec<u16>),
+    Wide(Vec<u32>),
+}
+
+impl Default for Callers {
+    fn default() -> Self {
+        Self::Narrow(Vec::new())
+    }
+}
+
+impl Callers {
+    fn new(candidates: usize, edges: usize) -> Self {
+        if candidates.saturating_sub(1) <= usize::from(u16::MAX) {
+            Self::Narrow(vec![0; edges])
+        } else {
+            Self::Wide(vec![0; edges])
+        }
+    }
+
+    fn set(&mut self, position: usize, caller: u32) {
+        match self {
+            Self::Narrow(rows) => rows[position] = caller as u16,
+            Self::Wide(rows) => rows[position] = caller,
+        }
+    }
+
+    fn any(&self, range: Range<usize>, mut predicate: impl FnMut(usize) -> bool) -> bool {
+        match self {
+            Self::Narrow(rows) => rows[range].iter().any(|&row| predicate(usize::from(row))),
+            Self::Wide(rows) => rows[range].iter().any(|&row| predicate(row as usize)),
+        }
+    }
 }
 
 /// `(target, call address)` of `call rel32` instructions given as `(target,
@@ -435,59 +658,166 @@ impl CallOrder {
     /// and jump, with 32-bit indexes and no copy of the sites: it is made
     /// while the image's caller index is held.
     fn from_sites(entries: &[u64], sites: impl Iterator<Item = (u64, u64)>) -> Self {
+        Self::try_from_sites(entries, |add| {
+            for (target, site) in sites {
+                add(target, site);
+            }
+            Some(())
+        })
+        .expect("sites from an existing index are always available")
+    }
+
+    /// The call order of an AArch64 ELF or Mach-O sweep. Stream executable
+    /// bytes directly into edges between candidates, discarding other targets.
+    #[cold]
+    pub(crate) fn for_aarch64_image(image: &Image, entries: &[u64]) -> Option<Self> {
+        if image.info.architecture != "aarch64"
+            || !matches!(image.info.format.as_str(), "elf" | "macho")
+        {
+            return None;
+        }
+        Self::from_aarch64_code(entries, &CallerIndex::whole_code(image), |at, buffer| {
+            image.read_code_into(at, buffer).ok().map(<[u8]>::len)
+        })
+    }
+
+    /// Scan word-aligned `bl` and `b` instructions. A failed or incomplete
+    /// read leaves the sweep without an order.
+    fn from_aarch64_code(
+        entries: &[u64],
+        whole: &[Range<u64>],
+        mut read: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+    ) -> Option<Self> {
+        if whole.is_empty() {
+            return None;
+        }
+        let code_bytes = whole
+            .iter()
+            .try_fold(0_u64, |sum, range| sum.checked_add(range.end - range.start))?;
+        if code_bytes > MAX_CODE_BYTES {
+            return None;
+        }
+        Self::try_from_sites(entries, |add| {
+            let mut buffer = vec![0u8; 64 * 1024];
+            for range in whole {
+                let mut at = range.start.checked_add(3)? & !3;
+                while range.end.saturating_sub(at) >= 4 {
+                    let want = ((range.end - at) & !3).min(buffer.len() as u64) as usize;
+                    let got = read(at, &mut buffer[..want])?.min(want);
+                    let words = buffer[..got].chunks_exact(4);
+                    let count = words.len();
+                    if count == 0 {
+                        return None;
+                    }
+                    for (index, word) in words.enumerate() {
+                        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                        if !matches!(word & 0xfc00_0000, 0x9400_0000 | 0x1400_0000) {
+                            continue;
+                        }
+                        let address = at + 4 * index as u64;
+                        // imm26 is sign-extended and expressed in words.
+                        let offset = (i64::from((word << 6) as i32) >> 6) * 4;
+                        let target = address.wrapping_add_signed(offset);
+                        if whole.iter().any(|range| range.contains(&target)) {
+                            add(target, address);
+                        }
+                    }
+                    at += 4 * count as u64;
+                }
+            }
+            Some(())
+        })
+    }
+
+    fn try_from_sites(
+        entries: &[u64],
+        visit: impl FnOnce(&mut dyn FnMut(u64, u64)) -> Option<()>,
+    ) -> Option<Self> {
         // A sweep has far fewer candidates; past this, the rest rank last.
         let count = entries.len().min(u32::MAX as usize - 1);
-        let mut by_entry: Vec<(u64, u32)> = entries[..count]
-            .iter()
-            .zip(0u32..)
-            .map(|(&entry, index)| (entry, index))
-            .collect();
-        by_entry.sort_unstable();
-        let exact = |address: u64| {
-            by_entry
+        let entries = &entries[..count];
+        // An already sorted plan with unique entries can use positions as
+        // candidate indices. Preserve the old tie ordering for duplicates.
+        let by_entry = (!entries.is_sorted_by(|left, right| left < right)).then(|| {
+            let mut rows: Vec<(u64, u32)> = entries.iter().copied().zip(0u32..).collect();
+            rows.sort_unstable();
+            rows
+        });
+        let exact = |address: u64| match &by_entry {
+            Some(rows) => rows
                 .binary_search_by_key(&address, |&(entry, _)| entry)
                 .ok()
-                .map(|position| by_entry[position].1)
+                .map(|position| rows[position].1),
+            None => entries
+                .binary_search(&address)
+                .ok()
+                .map(|position| position as u32),
         };
-        let owner = |address: u64| {
-            let position = by_entry.partition_point(|&(entry, _)| entry <= address);
-            position.checked_sub(1).map(|position| by_entry[position].1)
+        let owner = |address: u64| match &by_entry {
+            Some(rows) => rows
+                .partition_point(|&(entry, _)| entry <= address)
+                .checked_sub(1)
+                .map(|position| rows[position].1),
+            None => entries
+                .partition_point(|&entry| entry <= address)
+                .checked_sub(1)
+                .map(|position| position as u32),
         };
-        let mut edges: Vec<(u32, u32)> = sites
-            .filter_map(|(target, site)| {
-                let callee = exact(target)?;
-                let caller = owner(site)?;
-                (caller != callee).then_some((caller, callee))
-            })
-            .collect();
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        visit(&mut |target, site| {
+            if let Some(callee) = exact(target)
+                && let Some(caller) = owner(site)
+                && caller != callee
+            {
+                edges.push((caller, callee));
+            }
+        })?;
         drop(by_entry);
         edges.sort_unstable();
         edges.dedup();
         // An index reads at most `MAX_CODE_BYTES` of code: far fewer edges.
         edges.truncate(u32::MAX as usize);
+        let mut offsets = vec![0u32; count + 1];
+        Self::edge_offsets(&mut offsets, edges.iter().map(|&(caller, _)| caller));
+        let ranks = Self::rank_edges(&offsets, &edges);
+
+        // Reuse the forward offsets to build the reverse caller list.
+        offsets.fill(0);
+        Self::edge_offsets(&mut offsets, edges.iter().map(|&(_, callee)| callee));
+        let mut callers = Callers::new(count, edges.len());
+        for (caller, callee) in edges {
+            let next = &mut offsets[callee as usize];
+            callers.set(*next as usize, caller);
+            *next += 1;
+        }
+        // Inserting advanced each start to its end. Shift the ends to
+        // recover the starts, with the sentinel still at the edge count.
+        offsets.copy_within(..count, 1);
+        offsets[0] = 0;
+        Some(Self {
+            ranks,
+            callers,
+            first_caller: offsets,
+            started: (0..count)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+        })
+    }
+
+    fn edge_offsets(offsets: &mut [u32], keys: impl Iterator<Item = u32>) {
+        for key in keys {
+            offsets[key as usize + 1] += 1;
+        }
+        let mut end = 0;
+        for offset in offsets {
+            end += *offset;
+            *offset = end;
+        }
+    }
+
+    fn rank_edges(first: &[u32], edges: &[(u32, u32)]) -> Vec<u32> {
         let index = |value: u32| value as usize;
-        let mut first_caller = vec![0u32; count + 1];
-        for &(_, callee) in &edges {
-            first_caller[index(callee) + 1] += 1;
-        }
-        for position in 0..count {
-            first_caller[position + 1] += first_caller[position];
-        }
-        let mut callers = vec![0u32; edges.len()];
-        let mut next = first_caller.clone();
-        for &(caller, callee) in &edges {
-            callers[index(next[index(callee)])] = caller;
-            next[index(callee)] += 1;
-        }
-        drop(next);
-        // The calls of each caller, as a compressed adjacency list.
-        let mut first = vec![0u32; count + 1];
-        for &(caller, _) in &edges {
-            first[index(caller) + 1] += 1;
-        }
-        for position in 0..count {
-            first[position + 1] += first[position];
-        }
+        let count = first.len() - 1;
         let mut ranks = vec![u32::MAX; count];
         let mut visited = vec![false; count];
         let mut next_rank = 0u32;
@@ -514,15 +844,7 @@ impl CallOrder {
                 }
             }
         }
-        drop(edges);
-        Self {
-            ranks,
-            callers,
-            first_caller,
-            started: (0..count)
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect(),
-        }
+        ranks
     }
 
     /// The rank of the candidate at `index`: lower ranks first.
@@ -537,6 +859,18 @@ impl CallOrder {
         }
     }
 
+    /// Whether the candidate at `index` has a caller and every one of them
+    /// has been started: no caller the sweep analyzes later asks for it.
+    pub fn callers_started(&self, index: usize) -> bool {
+        let (Some(&from), Some(&to)) = (
+            self.first_caller.get(index),
+            self.first_caller.get(index + 1),
+        ) else {
+            return false;
+        };
+        from < to && !self.awaits_caller(index)
+    }
+
     /// Whether a candidate that calls the candidate at `index` has not been
     /// started yet: one the sweep may analyze after it.
     pub fn awaits_caller(&self, index: usize) -> bool {
@@ -546,13 +880,11 @@ impl CallOrder {
         ) else {
             return false;
         };
-        self.callers[from as usize..to as usize]
-            .iter()
-            .any(|&caller| {
-                self.started
-                    .get(caller as usize)
-                    .is_none_or(|started| !started.load(std::sync::atomic::Ordering::Relaxed))
-            })
+        self.callers.any(from as usize..to as usize, |caller| {
+            self.started
+                .get(caller)
+                .is_none_or(|started| !started.load(std::sync::atomic::Ordering::Relaxed))
+        })
     }
 }
 
@@ -583,12 +915,31 @@ impl CallerIndex {
             "elf" => None,
             _ => return None,
         };
-        // The data segments are scanned as they are read, against the
-        // executable segments' extents, and not kept: an image's data is
-        // often larger than its code. The extents are those of the segments
-        // read whole; should one be read short, the data is scanned again
-        // against what was read.
-        let whole: Vec<Range<u64>> = image
+        if let Some(reader) = image.code_capture()
+            && let Some(built) = Self::build_paged(image, pe.as_ref(), reader)
+        {
+            let (index, taken) = built?;
+            return Self::finish_build(image, pe.as_ref(), index, taken);
+        }
+        let (index, taken) = Self::build_held(image, pe.as_ref())?;
+        Self::finish_build(image, pe.as_ref(), index, taken)
+    }
+
+    /// The lowest mapped address of `image`.
+    fn lowest_address(image: &Image) -> u64 {
+        image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.memory_size != 0)
+            .map(|segment| segment.address)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// The executable segments' extents, as far as their bytes are backed.
+    fn whole_code(image: &Image) -> Vec<Range<u64>> {
+        image
             .info
             .segments
             .iter()
@@ -597,7 +948,105 @@ impl CallerIndex {
                 let backed = segment.file_size.min(segment.memory_size);
                 (backed != 0).then(|| segment.address..segment.address.saturating_add(backed))
             })
-            .collect();
+            .collect()
+    }
+
+    /// [`build`](Self::build) of an image read from a paged verified
+    /// capture: each executable segment is scanned in the pieces it is read
+    /// in and only its place in the capture is kept (see [`Code`]). `None`
+    /// when the code cannot be read that way: a segment reads short, or not
+    /// from consecutive bytes of the capture; the index is then built with
+    /// the code held whole. `Some(None)` where `build` gives no index.
+    fn build_paged(
+        image: &Image,
+        pe: Option<&PeLayout>,
+        reader: CaptureReader,
+    ) -> Option<Option<(Self, Vec<u64>)>> {
+        let whole = Self::whole_code(image);
+        if whole.is_empty() {
+            return None;
+        }
+        let in_whole = |address: u64| whole.iter().any(|range| range.contains(&address));
+        let mut scan = CodeScan::new(whole.clone(), Self::lowest_address(image));
+        let mut segments = Vec::new();
+        let mut taken = Vec::new();
+        let (mut code_bytes, mut data_bytes) = (0u64, 0u64);
+        let mut pending: Vec<u8> = Vec::new();
+        for (index, segment) in image.info.segments.iter().enumerate() {
+            let backed = segment.file_size.min(segment.memory_size);
+            if backed == 0 {
+                continue;
+            }
+            if segment.executable {
+                let Some(total) = code_bytes.checked_add(backed) else {
+                    return Some(None);
+                };
+                code_bytes = total;
+                if code_bytes > MAX_CODE_BYTES {
+                    return Some(None);
+                }
+                pending.clear();
+                let mut first_offset = None;
+                let mut read = 0u64;
+                // The address of `pending[0]`.
+                let mut at = segment.address;
+                while read < backed {
+                    let Some(address) = segment.address.checked_add(read) else {
+                        return Some(None);
+                    };
+                    let want = (backed - read).min(64 * 1024) as usize;
+                    let Ok(chunk) = image.read_code_evidence(address, want) else {
+                        return Some(None);
+                    };
+                    if chunk.bytes.is_empty() || chunk.source_index != 0 {
+                        return None;
+                    }
+                    let first = *first_offset.get_or_insert(chunk.file_offset);
+                    if first.checked_add(read) != Some(chunk.file_offset) {
+                        return None;
+                    }
+                    read += chunk.bytes.len() as u64;
+                    scan.stream(&mut pending, &mut at, &chunk.bytes, read >= backed);
+                }
+                if read != backed {
+                    return None;
+                }
+                segments.push((segment.address, backed, first_offset?));
+            } else if segment.readable {
+                let Some(total) = data_bytes.checked_add(backed) else {
+                    return Some(None);
+                };
+                data_bytes = total;
+                if data_bytes > MAX_DATA_BYTES {
+                    return Some(None);
+                }
+                if scan_data_segment(image, index, pe, &in_whole, &mut taken).is_none() {
+                    return Some(None);
+                }
+            }
+        }
+        drop(pending);
+        segments.sort_by_key(|&(start, ..)| start);
+        let code = Code::Paged(PagedCode {
+            segments,
+            reader,
+            pages: Mutex::new(CodePages {
+                capacity: code_pages(code_bytes),
+                ..CodePages::default()
+            }),
+        });
+        Some(Some((scan.into_index(code), taken)))
+    }
+
+    /// [`build`](Self::build) with the executable bytes held whole: the
+    /// index and the addresses the data segments may take.
+    fn build_held(image: &Image, pe: Option<&PeLayout>) -> Option<(Self, Vec<u64>)> {
+        // The data segments are scanned as they are read, against the
+        // executable segments' extents, and not kept: an image's data is
+        // often larger than its code. The extents are those of the segments
+        // read whole; should one be read short, the data is scanned again
+        // against what was read.
+        let whole = Self::whole_code(image);
         let in_whole = |address: u64| whole.iter().any(|range| range.contains(&address));
         let mut code: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut read_whole = true;
@@ -630,7 +1079,7 @@ impl CallerIndex {
                 if data_bytes > MAX_DATA_BYTES {
                     return None;
                 }
-                scan_data_segment(image, index, pe.as_ref(), &in_whole, &mut taken)?;
+                scan_data_segment(image, index, pe, &in_whole, &mut taken)?;
             }
         }
         if code.is_empty() {
@@ -646,19 +1095,21 @@ impl CallerIndex {
                     && segment.readable
                     && segment.file_size.min(segment.memory_size) != 0
                 {
-                    scan_data_segment(image, index, pe.as_ref(), &executable, &mut taken)?;
+                    scan_data_segment(image, index, pe, &executable, &mut taken)?;
                 }
             }
         }
-        let lowest = image
-            .info
-            .segments
-            .iter()
-            .filter(|segment| segment.memory_size != 0)
-            .map(|segment| segment.address)
-            .min()
-            .unwrap_or(0);
-        let mut index = Self::scan_code(code, lowest);
+        Some((Self::scan_code(code, Self::lowest_address(image)), taken))
+    }
+
+    /// The rest of [`build`](Self::build), once the code and data are
+    /// scanned: the image's other address evidence and its functions.
+    fn finish_build(
+        image: &Image,
+        pe: Option<&PeLayout>,
+        mut index: Self,
+        mut taken: Vec<u64>,
+    ) -> Option<Self> {
         index.taken.append(&mut taken);
         drop(taken);
         if let Some(entry) = image.info.entry {
@@ -741,103 +1192,11 @@ impl CallerIndex {
     /// The calls, jumps and addresses taken of the executable bytes `code`
     /// (see [`scan`](Self::scan)); the addresses are not sorted yet.
     fn scan_code(code: Vec<(u64, Vec<u8>)>, lowest: u64) -> Self {
-        let ranges = code_ranges(&code);
-        let executable = |address: u64| ranges.iter().any(|range| range.contains(&address));
-        let highest = ranges.iter().map(|range| range.end).max().unwrap_or(0);
-        // Code at a fixed address below 4 GiB may name an address in a
-        // 32-bit immediate (`mov edi, offset f`, `push offset f`).
-        let absolute32 = lowest >= 0x10000 && highest <= u64::from(u32::MAX);
-        let base = ranges.iter().map(|range| range.start).min().unwrap_or(0);
-        let mut calls = Sites::for_code(base, highest);
-        let mut jumps = Sites::for_code(base, highest);
-        let mut taken = Vec::new();
+        let mut scan = CodeScan::new(code_ranges(&code), lowest);
         for (start, bytes) in &code {
-            let at = |offset: usize| start.wrapping_add(offset as u64);
-            let rel32 = |offset: usize| -> Option<i64> {
-                Some(i64::from(i32::from_le_bytes(
-                    bytes.get(offset..offset + 4)?.try_into().ok()?,
-                )))
-            };
-            for offset in 0..bytes.len() {
-                let byte = bytes[offset];
-                match byte {
-                    0xe8 | 0xe9 => {
-                        if let Some(displacement) = rel32(offset + 1) {
-                            let next = at(offset + 5);
-                            let target = next.wrapping_add_signed(displacement);
-                            if executable(target) {
-                                if byte == 0xe8 {
-                                    calls.push(target, next);
-                                } else {
-                                    jumps.push(target, at(offset));
-                                }
-                            }
-                        }
-                    }
-                    0xeb | 0x70..=0x7f => {
-                        if let Some(&displacement) = bytes.get(offset + 1) {
-                            let target =
-                                at(offset + 2).wrapping_add_signed(i64::from(displacement as i8));
-                            if executable(target) {
-                                jumps.push(target, at(offset));
-                            }
-                        }
-                    }
-                    0x0f => {
-                        if let Some(0x80..=0x8f) = bytes.get(offset + 1)
-                            && let Some(displacement) = rel32(offset + 2)
-                        {
-                            let target = at(offset + 6).wrapping_add_signed(displacement);
-                            if executable(target) {
-                                jumps.push(target, at(offset));
-                            }
-                        }
-                    }
-                    // `lea r, [rip + disp32]`: the only way x86-64 code
-                    // computes a code address relative to itself.
-                    0x8d => {
-                        if let Some(modrm) = bytes.get(offset + 1)
-                            && modrm & 0xc7 == 0x05
-                            && let Some(displacement) = rel32(offset + 2)
-                        {
-                            let target = at(offset + 6).wrapping_add_signed(displacement);
-                            if executable(target) {
-                                taken.push(target);
-                            }
-                        }
-                    }
-                    // `movabs r64, imm64`.
-                    0x48..=0x4f => {
-                        if let Some(0xb8..=0xbf) = bytes.get(offset + 1)
-                            && let Some(value) = bytes.get(offset + 2..offset + 10)
-                        {
-                            let value = u64::from_le_bytes(value.try_into().expect("eight bytes"));
-                            if executable(value) {
-                                taken.push(value);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if absolute32 && let Some(value) = bytes.get(offset..offset + 4) {
-                    let value =
-                        u64::from(u32::from_le_bytes(value.try_into().expect("four bytes")));
-                    if executable(value) {
-                        taken.push(value);
-                    }
-                }
-            }
+            scan.piece(bytes, *start, bytes.len());
         }
-        calls.finish();
-        jumps.finish();
-        Self {
-            code,
-            calls,
-            jumps,
-            taken,
-            arm32: None,
-            functions: Vec::new(),
-        }
+        scan.into_index(Code::Held(code))
     }
 
     /// The order of the functions at `entries` (a sweep's candidates, by
@@ -846,19 +1205,9 @@ impl CallerIndex {
     /// ones that reach another candidate mostly enter a function's cold
     /// part, whose callers' texts read no signature of it.
     pub fn call_order(&self, entries: &[u64]) -> CallOrder {
-        let byte_at = |address: u64| {
-            let position = self.code.partition_point(|(start, _)| *start <= address);
-            let (start, bytes) = self.code.get(position.checked_sub(1)?)?;
-            bytes.get(usize::try_from(address - start).ok()?).copied()
-        };
-        let tail_jumps = self
-            .jumps
-            .all()
-            .iter()
-            .filter(move |&(_, jump)| byte_at(jump) == Some(0xe9));
         CallOrder::from_sites(
             entries,
-            call_sites(self.calls.all().iter()).chain(tail_jumps),
+            call_sites(self.calls.all().iter()).chain(self.tail_jumps.all().iter()),
         )
     }
 
@@ -992,8 +1341,9 @@ impl CallerIndex {
     /// call site reads it before writing it on some path;
     /// [`SecondResult::Unread`] when every call site overwrites it on every
     /// path, and nothing else may reach the entry (the address and jump
-    /// evidence of [`unread_result`](Self::unread_result)); `None`
-    /// otherwise.
+    /// evidence of [`unread_result`](Self::unread_result)); or
+    /// [`SecondResult::Forwarded`] for known callers that can return it
+    /// untouched (visible only under the call-boundaries layer).
     pub fn second_result(&self, entry: u64) -> Option<SecondResult> {
         let sites = self.calls.targeting(entry);
         if sites.is_empty() || sites.len() > MAX_CALL_SITES {
@@ -1002,12 +1352,18 @@ impl CallerIndex {
         let mut factory = InstructionInfoFactory::new();
         let mut callees = HashMap::new();
         let mut overwritten = true;
+        let mut forwarded = Vec::new();
         for (_, next) in sites.iter() {
-            match self.rdx_after_call(next, &mut factory, &mut callees) {
+            match self.rdx_after_call(next, &mut factory, &mut callees, &mut forwarded) {
                 RdxUse::Read => return Some(SecondResult::Read { call: next - 5 }),
                 RdxUse::Overwritten => {}
                 RdxUse::Unknown => overwritten = false,
             }
+        }
+        if !forwarded.is_empty() {
+            forwarded.sort_unstable();
+            forwarded.dedup();
+            return Some(SecondResult::Forwarded { callers: forwarded });
         }
         if !overwritten || self.taken.binary_search(&entry).is_ok() {
             return None;
@@ -1039,6 +1395,7 @@ impl CallerIndex {
         next: u64,
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, bool>,
+        forwarded: &mut Vec<u64>,
     ) -> RdxUse {
         let mut unknown = false;
         let mut seen: HashSet<u64> = HashSet::new();
@@ -1102,7 +1459,7 @@ impl CallerIndex {
                         // callee of the image's own code that may leave it
                         // as it found it keeps the value live past the call.
                         let keeps = near_target(&instruction)
-                            .filter(|target| self.code_at(*target).is_some())
+                            .filter(|target| self.code.contains(*target))
                             .is_some_and(|target| {
                                 self.callee_keeps_rdx(target, 0, factory, callees)
                             });
@@ -1111,8 +1468,20 @@ impl CallerIndex {
                         }
                         address = instruction.next_ip();
                     }
-                    FlowControl::Return
-                    | FlowControl::IndirectBranch
+                    FlowControl::Return => {
+                        // A caller may replace RAX but return RDX. Use the
+                        // same ownership evidence as the RAX walk, once
+                        // per site even when several returns are reached.
+                        if let Some(caller) = self.function_of(address)
+                            && self.function_of(next - 5) == Some(caller)
+                            && forwarded.last() != Some(&caller)
+                        {
+                            forwarded.push(caller);
+                        }
+                        unknown = true;
+                        break;
+                    }
+                    FlowControl::IndirectBranch
                     | FlowControl::Interrupt
                     | FlowControl::XbeginXabortXend => {
                         unknown = true;
@@ -1191,8 +1560,7 @@ impl CallerIndex {
                     FlowControl::Call | FlowControl::IndirectCall => {
                         // A nested callee that may keep RDX keeps this
                         // path's value; one that overwrites it ends the path.
-                        match near_target(&instruction)
-                            .filter(|target| self.code_at(*target).is_some())
+                        match near_target(&instruction).filter(|target| self.code.contains(*target))
                         {
                             Some(target) if depth + 1 < MAX_CALL_DEPTH => {
                                 if !self.callee_keeps_rdx(target, depth + 1, factory, callees) {
@@ -1222,18 +1590,10 @@ impl CallerIndex {
 
     /// The instruction at `address`, when its bytes decode.
     fn decode_at(&self, address: u64) -> Option<Instruction> {
-        let bytes = self.code_at(address)?;
-        let window = &bytes[..bytes.len().min(16)];
-        let mut decoder = Decoder::with_ip(64, window, address, DecoderOptions::NONE);
+        let (bytes, length) = self.code.window(address)?;
+        let mut decoder = Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
         let instruction = decoder.decode();
-        (instruction.code() != Code::INVALID).then_some(instruction)
-    }
-
-    /// The bytes from `address` to the end of its executable segment.
-    fn code_at(&self, address: u64) -> Option<&[u8]> {
-        let at = self.code.partition_point(|(start, _)| *start <= address);
-        let (start, bytes) = self.code.get(at.checked_sub(1)?)?;
-        bytes.get(usize::try_from(address - start).ok()?..)
+        (instruction.code() != iced_x86::Code::INVALID).then_some(instruction)
     }
 
     /// What the code after a call that returns to `next` does with the
@@ -1313,11 +1673,11 @@ impl CallerIndex {
                         }
                     };
                 }
-                let bytes = self.code_at(address)?;
-                let window = &bytes[..bytes.len().min(16)];
-                let mut decoder = Decoder::with_ip(64, window, address, DecoderOptions::NONE);
+                let (bytes, length) = self.code.window(address)?;
+                let mut decoder =
+                    Decoder::with_ip(64, &bytes[..length], address, DecoderOptions::NONE);
                 let instruction = decoder.decode();
-                if instruction.code() == Code::INVALID {
+                if instruction.code() == iced_x86::Code::INVALID {
                     return None;
                 }
                 live = step(factory, &instruction, live)?;
@@ -1338,7 +1698,7 @@ impl CallerIndex {
                         // own code is followed: it may keep RAX.
                         let keeps = live & RAX != 0
                             && match near_target(&instruction)
-                                .filter(|target| self.code_at(*target).is_some())
+                                .filter(|target| self.code.contains(*target))
                             {
                                 Some(target) if depth < MAX_CALL_DEPTH => {
                                     let known = callees.get(&target).copied();
@@ -1431,6 +1791,172 @@ pub struct Outcome {
     /// may still hold what the function left there: a caller returning a
     /// floating-point value would hand the function's on.
     pub float_handed_on: bool,
+}
+
+/// Bytes one instruction the code scan reads spans at most (`movabs`).
+const SCAN_SPAN: usize = 10;
+
+/// The scan of a [`CallerIndex`]'s executable bytes (see the module
+/// documentation), fed a piece of a segment at a time.
+struct CodeScan {
+    /// The extent of each executable segment.
+    ranges: Vec<Range<u64>>,
+    /// Code at a fixed address below 4 GiB may name an address in a 32-bit
+    /// immediate (`mov edi, offset f`, `push offset f`).
+    absolute32: bool,
+    calls: Sites,
+    jumps: Sites,
+    tail_jumps: Sites,
+    taken: Vec<u64>,
+}
+
+impl CodeScan {
+    /// A scan of the code at `ranges`; `lowest` is the lowest mapped
+    /// address of the image.
+    fn new(ranges: Vec<Range<u64>>, lowest: u64) -> Self {
+        let highest = ranges.iter().map(|range| range.end).max().unwrap_or(0);
+        let base = ranges.iter().map(|range| range.start).min().unwrap_or(0);
+        Self {
+            absolute32: lowest >= 0x10000 && highest <= u64::from(u32::MAX),
+            calls: Sites::for_code(base, highest),
+            jumps: Sites::for_code(base, highest),
+            tail_jumps: Sites::for_code(base, highest),
+            taken: Vec::new(),
+            ranges,
+        }
+    }
+
+    /// Scan the instructions that start in `bytes[..limit]`, where
+    /// `bytes[0]` is at `start`: `bytes` holds what follows them up to
+    /// [`SCAN_SPAN`] bytes on, or up to the end of their segment.
+    fn piece(&mut self, bytes: &[u8], start: u64, limit: usize) {
+        let Self {
+            ranges,
+            absolute32,
+            calls,
+            jumps,
+            tail_jumps,
+            taken,
+        } = self;
+        let absolute32 = *absolute32;
+        let executable = |address: u64| ranges.iter().any(|range| range.contains(&address));
+        let at = |offset: usize| start.wrapping_add(offset as u64);
+        let rel32 = |offset: usize| -> Option<i64> {
+            Some(i64::from(i32::from_le_bytes(
+                bytes.get(offset..offset + 4)?.try_into().ok()?,
+            )))
+        };
+        for offset in 0..limit.min(bytes.len()) {
+            let byte = bytes[offset];
+            match byte {
+                0xe8 | 0xe9 => {
+                    if let Some(displacement) = rel32(offset + 1) {
+                        let next = at(offset + 5);
+                        let target = next.wrapping_add_signed(displacement);
+                        if executable(target) {
+                            if byte == 0xe8 {
+                                calls.push(target, next);
+                            } else {
+                                jumps.push(target, at(offset));
+                                tail_jumps.push(target, at(offset));
+                            }
+                        }
+                    }
+                }
+                0xeb | 0x70..=0x7f => {
+                    if let Some(&displacement) = bytes.get(offset + 1) {
+                        let target =
+                            at(offset + 2).wrapping_add_signed(i64::from(displacement as i8));
+                        if executable(target) {
+                            jumps.push(target, at(offset));
+                        }
+                    }
+                }
+                0x0f => {
+                    if let Some(0x80..=0x8f) = bytes.get(offset + 1)
+                        && let Some(displacement) = rel32(offset + 2)
+                    {
+                        let target = at(offset + 6).wrapping_add_signed(displacement);
+                        if executable(target) {
+                            jumps.push(target, at(offset));
+                        }
+                    }
+                }
+                // `lea r, [rip + disp32]`: the only way x86-64 code
+                // computes a code address relative to itself.
+                0x8d => {
+                    if let Some(modrm) = bytes.get(offset + 1)
+                        && modrm & 0xc7 == 0x05
+                        && let Some(displacement) = rel32(offset + 2)
+                    {
+                        let target = at(offset + 6).wrapping_add_signed(displacement);
+                        if executable(target) {
+                            taken.push(target);
+                        }
+                    }
+                }
+                // `movabs r64, imm64`.
+                0x48..=0x4f => {
+                    if let Some(0xb8..=0xbf) = bytes.get(offset + 1)
+                        && let Some(value) = bytes.get(offset + 2..offset + SCAN_SPAN)
+                    {
+                        let value = u64::from_le_bytes(value.try_into().expect("eight bytes"));
+                        if executable(value) {
+                            taken.push(value);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if absolute32 && let Some(value) = bytes.get(offset..offset + 4) {
+                let value = u64::from(u32::from_le_bytes(value.try_into().expect("four bytes")));
+                if executable(value) {
+                    taken.push(value);
+                }
+            }
+        }
+    }
+
+    /// Scan the next `chunk` of a segment, read in pieces: `pending` holds
+    /// the bytes read but not scanned yet, the first of them at `*at`, and
+    /// starts empty at the segment's start. An instruction the scan reads
+    /// spans at most [`SCAN_SPAN`] bytes, so until the `last` piece the last
+    /// `SCAN_SPAN - 1` bytes wait for the next one: the result is that of
+    /// [`CodeScan::piece`] over the whole segment.
+    fn stream(&mut self, pending: &mut Vec<u8>, at: &mut u64, chunk: &[u8], last: bool) {
+        pending.extend_from_slice(chunk);
+        let limit = if last {
+            pending.len()
+        } else {
+            pending.len().saturating_sub(SCAN_SPAN - 1)
+        };
+        self.piece(pending, *at, limit);
+        pending.drain(..limit);
+        *at = at.wrapping_add(limit as u64);
+    }
+
+    /// The index of what was scanned, reading its bytes from `code`.
+    fn into_index(self, code: Code) -> CallerIndex {
+        let Self {
+            mut calls,
+            mut jumps,
+            mut tail_jumps,
+            taken,
+            ..
+        } = self;
+        calls.finish();
+        jumps.finish();
+        tail_jumps.finish();
+        CallerIndex {
+            code,
+            calls,
+            jumps,
+            tail_jumps,
+            taken,
+            arm32: None,
+            functions: Vec::new(),
+        }
+    }
 }
 
 /// The rows of a sorted `(target, site)` list whose target is `entry`.
@@ -1760,12 +2286,17 @@ pub(crate) fn forget_unread_result(
     function: &mut Function,
     callees: &dyn CalleeSource,
     handed_on: bool,
+    call_boundaries: bool,
 ) -> Option<UnreadResult> {
     let mut shows = false;
+    let mut shows_pair = false;
     for block in &function.blocks {
         match &block.term {
             Terminator::Return { values, .. } => {
                 shows |= super::emit::returned(function, values).is_some();
+                shows_pair |= values
+                    .iter()
+                    .any(|(loc, _)| matches!(loc, RetLoc::Second(_)));
             }
             Terminator::TailCall { .. } => shows = true,
             // An exit the function does not recover may return anything.
@@ -1792,6 +2323,15 @@ pub(crate) fn forget_unread_result(
     } else {
         callees.unread_result(function.entry)?
     };
+    // The call-boundaries layer: a function the image exports, or one a
+    // caller that exports itself hands the result on to, has callers the
+    // image does not show.
+    if call_boundaries
+        && (called_outside(callees, function.entry, &unread.handed_on)
+            || (shows_pair && rdx_forwarded_outside(callees, function.entry)))
+    {
+        return None;
+    }
     // A Cortex-M exception handler's evidence is read from IR schema 61
     // (row 85, sweep v134) only, as AAPCS32 is.
     if unread.vector.is_some() && ir.schema_version < crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION {
@@ -1816,6 +2356,71 @@ pub(crate) fn forget_unread_result(
     Some(UnreadResult::clone(&unread))
 }
 
+/// The call-boundaries layer (`stack_arguments`): whether a table the
+/// loader reads exports the function at `entry`, or one of the functions
+/// that hand its result on to their own callers (`handed_on`), to other
+/// modules. Their callers outside the image may read the result, so the
+/// call sites the image shows are not evidence that it is unread.
+pub(crate) fn called_outside(callees: &dyn CalleeSource, entry: u64, handed_on: &[u64]) -> bool {
+    let mut remaining = MAX_EXPORT_CHECKS;
+    callees.exported_entry(entry)
+        || exported_above(callees, handed_on, RAX, MAX_HANDED_ON_DEPTH, &mut remaining)
+}
+
+const RDX_FORWARDING: SecondResultView = SecondResultView {
+    call_boundaries: true,
+    past_branches: false,
+    extensions: false,
+    call_reads: false,
+};
+
+/// The ordinary unread-result walk follows RAX. A caller can replace
+/// just that half and still hand RDX on to an export or another reader.
+pub(crate) fn rdx_forwarded_outside(callees: &dyn CalleeSource, entry: u64) -> bool {
+    let mut remaining = MAX_EXPORT_CHECKS;
+    matches!(
+        callees.second_result(entry, RDX_FORWARDING).as_deref(),
+        Some(SecondResult::Forwarded { callers })
+            if exported_above(callees, callers, RDX, MAX_HANDED_ON_DEPTH, &mut remaining)
+    )
+}
+
+/// Bound the total fan-out as well as the length of a forwarding chain.
+const MAX_EXPORT_CHECKS: usize = MAX_CALL_SITES * MAX_HANDED_ON_DEPTH;
+
+/// Follow the cached answers under bit 52 only. Keeping each answer's
+/// direct callers intact preserves earlier profiles' evidence and text.
+/// At a limit, keep the possible result.
+fn exported_above(
+    callees: &dyn CalleeSource,
+    callers: &[u64],
+    register: u8,
+    depth: usize,
+    remaining: &mut usize,
+) -> bool {
+    callers.iter().any(|&caller| {
+        if depth == 0 || *remaining == 0 || callees.exported_entry(caller) {
+            return true;
+        }
+        *remaining -= 1;
+        let mut above =
+            |next: &[u64]| exported_above(callees, next, register, depth - 1, remaining);
+        if register == RDX {
+            match callees.second_result(caller, RDX_FORWARDING).as_deref() {
+                // A local read takes priority over any other callers
+                // forwarding RDX and itself rules out ignoring the value.
+                Some(SecondResult::Read { .. }) => true,
+                Some(SecondResult::Forwarded { callers }) => above(callers),
+                _ => false,
+            }
+        } else {
+            callees
+                .unread_result_handed_on(caller)
+                .is_none_or(|answer| above(&answer.handed_on))
+        }
+    })
+}
+
 /// Whether an instruction of the function writes XMM0 (or YMM0, ZMM0) or
 /// an x87 register: where a floating-point result is returned. An
 /// instruction whose bytes do not decode counts.
@@ -1835,7 +2440,7 @@ pub(crate) fn writes_float_result(ir: &FunctionIr) -> bool {
 pub(crate) fn bytes_write_float(address: u64, bytes: &[u8]) -> bool {
     let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
     let instruction = decoder.decode();
-    if instruction.code() == Code::INVALID {
+    if instruction.code() == iced_x86::Code::INVALID {
         return true;
     }
     // A push or pop of the x87 stack changes ST0 without naming it.

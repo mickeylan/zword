@@ -84,6 +84,15 @@ impl Hasher for IdHasher {
     }
 
     #[inline]
+    fn write_u128(&mut self, value: u128) {
+        // Profile IDs use both halves. Match write(&value.to_ne_bytes())
+        // without routing a fixed-size integer through the slice loop.
+        let little = value.to_le();
+        self.add(little as u64);
+        self.add((little >> 64) as u64);
+    }
+
+    #[inline]
     fn write_usize(&mut self, value: usize) {
         self.add(value as u64);
     }
@@ -100,6 +109,17 @@ impl Hasher for IdHasher {
 mod tests {
     use super::*;
     use std::hash::BuildHasher;
+
+    #[test]
+    fn wide_identifiers_hash_as_two_words() {
+        for id in [0, 1, 1 << 75, (1 << 67) | 85, u128::MAX] {
+            let mut bytes = IdHasher::default();
+            bytes.write(&id.to_ne_bytes());
+            let mut words = IdHasher::default();
+            words.write_u128(id);
+            assert_eq!(words.finish(), bytes.finish());
+        }
+    }
 
     #[test]
     fn dense_identifiers_spread_over_the_low_bits() {

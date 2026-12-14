@@ -1,7 +1,7 @@
 # Zword 0.2.1 vs Kuna and Ghidra
 
 <p align="center">
-  <img src="../../../docs/assets/zword-vs-kuna-ghidra.png" alt="Zword 0.2.1 vs Kuna 1.1017 and Ghidra 12.2, decompiling every function of eight real binaries on one CPU core: Zword is at least 6 times faster than Kuna on every binary but python3.12, uses 9.8 times less peak memory than Kuna, and 1,203 of 1,600 sampled functions pass native replay against Kuna's 779 and Ghidra's 988" width="900">
+  <img src="chart.png" alt="Zword 0.2.1 vs Kuna 1.1017 and Ghidra 12.2, decompiling every function of eight real binaries on one CPU core: Zword is at least 6 times faster than Kuna on every binary but python3.12, uses 9.8 times less peak memory than Kuna, and 1,203 of 1,600 sampled functions pass native replay against Kuna's 779 and Ghidra's 988" width="900">
 </p>
 
 Zword 0.2.1, Kuna 1.1017 and Ghidra 12.2 each decompiled every function of the same eight real binaries. Borer 0.3.0 was measured the same way and is in the tables below, not in the chart. Every process of every tool ran on the same CPU core of the same machine, in the same sandbox and under the same timer. This folder holds the numbers, the conditions and the chart. The harness is in [benchmarks/replay/ghidra-compare](../../replay/ghidra-compare/README.md) (section "Kuna") and [benchmarks/replay/native-replay](../../replay/native-replay/README.md) (section "Kuna as a fourth tool").
@@ -201,7 +201,7 @@ reached. Borer: fuel-limited walks (its docs/limits.md), no wall-clock limit.
 | [replay.tsv](replay.tsv) | native replay for each binary and seed: functions sampled, compiled, passed, and both structured and passed, for each tool, plus Kuna's generous variant |
 | [manifest.json](manifest.json) | tool versions and hashes, input sizes and hashes, CPU and kernel, Ghidra's analyzer lists, JVM arguments and heap sizes, Kuna's configuration, and the run windows. Local install paths are removed. |
 | [host-load.tsv](host-load.tsv) | the Windows host's CPU load, one sample a minute, from the start of the timed run to the end of the replay |
-| [chart-data.json](chart-data.json), [render_chart.py](render_chart.py) | the chart's numbers and renderer: `python render_chart.py chart-data.json ../../../docs/assets/zword-vs-kuna-ghidra.png` (matplotlib) |
+| [chart-data.json](chart-data.json), [render_chart.py](render_chart.py) | the chart's numbers and renderer: `python render_chart.py chart-data.json ../../../chart.png` (matplotlib) |
 
 ## Reproduce
 

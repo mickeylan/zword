@@ -9,6 +9,10 @@ use super::limits::{Budget, LimitHit, MAX_DOMINATOR_PASSES, MAX_FRONTIER_ENTRIES
 
 pub const NONE: u32 = u32::MAX;
 
+/// The edges of one node. Most nodes have one or two, held inline: a
+/// graph of these is one allocation, not one per node.
+pub type Edges = smallvec::SmallVec<[u32; 4]>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomTree {
     /// Immediate dominator per node. The entry is its own. A node that is
@@ -164,19 +168,36 @@ pub fn reverse_postorder(
     entry: u32,
     budget: &mut Budget,
 ) -> Result<Vec<u32>, LimitHit> {
-    let mut order = Vec::new();
-    if entry as usize >= successors.len() {
-        return Ok(order);
+    reverse_postorder_by(
+        successors.len(),
+        |node| successors[node].as_slice(),
+        entry,
+        budget,
+    )
+}
+
+/// [`reverse_postorder`] over `count` nodes whose successors `successors`
+/// gives, for a graph whose edge lists live in its nodes.
+pub(super) fn reverse_postorder_by<'g>(
+    count: usize,
+    successors: impl Fn(usize) -> &'g [u32],
+    entry: u32,
+    budget: &mut Budget,
+) -> Result<Vec<u32>, LimitHit> {
+    if entry as usize >= count {
+        return Ok(Vec::new());
     }
-    let mut seen = vec![false; successors.len()];
+    // Nearly every node is reachable: the order is made at its size.
+    let mut order = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
     let mut stack = vec![(entry, 0usize)];
     seen[entry as usize] = true;
     while let Some((node, next)) = stack.last_mut() {
         budget.spend(1)?;
-        let edges = &successors[*node as usize];
+        let edges = successors(*node as usize);
         if let Some(&target) = edges.get(*next) {
             *next += 1;
-            if (target as usize) < successors.len() && !seen[target as usize] {
+            if (target as usize) < count && !seen[target as usize] {
                 seen[target as usize] = true;
                 stack.push((target, 0));
             }
@@ -195,8 +216,18 @@ pub fn dominators(
     entry: u32,
     budget: &mut Budget,
 ) -> Result<DomTree, LimitHit> {
+    dominators_from(successors, predecessors, entry, budget)
+}
+
+/// [`dominators`] over borrowed or inline edge lists.
+pub(super) fn dominators_from<S: AsRef<[u32]>, P: AsRef<[u32]>>(
+    successors: &[S],
+    predecessors: &[P],
+    entry: u32,
+    budget: &mut Budget,
+) -> Result<DomTree, LimitHit> {
     let count = successors.len();
-    let rpo = reverse_postorder(successors, entry, budget)?;
+    let rpo = reverse_postorder_by(count, |node| successors[node].as_ref(), entry, budget)?;
     let mut rpo_index = vec![NONE; count];
     for (position, &node) in rpo.iter().enumerate() {
         rpo_index[node as usize] = position as u32;
@@ -221,7 +252,7 @@ pub fn dominators(
         changed = false;
         for &node in &rpo[1..] {
             let mut best = NONE;
-            for &pred in &predecessors[node as usize] {
+            for &pred in predecessors[node as usize].as_ref() {
                 budget.spend(1)?;
                 if idom[pred as usize] == NONE {
                     continue;
@@ -276,10 +307,23 @@ pub fn frontiers(
     predecessors: &[Vec<u32>],
     budget: &mut Budget,
 ) -> Result<Vec<Vec<u32>>, LimitHit> {
-    let mut result = vec![Vec::new(); predecessors.len()];
+    frontiers_from(tree, predecessors, budget)
+}
+
+/// Build each frontier directly in the edge-list type used by its caller.
+pub(super) fn frontiers_from<P, F>(
+    tree: &DomTree,
+    predecessors: &[P],
+    budget: &mut Budget,
+) -> Result<Vec<F>, LimitHit>
+where
+    P: AsRef<[u32]>,
+    F: AsRef<[u32]> + Clone + Default + Extend<u32>,
+{
+    let mut result = vec![F::default(); predecessors.len()];
     let mut entries = 0usize;
     for &node in &tree.rpo {
-        let preds = &predecessors[node as usize];
+        let preds = predecessors[node as usize].as_ref();
         let reachable = preds
             .iter()
             .filter(|&&pred| tree.idom[pred as usize] != NONE)
@@ -302,13 +346,13 @@ pub fn frontiers(
             let mut runner = pred;
             while runner != stop {
                 budget.spend(1)?;
-                let frontier: &mut Vec<u32> = &mut result[runner as usize];
-                if frontier.last() != Some(&node) {
+                let frontier = &mut result[runner as usize];
+                if frontier.as_ref().last() != Some(&node) {
                     entries += 1;
                     if entries > MAX_FRONTIER_ENTRIES {
                         return Err(budget.limit());
                     }
-                    frontier.push(node);
+                    frontier.extend([node]);
                 }
                 if tree.idom[runner as usize] == runner {
                     break;

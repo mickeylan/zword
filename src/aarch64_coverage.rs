@@ -160,6 +160,72 @@ fn pointer_auth_lr(word: u32, pc: u64) -> Option<(LiftStatus, Vec<Effect>)> {
     Some((LiftStatus::Exact, effects))
 }
 
+/// The FEAT_PAuth_LR forms the fixed PAC-LR lift above leaves out, lifted
+/// in arm64e.x1 graphs under semantic profile bit 63 (`crate::aarch64_ext`):
+/// PACNBIASPPC and PACNBIBSPPC (PACIASPPC and PACIBSPPC without the
+/// branch-target landing pad), AUTIASPPCR and AUTIBSPPCR and RETAASPPCR and
+/// RETABSPPCR (the second modifier read from a register; register 31 is
+/// XZR), and PACIA171615, PACIB171615, AUTIA171615 and AUTIB171615 (X17
+/// with modifiers X16 and X15). As for the fixed forms the keyed result is
+/// symbolic and the implicit BTI check is outside this lift.
+pub(super) fn pointer_auth_lr_x1(word: u32, pc: u64) -> Option<(LiftStatus, Vec<Effect>)> {
+    use Aarch64PacKey::{Ia, Ib};
+    use Aarch64PacOp::{Authenticate, Sign};
+
+    let sp = || Some(Box::new(read(31, 64, true)));
+    let lr = |op, key, modifier2: Value, returns: bool| {
+        let mut effects = vec![Effect::Aarch64PointerAuth {
+            op,
+            key,
+            pointer: read(30, 64, false),
+            modifier: sp(),
+            modifier2: Some(Box::new(modifier2)),
+            destination: (!returns).then(|| x(30)),
+        }];
+        if returns {
+            effects.push(Effect::RegisterReturn {
+                target: read(30, 64, false),
+            });
+        }
+        Some((LiftStatus::Exact, effects))
+    };
+    let x17 = |op, key| {
+        Some((
+            LiftStatus::Exact,
+            vec![Effect::Aarch64PointerAuth {
+                op,
+                key,
+                pointer: read(17, 64, false),
+                modifier: Some(Box::new(read(16, 64, false))),
+                modifier2: Some(Box::new(read(15, 64, false))),
+                destination: Some(x(17)),
+            }],
+        ))
+    };
+    match word {
+        0xdac1_83fe => return lr(Sign, Ia, constant(pc, 64), false), // PACNBIASPPC
+        0xdac1_87fe => return lr(Sign, Ib, constant(pc, 64), false), // PACNBIBSPPC
+        0xdac1_8bfe => return x17(Sign, Ia),                         // PACIA171615
+        0xdac1_8ffe => return x17(Sign, Ib),                         // PACIB171615
+        0xdac1_bbfe => return x17(Authenticate, Ia),                 // AUTIA171615
+        0xdac1_bffe => return x17(Authenticate, Ib),                 // AUTIB171615
+        _ => {}
+    }
+    let rn = (word >> 5) & 31;
+    match word & 0xffff_fc1f {
+        0xdac1_901e => return lr(Authenticate, Ia, read(rn, 64, false), false), // AUTIASPPCR
+        0xdac1_941e => return lr(Authenticate, Ib, read(rn, 64, false), false), // AUTIBSPPCR
+        _ => {}
+    }
+    let rm = word & 31;
+    match word & 0xffff_ffe0 {
+        // RETAASPPCR and RETABSPPCR; Rm 31 encodes RETAA and RETAB.
+        0xd65f_0be0 if rm != 31 => lr(Authenticate, Ia, read(rm, 64, false), true),
+        0xd65f_0fe0 if rm != 31 => lr(Authenticate, Ib, read(rm, 64, false), true),
+        _ => None,
+    }
+}
+
 /// PACIASP and the other pointer authentication hints (HINT #8 to #31 in
 /// the PAC space). On a processor without FEAT_PAuth they execute as NOPs,
 /// which the undetermined result also covers.

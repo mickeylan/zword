@@ -1,8 +1,104 @@
 # Changelog
 
-The entries below are grouped by development batch for the `0.1.0` preview. The comparison batches used Borer v0.3.0 and the same eight input binaries. [Benchmark methods and selected results](docs/benchmark-results.md)
+## 0.2.2 · 2026-12-13
 
-Older stores retain their saved artifacts and IDs. Sweep profiles v46 and v47 and semantic profile 36 can still change output before the first release. Pinned printed text and stored documents remain readable. Regeneration of an affected, unstored IR, SSA or HIR document can return `stale` when it would differ from the saved artifact. A new sweep uses the current analysis profile. The signed-comparison update resumed a previous ARM64 sweep with all 11 result pins matching and reopened the saved graph and semantic pages after input removal.
+Zword adds a [desktop preview](gui/README.md), shared local MCP sessions and a read-only inspector for 64-bit IDA databases. This release improves whole-binary analysis of Apple Silicon programs, Windows x64 images and ARM firmware. It also reads more PDB symbols and shows more .NET metadata in CIL pseudocode. See the [engineering notes](docs/engineering-notes-0.2.2.md) for the analysis rules and their limits.
+
+### Upgrading
+
+- **Sweeps prepared by 0.2.1 or earlier must be prepared again.** Keep your store and binary IDs. Run `zword sweep-prepare` or call `prepare_sweep` to save a new plan alongside the old one. To finish an old sweep, use the release that prepared it. In 0.2.2, progress, page and resume requests for old sweeps return `unsupported` with the original version in `made_by`. See [Upgrading a store](docs/release-0.2.2.md#upgrading-a-store).
+- Version 0.2.1 and earlier cannot read a saved function graph with more than 1,024 call targets.
+- Zword rebuilds native string indexes and cached IDA inventories on first use.
+
+### Compatibility
+
+Earlier plans prepared by a 0.2.2 build keep their IDs and text. Prepare a new plan to use the latest rules. It can find different functions and produce different pseudocode. New plans use v185 for Windows x64, v186 for ELF x86-64, v183 for Mach-O arm64 and arm64e, v184 for arm64e.x1, v180 for little-endian AArch64 ELF, v146 for raw ARM32 firmware and `cil_pseudocode-v5` for .NET. Sweep packs omit the IR document, so `decompilation_artifact_id` values differ from 0.2.1.
+
+### Added
+
+- **Desktop preview** (requested by NetVar1337 in #61). Open a file, pick a function and follow a pseudocode line to its instructions in the new egui client for `zword-mcp`. The [Windows build](docs/install.md#desktop-preview) is unsigned. On macOS and Linux, build from the source in `gui/`.
+- **Local MCP sessions.** Clients under the same account can follow the desktop selection, request navigation and receive annotation and sweep progress events. Sessions use Windows named pipes or Unix sockets. `session_info` lists supported views and the source file, and reports startup errors in `start_failure`.
+- **arm64e.x1 programs.** Zword analyzes the macOS 27 and iOS 27 slice with CPU subtype `0x8000000c` in thin and universal binaries. It applies arm64e rules and decodes the new instructions. The arm64e.x1 dyld shared cache remains unsupported.
+- **Names from stripped PDBs** (#57, enzo-berry). `types-load` imports public symbols and aliases from driver and system DLL symbol files. It decodes supported C++ prototypes when the names at one address agree. The release benchmarks did not measure PDB loading separately.
+- **Read-only IDA database inspection** (#47, NetVar1337). `zword i64-inspect` and `i64_inspect` page through records, ranges, flags, functions, names and local types in format-6 `.i64` files without IDA. Rows report what the database states. Incomplete inventories are `partial` with reasons. To add the MCP tool to the core catalog, use `--tools core,i64_inspect`.
+- **.NET metadata and exception regions** (#72, AlpaGit). CIL sweeps show supported exception regions, metadata names and escaped strings. They preserve array ranks within the output limit and use numeric tokens for names that could be mistaken for code.
+- **Callbacks in raw ARM32 firmware** (#60, JimKnopfIoT). Sweeps can infer handlers and callbacks from code pointers in literal pools. Each inferred start cites the load address and pool slot.
+- **Warnings for assumed entries** (#71, sunsided). `decompile` with `assume_entry` can return `entry_warning` when saved indexes give no evidence of a function entry or calls lead outside executable code. It reports when references could not be checked.
+- **Mach-O symbols.** The `imports` and `exports` views of `symbols` (`read_symbols`) also read the export trie, chained fixups or bind opcodes, and the indirect symbol table. Rows identify sources, flags, re-export targets, stubs and pointer slots where available.
+- **Name sources and annotation filters.** `list_functions` with `name_sources` distinguishes user-supplied names, names from symbol tables or debug files, and inferred names. `annotations --key-prefix` (`key_prefix`) filters annotations by the start of the key.
+- **Navigation addresses.** `pe-exports` reports `target_address` for exports other than forwarders. `inspect_artifact` gives a native image's preferred load address and the section table for Mach-O.
+- **MCP setup** (#63, joylin1984). `zword-mcp setup` can register the server in JSONC files that use `mcp.servers`. It backs up the file and preserves comments and unrelated settings.
+- **Nix and musl builds.** A Nix flake builds `zword` and `zword-mcp` and supplies a development shell (#64, augustocdias). Both executables also build from source as static musl binaries for x86-64 and AArch64 Linux (#62, 0warning0error). CI builds and tests both targets. The Linux downloads use glibc.
+
+### Changed
+
+- **Branches and loops.** Simple assignments in both arms of an `if` can print as `v1 = c ? a : b;`. Nested tests can join with `&&` or `||` and logical values can print as the condition itself. A loop tested at the end prints as `while` only when the first test is proven true.
+- **[DecBench](benchmarks/results/decbench-0.2.2/README.md).** The scorer used only the stored C output for both releases. Union scores rose from 39.6% to 40.8% on the sample set, 58.0% to 60.9% on unoptimized code and 39.6% to 41.8% on optimized code.
+- **Inferred parameter types.** Unoptimized x86-64 and AArch64 functions can recover types such as `const char *` from uses of parameters saved to the stack. A `%s` conversion can supply `char *` when no documented type applies. `library_types` identifies these inferences.
+- **x86-64 calling conventions.** System V calls show supported `float` and `double` arguments and variadic prologues print as one statement. Pseudocode lists hidden stack-alignment pushes and Windows x64 saves of XMM6 through XMM15 in the assumptions.
+- **Stripped ARM32 programs.** Tail jumps to discovered functions can print as calls even without a direct `BL`. Conditional writes can simplify to comparisons such as `arm_r0 != 1`. A shared final `void` return prints once.
+- **16-bit `LEAVE`** on x86-64 and i386 now accounts for the operand width (#40, #41, NetVar1337).
+- **Apple ARM function discovery** (#56, 2dubu). Compact unwind rows supply additional function starts in stripped images without `LC_FUNCTION_STARTS`, including functions reached only by indirect calls.
+- **Parallel Mach-O analysis** (#67, #68, trufae). Clients sharing a store reuse valid universal image slices and buffer adjacent reads within each slice. The single-worker sweep measurements do not cover concurrent requests.
+- **Whole-binary sweeps.** Sweeps reuse callee signatures from completed analysis, share arm64 X1 evidence across checks and construct semantic profiles on demand. Workers can take more queued work while results are saved. `sweep-run` skips building unrelated command parsers. Native Linux x86-64 profile-guided builds group functions used during training.
+- **[Release measurements](benchmarks/results/whole-binary-0.2.2/README.md).** On eight binaries, 0.2.2 used 9.9% less wall time (55.65 s vs 61.73 s), 10.3% less CPU time (56.06 s vs 62.49 s) and 8.3% less summed peak memory (298.6 vs 325.6 MiB) than the 0.2.1 control in the same session. All three medians fell on every binary. Both versions processed 74,777 candidates. Partial results rose from 3,037 to 7,556. Both versions passed the same 1,203 of 1,600 native replay samples. Beside the recorded Ghidra 12.2 run of 9 December, 0.2.2 is 42 times faster with 41 times less CPU time and 44 times less memory; one README speed chart now shows 0.2.2 with Kuna, Borer and Ghidra.
+- **Semantic profile IDs** now span 128 bits. Clients must accept a JSON number for values that fit in 64 bits and a decimal string for larger values.
+- **Renames in pseudocode.** Clients can display `annotated_text` when present in `lines` rows to show current names without decompiling again. `text` keeps the stored line.
+- The [fuzz findings log](fuzz-local/README.md) lists the status of all 19 findings from December 2, including those still unverified (#27, liru55 and #52, NetVar1337).
+- The logo and benchmark charts omit embedded metadata. The pixels are unchanged.
+
+### Fixed
+
+#### Apple ARM
+
+- Darwin system calls retain their return and error paths. A proven `exit` still ends its path. Zword decodes dyld's `tchangef` and `tchangeb` instructions and continues analysis.
+- Whole-program analysis now recognizes more calls that never return, including paths ending in pointer-authentication traps, `exit`, imports such as `_errx` and cold fragments that call `__assert_rtn`. Running two profiles in one process keeps their results separate.
+- Hardened arm64e jump tables with or without a preceding guard and more dyld tables print as `switch`. Tail jumps through loaded pointers can print as calls. A register jump stays unresolved if a loop could skip the assignment that supplies its target.
+- A call through a pointer slot can name a local function directly when the chained fixups identify that target. This includes calls to `___chkstk_darwin`.
+- Callers retain values in D8 through D15, registers preserved on every returning path and values set by outlined helpers with a memory barrier. More callers supply evidence for paired X0 and X1 returns, shown as `uint128_t` with `zw_pair(...)`.
+- Zword handles more floating-point and SIMD forms of `FCCMP`, `FCCMPE`, `SCVTF`, `UCVTF`, `FCVTZS`, `FCVTZU` and `FABD`. Half-precision forms remain opaque.
+- Cleanup landing pads appear after the function body with their exception-table evidence. When a pad reads an undefined entry register, Zword names the register and marks the function `partial`. A pad ending in a call with no recorded continuation prints `__no_fallthrough()` without attributing extra instruction bytes to it.
+- Repeated compact unwind rows at one function offset no longer make the whole image partial. This affected dyld and xpcproxy.
+
+#### Windows x64 and PDBs
+
+- Clang switch tables of signed offsets work with a masked selector at `-O2` and a guarded stack reload at `-O0`. The latter stays `partial` because the reload assumes the slot still holds the selector (#16, xiaozhu1337).
+- Large exception directories no longer exclude switch recovery. Sweeps retain valid exception rows when another row is malformed and read the required Control Flow Guard fields. String indexing prioritizes data sections such as `.rdata`. Check coverage before treating a partial `find-string` result as evidence of absence (#39, xiaozhu1337 and #54, NetVar1337).
+- Zword reads PDBs up to 16 GiB on demand. Parsing limits can still produce partial imports. An unreadable DBI stream fails the GUID and age check (#38, xiaozhu1337 and #53, NetVar1337). Multi-page block maps such as the one in `wwlib.pdb` are supported (#65, tifo234123).
+- Function graphs retain up to 65,536 call targets (#65, tifo234123). CLI and MCP pages list up to 1,024 at a time. Continue with `--call-target-offset` or `call_target_offset` on the same graph, independently of instruction blocks. When a function has more than 65,536 targets, both fresh and saved graphs report `partial` and explain the limit.
+- Windows x64 now uses the whole-program analysis introduced for ELF in 0.2.1 (#24). It can prove that a call never returns even when the process exits several calls deeper. If the proof fails and the next bytes belong to another function, pseudocode ends the path with `__function_end();` and marks the function `partial`.
+
+#### x86 and x86-64
+
+- `MUL`, `IMUL`, `DIV` and `IDIV` intrinsics identify the explicit operand with `src=`, including memory operands and aliases of RAX or RDX. Regenerate the pseudocode and use the matching `include/zword.h` for replay (#15, xiaozhu1337).
+- GCC's optimized `switch (x >> 3)` can print with case ranges on ELF and PE. Signed short immediates in masks and bounds extend to the full operand width.
+- Exported functions keep results that internal callers ignore, including results forwarded through another exported caller.
+- With semantic profile bit 76, x86-64 stack arguments use the width declared by a prototype or established by the callee's reads. Stores spanning several slots no longer invent arguments. A narrow argument of uncertain width carries `/*?*/`. Conflicting writes to required bytes leave the known prefix and mark the missing arguments.
+- ELF landing pads show the call-site ranges that lead to them. Zword accepts repeated unwind starts and recognizes split functions with landing pads in the hot fragment. Bit 76 also accounts for preserved MXCSR controls and bounds the search for a pad's owner. [Linked GCC and Clang fixtures](tests/fixtures/elf_exceptions/README.md) cover both cleanup and split-function cases.
+- Pseudocode reports incomplete exception tables, unresolved PE unwind chains and any omitted exception paths or `long double` results. A cold or chained fragment decompiled alone is `partial` with low confidence and names its owner when known.
+- Comparisons keep a call ahead of a later memory read. A post-tested loop remains a `do` loop when the first test cannot be proven.
+
+#### Other targets and tools
+
+- Ordinary Linux AArch64 ELF system calls retain the path after `svc`, including in stripped Android libraries. `exit`, `exit_group` and `rt_sigreturn` still end their paths (#69, X-SCI-TECH).
+- Sweeps and single-function decompilation agree on more return values, argument names and printf argument counts. Native previews and pinned graph lookups use the same profile selection as fresh decompilation.
+- Applied prototypes remain visible when inferred structures have fields with the same name but different widths (#66, robertdrakedennis). `define_types` handles aligned members under `#pragma pack`, attributed and zero-width bitfields, and unions. Stored layouts stay unchanged (#70, sunsided).
+- An MCP reply budget too small for even one row returns `reply_budget_too_small` with `retry_offset`. Clients can retry with the indicated byte budget or compact evidence without mistaking the refusal for the last page.
+- When repeated type evidence leaves no room for a line, `read_decompilation` pages the text and reports the budget needed to include the inferred types.
+- Linux workers apply cgroup v2 memory limits under systemd delegation (#59, deadczarvc).
+- IR, SSA and HIR documents can be read again for Go panic-recovery and Mach-O cleanup artifacts. The HTTP listener scans for the end of request headers without copying each read (#58, AlpaGit).
+- `store_provenance` reports `no_installation_key` when Zword cannot read its installation key. `zword-mcp` gives the cause at startup.
+- Local sessions retry after connection errors.
+- `zword-mcp setup` checks JSONC objects for duplicate keys in one pass.
+- IDA inventory queries fall back to the snapshot when a writer stalls, a cache pack is damaged or the requested page is outside the cache. A cache size limit alone no longer makes a complete inventory `partial`.
+
+### Security
+
+- Local clients cannot attach to an MCP server started with debugger access or a patch output directory. Session startup errors omit private paths from client replies.
+- `zword-mcp setup` can update a verified, user-owned configuration through a symlink while preserving the link. It rejects links for project configurations, backups and staging files. Atomic updates preserve existing Unix permissions and Windows access rules.
+- MCP file imports and source snapshots exclude Zword's private state directory and installation key, including on first use.
+- RTTI scans check address arithmetic on PE and ELF images. In-progress sweep journals are private to the user and recovery skips links (#58, AlpaGit).
+- Zword limits work on CIL signatures, ELF unwind tables and landing pads, Mach-O import and symbol listings, and IDA inventory caches. Mach-O rows list up to eight sources per symbol, report the total and flag omissions.
 
 ## 0.2.1
 

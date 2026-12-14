@@ -328,3 +328,114 @@ fn a_resolver_thunk_whose_slots_may_change_stays_an_indirect_jump() {
         assert!(!text.contains("tail call"), "{text}");
     }
 }
+
+/// `ldr x8, [x0, x1, lsl #3]; ldr x8, [x8, #0x30]; ldr x16, [x8, #0x18];
+/// br x16`, or with `table` `ldr x16, [x0, x1, lsl #3]; br x16`.
+fn object_slot_jump(table: bool) -> FunctionIr {
+    use crate::decompile::ssa_build::tests::based;
+    let indexed = |root: &str| {
+        crate::ir::EffectiveAddress::from(crate::ir::EffectiveAddressParts {
+            index: Some(crate::decompile::ssa_build::tests::slice("x1", 0, 64)),
+            scale: 8,
+            ..based(root, 0).into_parts()
+        })
+    };
+    let load = |address| Value::Read {
+        location: Box::new(Location::Memory { address, bits: 64 }),
+    };
+    let effects = if table {
+        vec![write("x16", load(indexed("x0"))), jump_to("x16")]
+    } else {
+        vec![
+            write("x8", load(indexed("x0"))),
+            write("x8", load(based("x8", 0x30))),
+            write("x16", load(based("x8", 0x18))),
+            jump_to("x16"),
+        ]
+    };
+    function(vec![block(0, &[], effects)])
+}
+
+/// Under semantic profile bit 70 a jump through an object's method slot,
+/// the object an element of an array, is a tail call; before it the
+/// array's index made it a jump through a table. A jump through an entry
+/// of a table of code pointers stays an indirect jump under both.
+#[test]
+fn a_jump_through_a_method_slot_of_an_array_element_is_a_tail_call_under_bit_70() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    let slot = object_slot_jump(false);
+    let after = text(&run_profile(
+        &slot,
+        Some(side("macho", "aarch64")),
+        profile::current(),
+    ));
+    let before = text(&run_profile(
+        &slot,
+        Some(side("macho", "aarch64")),
+        profile::before_tail_pointers(),
+    ));
+    assert!(after.contains("/* tail call */"), "{after}");
+    assert!(!after.contains("__jump_indirect"), "{after}");
+    assert!(before.contains("__jump_indirect"), "{before}");
+    let table = object_slot_jump(true);
+    for semantic in [profile::current(), profile::before_tail_pointers()] {
+        let text = text(&run_profile(
+            &table,
+            Some(side("macho", "aarch64")),
+            semantic,
+        ));
+        assert!(text.contains("__jump_indirect"), "{text}");
+    }
+}
+
+/// Bit 70's walk takes no index from a join that no loop steps through:
+/// `x8` is the entry X0 or X1 + 0x10, as a branch chose, and the method
+/// slot it points to is a tail call; before the bit any join of values
+/// other than loads was taken for a loop's index. A join that a loop's
+/// increment reaches (`x8 += 8` until the flags say stop) stays an index
+/// under both.
+#[test]
+fn a_join_no_loop_steps_is_no_index_under_bit_70() {
+    use crate::decompile::emit::tests::run_profile;
+    use crate::decompile::profile;
+    use crate::decompile::ssa_build::tests::{based, branch};
+    let load = |address| Value::Read {
+        location: Box::new(Location::Memory { address, bits: 64 }),
+    };
+    let jump_through_x8 = || vec![write("x16", load(based("x8", 0x18))), jump_to("x16")];
+    let joined = function(vec![
+        block(0, &[4, 8], vec![branch(8, Some("eq"))]),
+        block(4, &[0xc], vec![write("x8", read("x0"))]),
+        block(
+            8,
+            &[0xc],
+            vec![write("x8", add(read("x1"), constant(0x10)))],
+        ),
+        block(0xc, &[], jump_through_x8()),
+    ]);
+    let stepped = function(vec![
+        block(0, &[4], vec![write("x8", read("x0"))]),
+        block(
+            4,
+            &[4, 8],
+            vec![
+                write("x8", add(read("x8"), constant(8))),
+                branch(4, Some("ne")),
+            ],
+        ),
+        block(8, &[], jump_through_x8()),
+    ]);
+    let run = |ir: &FunctionIr, semantic| {
+        text(&run_profile(ir, Some(side("macho", "aarch64")), semantic))
+    };
+    let after = run(&joined, profile::current());
+    assert!(after.contains("/* tail call */"), "{after}");
+    assert!(!after.contains("__jump_indirect"), "{after}");
+    let before = run(&joined, profile::before_tail_pointers());
+    assert!(before.contains("__jump_indirect"), "{before}");
+    for semantic in [profile::current(), profile::before_tail_pointers()] {
+        let text = run(&stepped, semantic);
+        assert!(text.contains("__jump_indirect"), "{text}");
+    }
+}

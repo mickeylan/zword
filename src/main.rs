@@ -51,6 +51,32 @@ struct InspectArgs {
     pe_detail: bool,
 }
 
+#[derive(Args, Debug, PartialEq)]
+struct SweepRunArgs {
+    binary_id: String,
+    sweep_id: String,
+    #[arg(long, default_value = ".zword")]
+    store: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    max_candidates: usize,
+    /// Run until no candidate is pending or a bound below is reached.
+    /// Progress is printed to stderr as JSON lines. An interrupted run
+    /// is resumed by running the command again.
+    #[arg(long)]
+    all: bool,
+    /// Worker threads for --all, from 1 to 64. Defaults to one less than
+    /// the available cores.
+    #[arg(long, requires = "all")]
+    workers: Option<usize>,
+    /// With --all: stop claiming candidates after this many seconds.
+    #[arg(long, requires = "all")]
+    time_budget: Option<f64>,
+    /// With --all: record a candidate as failed after this many
+    /// milliseconds. Defaults to 120000.
+    #[arg(long, requires = "all")]
+    candidate_deadline_ms: Option<u64>,
+}
+
 #[derive(Args)]
 struct SweepExportArgs {
     /// A binary ID, or a file path, which is imported on first use.
@@ -611,6 +637,11 @@ impl OneCallTarget {
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
         self.run_with(shape, task, |result| {
             text = result["pseudocode"].as_str().map(str::to_owned);
+            if text.is_some()
+                && let Some(warning) = result["entry_warning"].as_str()
+            {
+                eprintln!("warning: {warning}");
+            }
             text.is_none()
         })?;
         if let Some(text) = text {
@@ -770,6 +801,22 @@ impl SearchPaging {
 enum Command {
     /// Inspect an artifact or list archive members without extracting them.
     Inspect(InspectArgs),
+    /// Inspect read-only IDA database functions, names, types, records, ranges, or flags.
+    I64Inspect {
+        path: PathBuf,
+        /// Read a previously imported binary ID from this store and persist pages.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Database section to page.
+        #[arg(long, default_value = "ranges", value_parser = ["records", "ranges", "flags", "functions", "names", "types"])]
+        section: String,
+        /// Starting ordinal within the section.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of entries (1–256).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=256))]
+        limit: u64,
+    },
     /// Inspect Mach-O metadata at one dyld cache image index.
     DyldImage(DyldInput),
     /// Pin a dyld cache image and its verified companions for native analysis.
@@ -1468,7 +1515,7 @@ enum Command {
         #[arg(long, default_value_t = decomp_store::DEFAULT_SEMANTIC_PAGE_BYTES)]
         limit: usize,
     },
-    /// Read a stored function graph, with bounded block pagination.
+    /// Read a stored function graph, paging blocks and call targets independently.
     Read {
         #[arg(long, default_value = ".zword")]
         store: PathBuf,
@@ -1479,6 +1526,9 @@ enum Command {
         offset: usize,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Zero-based index from next_call_target_offset. Continuations require --artifact-id.
+        #[arg(long, default_value_t = 0)]
+        call_target_offset: usize,
         #[arg(long)]
         artifact_id: Option<String>,
     },
@@ -1497,30 +1547,7 @@ enum Command {
     },
     /// Analyze and decompile discovered candidates: a bounded slice, or with
     /// --all every pending candidate in this one process.
-    SweepRun {
-        binary_id: String,
-        sweep_id: String,
-        #[arg(long, default_value = ".zword")]
-        store: PathBuf,
-        #[arg(long, default_value_t = 8)]
-        max_candidates: usize,
-        /// Run until no candidate is pending or a bound below is reached.
-        /// Progress is printed to stderr as JSON lines. An interrupted run
-        /// is resumed by running the command again.
-        #[arg(long)]
-        all: bool,
-        /// Worker threads for --all, from 1 to 64. Defaults to one less than
-        /// the available cores.
-        #[arg(long, requires = "all")]
-        workers: Option<usize>,
-        /// With --all: stop claiming candidates after this many seconds.
-        #[arg(long, requires = "all")]
-        time_budget: Option<f64>,
-        /// With --all: record a candidate as failed after this many
-        /// milliseconds. Defaults to 120000.
-        #[arg(long, requires = "all")]
-        candidate_deadline_ms: Option<u64>,
-    },
+    SweepRun(SweepRunArgs),
     /// Run a durable whole-image sweep and write a TSV of pinned pseudocode.
     SweepExport(SweepExportArgs),
     /// Read the durable progress of a whole-image sweep.
@@ -2376,15 +2403,71 @@ fn parse_command(args: &[OsString]) -> (Command, Option<PathBuf>) {
     // The full parser still supplies help and error context.
     let focused_args = || args.iter().take(1).chain(args.iter().skip(2)).cloned();
     let focused = match args.get(1).and_then(|name| name.to_str()) {
+        Some("sweep-run") => parse_focused_args(focused_args()).map(Command::SweepRun),
         Some("sweep-export") => parse_focused_args(focused_args()).map(Command::SweepExport),
         Some("inspect") => parse_focused_args(focused_args()).map(Command::Inspect),
         _ => None,
     };
     if let Some(command) = focused {
-        return (command, None);
+        // The full parser returns the typed store for admission, capsule
+        // checks and bootstrap rebinding. Keep that path for sweep-run.
+        let store = match &command {
+            Command::SweepRun(options) => Some(options.store.clone()),
+            _ => None,
+        };
+        return (command, store);
     }
     parse_full_command(args, Cli::command)
 }
+
+/// Whether the command line runs a whole sweep (`sweep-run`, `sweep-export`)
+/// on one analysis worker: `--workers 1`, or no `--workers` where the
+/// default is one ([`sweep::default_sweep_workers`]). Read from the raw
+/// arguments, before they are parsed: the parser runs on a thread of its own.
+fn sweeps_on_one_worker(args: &[OsString]) -> bool {
+    if !matches!(
+        args.get(1).and_then(|name| name.to_str()),
+        Some("sweep-run" | "sweep-export")
+    ) {
+        return false;
+    }
+    let mut workers = None;
+    let mut rest = args.iter().skip(2).map(|arg| arg.to_str());
+    while let Some(arg) = rest.next() {
+        match arg {
+            Some("--") => break,
+            Some("--workers") => workers = Some(rest.next().flatten()),
+            Some(arg) if arg.starts_with("--workers=") => {
+                workers = Some(arg.strip_prefix("--workers="));
+            }
+            _ => {}
+        }
+    }
+    match workers {
+        Some(value) => value.and_then(|value| value.parse::<usize>().ok()) == Some(1),
+        None => sweep::default_sweep_workers() == 1,
+    }
+}
+
+/// Make every thread allocate from glibc's main arena. A sweep on one
+/// worker otherwise allocates from a second arena, while the main thread and
+/// the threads that publish and watch the run use the first: one arena takes
+/// 0.7 to 0.8% fewer instructions and keeps 0.7 to 2.0 MiB less resident
+/// (tar, python3.12, shell32, BootabilityBrain), with no more page faults.
+/// Runs on more workers keep an arena per thread, which spares them the
+/// contention of one lock.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
+#[allow(unsafe_code)]
+fn use_one_malloc_arena() {
+    // SAFETY: mallopt only sets an allocator parameter; it is called before
+    // the process starts a thread.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc"))))]
+fn use_one_malloc_arena() {}
 
 fn parse_full_command(
     args: &[OsString],
@@ -2486,6 +2569,11 @@ fn take_strict_path_trust(args: &mut Vec<OsString>) -> bool {
 
 fn main() {
     let mut args: Vec<_> = std::env::args_os().collect();
+    // Before any thread starts: the arena choice of glibc's allocator is
+    // fixed by the first thread that allocates.
+    if sweeps_on_one_worker(&args) {
+        use_one_malloc_arena();
+    }
     // Windows: a store whose parents other accounts can change is held
     // open while this process runs.
     zword::store::trust::hold_store_roots();
@@ -2776,6 +2864,23 @@ fn persisted_native_store(command: &mut Command) -> Option<&mut PathBuf> {
 fn run(command: Command) -> Result<()> {
     match command {
         Command::Firmware(command) => zword::raw_firmware_cli::run(command)?,
+        Command::I64Inspect {
+            path,
+            store,
+            section,
+            offset,
+            limit,
+        } => {
+            let page = if let Some(store) = store {
+                let id = path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("binary ID is not UTF-8"))?;
+                zword::i64::query_store(&store, id, &section, offset, limit as usize)?
+            } else {
+                zword::i64::query(&path, &section, offset, limit as usize)?
+            };
+            println!("{}", serde_json::to_string(&page)?);
+        }
         Command::Inspect(InspectArgs {
             path,
             offset,
@@ -3946,14 +4051,16 @@ fn run(command: Command) -> Result<()> {
             address,
             offset,
             limit,
+            call_target_offset,
             artifact_id,
         } => {
-            let result = store::read_function_page_artifact(
+            let result = store::read_function_page_at_offsets(
                 &store_path,
                 &binary_id,
                 address,
                 offset,
                 limit,
+                call_target_offset,
                 artifact_id.as_deref(),
             )?;
             println!("{}", serde_json::to_string(&result)?);
@@ -3977,7 +4084,7 @@ fn run(command: Command) -> Result<()> {
             )?;
             print_sweep_reply(serde_json::to_value(&result)?, &result, selection)?;
         }
-        Command::SweepRun {
+        Command::SweepRun(SweepRunArgs {
             binary_id,
             sweep_id,
             store: store_path,
@@ -3986,7 +4093,7 @@ fn run(command: Command) -> Result<()> {
             time_budget,
             candidate_deadline_ms,
             ..
-        } => {
+        }) => {
             let (binary_id, selection) = sweep_binary_id(&store_path, &binary_id)?;
             let report = run_whole_sweep(
                 &store_path,
@@ -3998,13 +4105,13 @@ fn run(command: Command) -> Result<()> {
             )?;
             print_sweep_reply(serde_json::to_value(&report)?, &report.progress, selection)?;
         }
-        Command::SweepRun {
+        Command::SweepRun(SweepRunArgs {
             binary_id,
             sweep_id,
             store: store_path,
             max_candidates,
             ..
-        } => {
+        }) => {
             let (binary_id, selection) = sweep_binary_id(&store_path, &binary_id)?;
             let result =
                 sweep::run_sweep_slice(&store_path, &binary_id, &sweep_id, max_candidates)?;
@@ -5571,6 +5678,78 @@ mod bootstrap_dispatch_tests {
 }
 
 #[cfg(test)]
+mod sweep_parser_tests {
+    use super::*;
+
+    #[test]
+    fn focused_sweep_preserves_arguments_and_declared_store() {
+        for extra in [
+            vec![],
+            vec!["--max-candidates", "3", "--store=wrapper"],
+            vec![
+                "--all",
+                "--workers",
+                "1",
+                "--time-budget",
+                "2.5",
+                "--candidate-deadline-ms",
+                "44",
+                "--store",
+                "a path with spaces",
+            ],
+        ] {
+            let args: Vec<_> = ["zword", "sweep-run", "binary", "sweep"]
+                .into_iter()
+                .chain(extra)
+                .map(OsString::from)
+                .collect();
+            let (Command::SweepRun(focused), store) = parse_command(&args) else {
+                panic!("expected sweep-run");
+            };
+            let (Command::SweepRun(full), declared) = parse_full_command(&args, Cli::command)
+            else {
+                panic!("expected sweep-run from full parser");
+            };
+            assert_eq!(focused, full);
+            assert_eq!(store.as_ref(), Some(&focused.store));
+            assert_eq!(store, declared);
+            #[cfg(zword_linux)]
+            {
+                let root = Path::new("native-generation");
+                let (Command::SweepRun(rebound), rebound_store) =
+                    parse_native_store_command(&args, root)
+                else {
+                    panic!("expected sweep-run after rebinding");
+                };
+                assert_eq!(rebound_store.as_deref(), Some(root));
+                assert_eq!(
+                    rebound,
+                    SweepRunArgs {
+                        store: root.to_owned(),
+                        ..full
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn focused_sweep_leaves_help_and_invalid_arguments_to_the_full_parser() {
+        for tail in [
+            vec!["--help"],
+            vec!["--workers", "2"],
+            vec!["--all", "--time-budget", "bad"],
+        ] {
+            let args = ["zword", "binary", "sweep"]
+                .into_iter()
+                .chain(tail)
+                .map(OsString::from);
+            assert!(parse_focused_args::<SweepRunArgs>(args).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
 mod version_tests {
     use super::*;
 
@@ -5585,6 +5764,39 @@ mod version_tests {
             .join()
             .expect("render");
         assert_eq!(rendered, format!("zword {VERSION}\n"));
+    }
+}
+
+#[cfg(test)]
+mod one_arena_tests {
+    use super::*;
+
+    /// Only a whole sweep on one worker asks for one malloc arena.
+    #[test]
+    fn a_sweep_on_one_worker_is_found_in_the_raw_arguments() {
+        let args = |line: &str| -> Vec<OsString> {
+            std::iter::once("zword")
+                .chain(line.split_whitespace())
+                .map(OsString::from)
+                .collect()
+        };
+        let one = sweep::default_sweep_workers() == 1;
+        for (line, expected) in [
+            ("sweep-run b s --store x --all --workers 1", true),
+            ("sweep-run b s --workers=1 --all", true),
+            ("sweep-export /bin/ls --output o --workers 1", true),
+            ("sweep-run b s --all --workers 2", false),
+            ("sweep-run b s --all --workers=16", false),
+            ("sweep-run b s --all --workers", false),
+            ("sweep-run b s --all -- --workers 1", one),
+            ("sweep-run b s --all", one),
+            ("sweep-export /bin/ls --output o", one),
+            ("decompile /bin/ls 0x1000 --workers 1", false),
+            ("dex-sweep-run b s --workers 1", false),
+        ] {
+            assert_eq!(sweeps_on_one_worker(&args(line)), expected, "{line}");
+        }
+        assert!(!sweeps_on_one_worker(&args("")));
     }
 }
 

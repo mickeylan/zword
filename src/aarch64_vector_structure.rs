@@ -90,7 +90,7 @@ pub(super) fn lift(word: u32) -> Option<(LiftStatus, Vec<Effect>)> {
 fn vector_location(vector: u32, bits: u8) -> Location {
     Location::Register {
         slice: RegisterSlice {
-            root: format!("v{vector}").into(),
+            root: crate::ir::aarch64_v(vector),
             low_bit: 0,
             bits,
         },

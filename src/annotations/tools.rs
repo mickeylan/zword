@@ -480,6 +480,9 @@ pub struct Listing {
     pub key: Option<String>,
     /// History: read revisions below this one.
     pub before: Option<u64>,
+    /// Only keys that start with this text, compared byte for byte (for
+    /// example `bookmark.` for the GUI's bookmark notes).
+    pub key_prefix: Option<String>,
 }
 
 /// List or search the annotations of a binary, or the history of one.
@@ -495,6 +498,17 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
             onecall::MAX_QUERY_BYTES
         );
     }
+    if let Some(prefix) = &listing.key_prefix {
+        ensure!(
+            !prefix.is_empty() && prefix.len() <= onecall::MAX_QUERY_BYTES,
+            "key_prefix must be 1 to {} bytes",
+            onecall::MAX_QUERY_BYTES
+        );
+        ensure!(
+            !listing.history,
+            "key_prefix lists entries; history needs kind and address or one key"
+        );
+    }
     let set = load(root, binary_id)?;
     if listing.history {
         return history(root, binary_id, set.revision(), listing);
@@ -503,7 +517,13 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
     let address_key = address.map(address_key);
     let variable_prefix = address.map(|address| format!("0x{address:x}/"));
     let query = listing.query.as_deref().map(str::to_lowercase);
-    let mut matched = set.iter().filter(|(kind, key, entry)| {
+    // A key prefix reads only the keys that have it.
+    let candidates: Box<dyn Iterator<Item = (&str, &str, &Entry)>> =
+        match listing.key_prefix.as_deref() {
+            Some(prefix) => Box::new(set.iter_prefixed(prefix)),
+            None => Box::new(set.iter()),
+        };
+    let mut matched = candidates.filter(|(kind, key, entry)| {
         if listing
             .kind
             .as_deref()
@@ -561,7 +581,7 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
         .kinds()
         .map(|(kind, count)| (kind.to_owned(), json!(count)))
         .collect();
-    Ok(json!({
+    let mut answer = json!({
         "status": "complete",
         "binary_id": binary_id,
         "revision": set.revision(),
@@ -572,7 +592,13 @@ pub fn list(root: &Path, binary_id: &str, listing: &Listing) -> Result<Value> {
         "next_offset": (end < total).then_some(end),
         "entries": rows,
         "note": "Every entry was stated by a user or an agent (by), not observed or inferred by zword. A variable_name value pins the decompilation artifact it was checked against.",
-    }))
+    });
+    // Only a filtered answer names its prefix, so other answers keep their
+    // bytes.
+    if let Some(prefix) = &listing.key_prefix {
+        answer["key_prefix"] = json!(prefix);
+    }
+    Ok(answer)
 }
 
 fn history(root: &Path, binary_id: &str, newest: u64, listing: &Listing) -> Result<Value> {
@@ -1210,6 +1236,83 @@ mod tests {
     }
 
     #[test]
+    fn a_key_prefix_lists_only_keys_that_start_with_it() {
+        let scratch = fixtures::Scratch::new("annot-prefix");
+        let root = &scratch.0;
+        let id = import_fixture(root, &fixtures::elf64());
+        let writer = Writer {
+            by: Source::User,
+            author: None,
+            expected_revision: None,
+        };
+        // A key prefix is exact and case-sensitive, and pages like any
+        // listing.
+        let bookmarks = [0x401000_u64, 0x401010, 0x402000];
+        let edits: Vec<Edit> = bookmarks
+            .iter()
+            .map(|address| Edit::set(NOTE, format!("bookmark.0x{address:x}"), "here"))
+            .chain([
+                Edit::set(NOTE, "Bookmark.0x1".to_owned(), "case"),
+                Edit::set(NOTE, "bookmarks_old".to_owned(), "not a bookmark key"),
+                Edit::set(TAG, "bookmark.reviewed".to_owned(), true),
+            ])
+            .collect();
+        let applied = super::super::apply(root, &id, &edits, &writer.options()).unwrap();
+        assert!(matches!(applied, Applied::Applied { .. }), "{applied:?}");
+        let prefixed = |offset, limit, kind: Option<&str>| {
+            list(
+                root,
+                &id,
+                &Listing {
+                    key_prefix: Some("bookmark.".to_owned()),
+                    kind: kind.map(str::to_owned),
+                    offset,
+                    limit,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = prefixed(0, 2, Some(NOTE));
+        assert_eq!(first["key_prefix"], "bookmark.");
+        assert_eq!(first["total"], 3, "{first}");
+        assert_eq!(first["next_offset"], 2);
+        assert_eq!(first["entries"][0]["key"], "bookmark.0x401000");
+        let rest = prefixed(2, 2, Some(NOTE));
+        assert_eq!(rest["entries"][0]["key"], "bookmark.0x402000");
+        assert!(rest["next_offset"].is_null());
+        // Without a kind every kind's keys with the prefix match.
+        assert_eq!(prefixed(0, 64, None)["total"], 4);
+        // The counts of kinds stay the whole set's.
+        assert_eq!(first["kinds"][NOTE], 5);
+        for bad in [String::new(), "b".repeat(onecall::MAX_QUERY_BYTES + 1)] {
+            let refused = list(
+                root,
+                &id,
+                &Listing {
+                    key_prefix: Some(bad),
+                    limit: 1,
+                    ..Default::default()
+                },
+            );
+            assert!(refused.is_err());
+        }
+        let history = list(
+            root,
+            &id,
+            &Listing {
+                key_prefix: Some("bookmark.".to_owned()),
+                history: true,
+                kind: Some(NOTE.to_owned()),
+                key: Some("bookmark.0x401000".to_owned()),
+                limit: 1,
+                ..Default::default()
+            },
+        );
+        assert!(history.is_err());
+    }
+
+    #[test]
     fn export_list_and_import_round_trip_and_refuse_bad_documents() {
         let scratch = fixtures::Scratch::new("annot-tools");
         let root = &scratch.0;
@@ -1246,6 +1349,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(searched["total"], 10);
+        assert!(searched.get("key_prefix").is_none());
 
         // An export in pages joins to the whole set.
         let mut entries = Vec::new();

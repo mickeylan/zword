@@ -118,6 +118,174 @@ pub(crate) fn infer_all(
         .collect()
 }
 
+/// The encoding of a clamped table's evidence: rows as in
+/// `aarch64_pc_relative_i32`, bounded by the clamp instead of a guard.
+pub(crate) const CLAMPED_ENCODING: &str = "aarch64_clamped_pc_relative_i32";
+
+/// Most rows of a clamped table ([`infer_clamped`]).
+const MAX_CLAMPED_ENTRIES: u32 = 512;
+
+/// The hardened jump tables Clang emits for arm64e (LLVM
+/// `AArch64AsmPrinter::LowerHardenedBRJumpTable`), whose last eight
+/// instructions bound the row themselves:
+///
+/// ```text
+/// cmp   x16, #N                   ; N + 1 rows
+/// csel  x16, x16, xzr, ls         ; a row above N is row 0
+/// adrp  x17, table@PAGE           ; or ADR X17 and NOP (a linker hint)
+/// add   x17, x17, table@PAGEOFF
+/// ldrsw x16, [x17, x16, lsl #2]
+/// anchor: adr x17, anchor
+/// add   x16, x17, x16
+/// br    x16
+/// ```
+///
+/// Whatever X16 holds before the comparison, the CSEL leaves a row from 0
+/// to N, so the destinations are exactly the N + 1 rows added to the
+/// anchor, and no guard before the sequence is needed. The table is
+/// accepted only when all eight instructions end one block (no transfer
+/// enters between them; the caller verifies that again on the graph it
+/// completes), its rows are bytes of the file no loader fixup writes, and
+/// every destination is executable, aligned and outside the sequence. A
+/// row above N selects row 0, so the table has no default destination.
+/// Mach-O arm64 under `AnalysisProfile::Current` itself (sweeps v152 and
+/// v153, one-function commands), tried only at jumps the other readers
+/// leave unresolved.
+pub(crate) fn infer_clamped(image: &Image, graph: &FunctionGraph) -> Vec<Dispatch> {
+    if image.info.format != "macho" || image.info.architecture != "aarch64" {
+        return Vec::new();
+    }
+    graph
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let suffix = clamped_suffix(&block.instructions)?;
+            clamped_dispatch(image, &suffix)
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ClampedSuffix {
+    compare_address: u64,
+    clamp_address: u64,
+    count: u32,
+    table_address: u64,
+    anchor: u64,
+    jump_address: u64,
+}
+
+/// The hardened sequence at the end of `records`, one block's instructions.
+fn clamped_suffix(records: &[InstructionRecord]) -> Option<ClampedSuffix> {
+    const CSEL_X16_X16_XZR_LS: u32 = 0x9a9f_9210;
+    const LDRSW_X16_X17_X16_LSL2: u32 = 0xb8b0_7a30;
+    const ADD_X16_X17_X16: u32 = 0x8b10_0230;
+    const BR_X16: u32 = 0xd61f_0200;
+    let [.., compare, clamp, first, second, load, base, add, jump] = records else {
+        return None;
+    };
+    let compare_address = compare.address;
+    let at = |record: &InstructionRecord, index: u64| word(record, compare_address + index * 4);
+    let bound = at(compare, 0)?;
+    // CMP X16, #imm12 (SUBS XZR, X16, #imm12, unshifted).
+    if bound & 0xffc0_03ff != 0xf100_021f
+        || at(clamp, 1)? != CSEL_X16_X16_XZR_LS
+        || at(load, 4)? != LDRSW_X16_X17_X16_LSL2
+        || at(add, 6)? != ADD_X16_X17_X16
+        || at(jump, 7)? != BR_X16
+    {
+        return None;
+    }
+    let count = ((bound >> 10) & 0xfff) + 1;
+    if count > MAX_CLAMPED_ENTRIES {
+        return None;
+    }
+    let (first_address, second_address) = (compare_address + 8, compare_address + 12);
+    let (first, second) = (at(first, 2)?, at(second, 3)?);
+    let is_adr_x17 = |word: u32| word & 0x9f00_001f == 0x1000_0011;
+    let table_address = if first & 0x9f00_001f == 0x9000_0011 {
+        // ADRP X17; ADD X17, X17, #imm12 (unshifted).
+        if second & 0xffc0_03ff != 0x9100_0231 {
+            return None;
+        }
+        let page = (first_address & !0xfff).checked_add_signed(adr_immediate(first) * 4096)?;
+        page.checked_add(u64::from((second >> 10) & 0xfff))?
+    } else if is_adr_x17(first) && second == NOP {
+        adr(first, first_address)?
+    } else if first == NOP && is_adr_x17(second) {
+        adr(second, second_address)?
+    } else {
+        return None;
+    };
+    let anchor_address = compare_address + 20;
+    let anchor_word = at(base, 5)?;
+    if !is_adr_x17(anchor_word) {
+        return None;
+    }
+    Some(ClampedSuffix {
+        compare_address,
+        clamp_address: compare_address + 4,
+        count,
+        table_address,
+        anchor: adr(anchor_word, anchor_address)?,
+        jump_address: compare_address + 28,
+    })
+}
+
+fn clamped_dispatch(image: &Image, suffix: &ClampedSuffix) -> Option<Dispatch> {
+    let dispatch_end = suffix.jump_address.checked_add(4)?;
+    if !suffix.table_address.is_multiple_of(4) || !suffix.anchor.is_multiple_of(4) {
+        return None;
+    }
+    let size = suffix.count as usize * 4;
+    let (table_file_offset, bytes) = image
+        .read_static_dispatch_table(suffix.table_address, size)
+        .ok()?;
+    if bytes.len() != size {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(suffix.count as usize);
+    for (index, row) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let target_address = suffix
+            .anchor
+            .checked_add_signed(i64::from(i32::from_le_bytes(*row)))?;
+        if target_address % 4 != 0
+            || (suffix.compare_address..dispatch_end).contains(&target_address)
+            || !image.is_executable_address(target_address)
+        {
+            return None;
+        }
+        let row_offset = index as u64 * 4;
+        entries.push(JumpTableEntry {
+            index: index as u32,
+            entry_address: suffix.table_address.checked_add(row_offset)?,
+            file_offset: table_file_offset.checked_add(row_offset)?,
+            bytes: crate::analysis::hex(row),
+            target_address,
+        });
+    }
+    Some(Dispatch {
+        jump_address: suffix.jump_address,
+        protected_start: suffix.clamp_address,
+        compare_address: suffix.compare_address,
+        evidence: JumpTableEvidence {
+            encoding: CLAMPED_ENCODING.to_owned(),
+            selector: "x16".to_owned(),
+            guard_address: suffix.clamp_address,
+            alternate_guard_address: None,
+            index_remap: None,
+            selector_proof: None,
+            reentry_guards: Vec::new(),
+            default_address: None,
+            table_address: suffix.table_address,
+            table_file_offset,
+            target_base: Some(suffix.anchor),
+            entries,
+            assumptions: Vec::new(),
+        },
+    })
+}
+
 /// Go's type-switch dispatcher bounds the index with UBFX or a low-bit AND.
 /// Every possible index has a table row.
 pub(crate) fn infer_bounded_absolute(
@@ -162,7 +330,7 @@ pub(crate) fn infer_bounded_absolute(
                     index: index as u32,
                     entry_address: proof.table_address.checked_add(delta)?,
                     file_offset: file_offset.checked_add(delta)?,
-                    bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+                    bytes: crate::analysis::hex(&row),
                     target_address: target,
                 });
             }
@@ -602,7 +770,7 @@ fn infer_general(
             index: index as u32,
             entry_address: table_address.checked_add(row_offset)?,
             file_offset: table_file_offset.checked_add(row_offset)?,
-            bytes: row.iter().map(|byte| format!("{byte:02x}")).collect(),
+            bytes: crate::analysis::hex(&row),
             target_address,
         });
     }
@@ -1079,6 +1247,97 @@ mod bounded_absolute_tests {
                 None
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod clamped_tests {
+    use super::*;
+
+    const ADDRESS: u64 = 0x1_0000_7010;
+    // bin/dash, arm64e, macOS 27.2.1: cmp x16, #0xe ... br x16.
+    const WORDS: [u32; 8] = [
+        0xf100_3a1f,
+        0x9a9f_9210,
+        0x9000_0011,
+        0x9109_9231,
+        0xb8b0_7a30,
+        0x1000_0011,
+        0x8b10_0230,
+        0xd61f_0200,
+    ];
+
+    fn records(words: &[u32], address: u64) -> Vec<InstructionRecord> {
+        words
+            .iter()
+            .enumerate()
+            .map(|(index, word)| InstructionRecord {
+                address: address + index as u64 * 4,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::from_hex(&format!(
+                    "{:08x}",
+                    word.swap_bytes()
+                ))
+                .unwrap(),
+                text: String::new(),
+                flow: Default::default(),
+                successors: smallvec::SmallVec::new(),
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_the_hardened_sequence_and_its_bound() {
+        let expected = ClampedSuffix {
+            compare_address: ADDRESS,
+            clamp_address: ADDRESS + 4,
+            count: 15,
+            table_address: 0x1_0000_7264,
+            anchor: ADDRESS + 20,
+            jump_address: ADDRESS + 28,
+        };
+        assert_eq!(clamped_suffix(&records(&WORDS, ADDRESS)), Some(expected));
+        // Instructions before the sequence do not matter.
+        let mut longer = vec![0xaa10_03e9, 0x5280_0058];
+        longer.extend(WORDS);
+        let found = clamped_suffix(&records(&longer, ADDRESS - 8)).unwrap();
+        assert_eq!(found.compare_address, ADDRESS);
+        assert_eq!(found.count, 15);
+        // ADR X17 with a NOP, as a linker optimization hint leaves it.
+        let mut relaxed = WORDS;
+        relaxed[2] = 0x1000_1291; // adr x17, #+0x250
+        relaxed[3] = NOP;
+        let found = clamped_suffix(&records(&relaxed, ADDRESS)).unwrap();
+        assert_eq!(found.table_address, ADDRESS + 8 + 0x250);
+    }
+
+    #[test]
+    fn refuses_a_sequence_that_does_not_bound_or_compute_the_row() {
+        let reject = |index: usize, word: u32| {
+            let mut words = WORDS;
+            words[index] = word;
+            assert_eq!(clamped_suffix(&records(&words, ADDRESS)), None, "{index}");
+        };
+        reject(0, WORDS[0] ^ 1); // CMP X17.
+        reject(0, WORDS[0] | 1 << 22); // CMP X16, #N, LSL #12.
+        reject(0, 0xf108_021f); // CMP X16, #0x200: 513 rows, above the 512 read.
+        reject(1, 0x9a9f_8210); // CSEL ... HI keeps the large rows.
+        reject(1, 0x9a91_9210); // CSEL X16, X16, X17, LS.
+        reject(2, WORDS[2] ^ 1); // ADRP X16.
+        reject(3, WORDS[3] ^ 1); // ADD X16.
+        reject(4, WORDS[4] ^ (1 << 12)); // Unscaled index.
+        reject(5, WORDS[5] ^ 1); // ADR X16.
+        reject(6, 0x8b11_0230); // ADD X16, X17, X17.
+        reject(7, 0xd61f_0220); // BR X17.
+        let mut gap = records(&WORDS, ADDRESS);
+        gap[4].address += 4;
+        assert_eq!(clamped_suffix(&gap), None);
+        assert_eq!(clamped_suffix(&records(&WORDS[1..], ADDRESS + 4)), None);
     }
 }
 

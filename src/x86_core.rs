@@ -316,7 +316,19 @@ pub(super) fn sign_extend_register(
 /// LEAVE: the stack pointer becomes the frame pointer plus one slot, and
 /// the frame pointer is loaded from the slot the old frame pointer addresses.
 pub(super) fn leave(frame: RegisterSlice, stack: RegisterSlice) -> Vec<Effect> {
-    let bits = u16::from(frame.bits);
+    let popped = frame.clone();
+    leave_with_operand(frame, stack, popped)
+}
+
+/// LEAVE can select a smaller operand size than the stack address size.
+/// The pop changes only the selected frame-register slice.
+pub(super) fn leave_with_operand(
+    frame: RegisterSlice,
+    stack: RegisterSlice,
+    popped: RegisterSlice,
+) -> Vec<Effect> {
+    let stack_bits = u16::from(stack.bits);
+    let operand_bits = u16::from(popped.bits);
     let frame_pointer = Location::Register {
         slice: frame.clone(),
     };
@@ -332,7 +344,7 @@ pub(super) fn leave(frame: RegisterSlice, stack: RegisterSlice) -> Vec<Effect> {
             displacement: 0,
             absolute: None,
         }),
-        bits,
+        bits: operand_bits,
     };
     vec![
         write(
@@ -340,11 +352,11 @@ pub(super) fn leave(frame: RegisterSlice, stack: RegisterSlice) -> Vec<Effect> {
             binary_constant(
                 BinaryOp::Add,
                 read(frame_pointer.clone()),
-                u64::from(bits / 8),
-                bits,
+                u64::from(operand_bits / 8),
+                stack_bits,
             ),
         ),
-        write(frame_pointer, read(saved)),
+        write(Location::Register { slice: popped }, read(saved)),
     ]
 }
 
@@ -1234,9 +1246,64 @@ mod tests {
         let machine = run(&[0xc9], machine);
         assert_eq!(machine.register("rsp"), 0x2008);
         assert_eq!(machine.register("rbp"), 0x1122_3344_5566_7788);
-        // The 16-bit form is not modeled.
+        // Schema-only lifting retains the historical opaque 16-bit form.
         assert_eq!(lift(&[0x66, 0xc9]).status, LiftStatus::Opaque);
         assert_eq!(lift_at(&[0xc9], PRE_CORE).status, LiftStatus::Opaque);
+    }
+
+    #[test]
+    fn leavew_changes_only_bp_and_advances_at_the_stack_width() {
+        use super::super::{I386_IR_SCHEMA_VERSION, lift_record_with_leavew, x86_32_ir};
+
+        let record = |bytes: &[u8]| InstructionRecord {
+            address: 0x1000,
+            size: bytes.len() as u32,
+            bytes: crate::analysis::RecordBytes::new(bytes),
+            text: String::new(),
+            flow: "next".into(),
+            successors: smallvec::SmallVec::new(),
+            jump_table: None,
+            go_call: None,
+            thumb_it: None,
+            pe_import: None,
+            xbe_kernel_import: None,
+        };
+        let word = record(&[0x66, 0xc9]);
+        let native = record(&[0xc9]);
+        for (lift, bp, sp, near_wrap) in [
+            (
+                (|record, enabled| {
+                    lift_record_with_leavew(record, X86_CORE_IR_SCHEMA_VERSION, enabled)
+                }) as fn(&InstructionRecord, bool) -> InstructionIr,
+                "rbp",
+                "rsp",
+                u64::MAX - 1,
+            ),
+            (
+                |record, enabled| {
+                    x86_32_ir::lift_record_with_leavew(record, I386_IR_SCHEMA_VERSION, enabled)
+                },
+                "ebp",
+                "esp",
+                u64::from(u32::MAX) - 1,
+            ),
+        ] {
+            assert_eq!(lift(&word, false).status, LiftStatus::Opaque);
+            assert_eq!(lift(&native, true).effects, lift(&native, false).effects);
+            let lifted = lift(&word, true);
+            assert_eq!(lifted.status, LiftStatus::Exact);
+            for (old_bp, next_sp) in [(0x1234_5670, 0x1234_5672), (near_wrap, 0)] {
+                let mut machine = Machine::new(&[(bp, old_bp), (sp, 0x1000)]);
+                let initial_flags = flags("101010");
+                machine.flags = initial_flags;
+                machine.store(old_bp, 16, 0xabcd);
+                machine.store(0x1000, 16, 0xdcba);
+                machine.run(&lifted.effects);
+                assert_eq!(machine.flags, initial_flags);
+                assert_eq!(machine.register(bp), old_bp & !0xffff | 0xabcd);
+                assert_eq!(machine.register(sp), next_sp);
+            }
+        }
     }
 
     #[test]

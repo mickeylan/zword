@@ -18,8 +18,9 @@
 //! some bit is demanded stays as it is. Every value takes part, including
 //! values nothing reads any more, so the demand is an over-approximation.
 
-use super::hir::{Class, Function, Op, ValueId};
-use crate::ir::BinaryOp;
+use super::hir::{Class, Function, IntrinsicDef, Op, ValueId};
+use crate::ir::{BinaryOp, Effect, Location, RegisterSlice, Value};
+use crate::ssa::Variable;
 
 /// Rounds of demand propagation over the function at most; joins around
 /// loops settle in a few.
@@ -45,11 +46,11 @@ fn low_fill(demand: u128) -> u128 {
 
 /// Replace every unknown of which no bit is demanded by zero. Returns
 /// whether anything changed.
-pub fn run(function: &mut Function) -> bool {
-    let count = function.values.len();
-    // Every value, placed or not, takes part: a value nothing reads only
-    // adds demand, which keeps an unknown, never removes one.
-    let all: Vec<ValueId> = (0..count as ValueId).collect();
+///
+/// `float_slices` (profile bit 66) takes an A64 scalar floating-point
+/// operation to demand only the operand slices of the registers it reads
+/// as operands ([`slice_reads`]).
+pub fn run(function: &mut Function, float_slices: bool) -> bool {
     if !function
         .values
         .iter()
@@ -57,6 +58,28 @@ pub fn run(function: &mut Function) -> bool {
     {
         return false;
     }
+    let Some(demand) = demanded_bits(function, float_slices) else {
+        return false;
+    };
+    let mut replaced = false;
+    for (value, wanted) in function.values.iter_mut().zip(demand) {
+        if matches!(value.op, Op::Unknown { .. })
+            && value.class == Class::Int
+            && wanted == 0
+            && value.uses > 0
+        {
+            value.op = Op::constant(0);
+            replaced = true;
+        }
+    }
+    replaced
+}
+
+/// Bits each value's readers can observe. A landing pad also needs these
+/// masks for entry registers the unwinder restores only in part. No mask
+/// is safe to use if propagation did not settle within the bound.
+pub(super) fn demanded_bits(function: &Function, float_slices: bool) -> Option<Vec<u128>> {
+    let count = function.values.len();
     let mut demand = vec![0u128; count];
     let bits = |id: ValueId| function.values[id as usize].bits;
     let constant = |id: ValueId| match function.values[id as usize].op {
@@ -78,11 +101,24 @@ pub fn run(function: &mut Function) -> bool {
             }
         });
     }
+    // The results of each intrinsic, by index, for the merge source of an
+    // A64 floating-point operation.
+    let mut results: std::collections::HashMap<ValueId, Vec<(u8, ValueId)>> =
+        std::collections::HashMap::new();
+    if float_slices {
+        for (id, value) in function.values.iter().enumerate() {
+            if let Op::Result { of, index } = value.op {
+                results.entry(of).or_default().push((index, id as ValueId));
+            }
+        }
+    }
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
-        for &id in all.iter().rev() {
-            let value = &function.values[id as usize];
-            let wanted = demand[id as usize];
+        // Every value, placed or not, takes part: a value nothing reads
+        // can only add demand.
+        for (index, value) in function.values.iter().enumerate().rev() {
+            let id = index as ValueId;
+            let wanted = demand[index];
             match &value.op {
                 Op::Phi { inputs, .. } => {
                     for &(_, input) in inputs.iter() {
@@ -158,6 +194,29 @@ pub fn run(function: &mut Function) -> bool {
                         }
                     }
                 }
+                // An A64 scalar floating-point operation reads a source
+                // register only through its operand slice (D8 of V8).
+                Op::Intrinsic { name, args } if float_slices => {
+                    let result = merged_result(function, *name)
+                        .and_then(|index| {
+                            results.get(&id).map(|list| {
+                                list.iter()
+                                    .filter(|(at, _)| *at == index)
+                                    .fold(0, |wanted, (_, value)| wanted | demand[*value as usize])
+                            })
+                        })
+                        .unwrap_or(0);
+                    let reads = slice_reads(function, *name, result);
+                    for (index, &operand) in args.iter().enumerate() {
+                        if (operand as usize) < count {
+                            let wanted = reads
+                                .as_ref()
+                                .and_then(|reads| reads.get(index).copied())
+                                .unwrap_or(u128::MAX);
+                            changed |= add(&mut demand, operand, wanted);
+                        }
+                    }
+                }
                 // Everything else reads its operands whole.
                 op => {
                     op.for_each_operand(|operand| {
@@ -169,21 +228,270 @@ pub fn run(function: &mut Function) -> bool {
             }
         }
         if !changed {
-            let mut replaced = false;
-            for &id in &all {
-                let value = &mut function.values[id as usize];
-                if matches!(value.op, Op::Unknown { .. })
-                    && value.class == Class::Int
-                    && demand[id as usize] == 0
-                    && value.uses > 0
-                {
-                    value.op = Op::constant(0);
-                    replaced = true;
-                }
-            }
-            return replaced;
+            return Some(demand);
         }
     }
-    // Not settled within the bound: change nothing.
-    false
+    None
+}
+
+/// The bits of each argument an A64 scalar floating-point intrinsic reads,
+/// in argument order, or `None` for any other intrinsic. `result` is the
+/// demand on the destination register's new value.
+///
+/// A register read as an operand (`Rn`, `Rm`, `Ra`, or a conversion's
+/// source) is read in that slice. The register the result merges into
+/// (`merge_from`) supplies only the result's bits above the operation's
+/// width, and only when Arm's IsMerging(FPCR) holds; below them the result
+/// is the operation's, and without merging the upper bits are zero. So it
+/// is read in the upper bits `result` demands. Every other argument (FPCR,
+/// FPSR) is read whole.
+fn slice_reads(function: &Function, name: u32, result: u128) -> Option<Vec<u128>> {
+    let IntrinsicDef::Effect { effect, reads, .. } = function.intrinsics.get(name as usize)? else {
+        return None;
+    };
+    let (operands, merge_from, width): (Vec<&Value>, Option<&RegisterSlice>, u16) =
+        match effect.as_ref() {
+            Effect::Aarch64Float {
+                operands,
+                merge_from,
+                bits,
+                ..
+            } => (operands.iter().collect(), merge_from.as_ref(), *bits),
+            Effect::Aarch64FloatFixed {
+                source,
+                merge_from,
+                floating_bits,
+                ..
+            } => (vec![source.as_ref()], merge_from.as_ref(), *floating_bits),
+            _ => return None,
+        };
+    let slices: Vec<&RegisterSlice> = operands
+        .iter()
+        .filter_map(|operand| match operand {
+            Value::Read { location } => match location.as_ref() {
+                Location::Register { slice } => Some(slice),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let merged = result & !mask(width);
+    Some(
+        reads
+            .iter()
+            .map(|&var| {
+                let Some(Variable::Register { root }) =
+                    function.vars.get(usize::from(var)).map(|var| &var.variable)
+                else {
+                    return u128::MAX;
+                };
+                let merges = merge_from.is_some_and(|slice| slice.root == *root);
+                let operand = slices.iter().filter(|slice| slice.root == *root).fold(
+                    0u128,
+                    |wanted, slice| {
+                        wanted
+                            | mask(u16::from(slice.bits))
+                                .checked_shl(u32::from(slice.low_bit))
+                                .unwrap_or(0)
+                    },
+                );
+                if merges {
+                    operand | merged
+                } else if operand != 0 {
+                    operand
+                } else {
+                    u128::MAX
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The written register an A64 scalar floating-point intrinsic's
+/// `merge_from` names: its result index, or `None`.
+fn merged_result(function: &Function, name: u32) -> Option<u8> {
+    let IntrinsicDef::Effect { effect, writes, .. } = function.intrinsics.get(name as usize)?
+    else {
+        return None;
+    };
+    let merge_from = match effect.as_ref() {
+        Effect::Aarch64Float { merge_from, .. } | Effect::Aarch64FloatFixed { merge_from, .. } => {
+            merge_from.as_ref()?
+        }
+        _ => return None,
+    };
+    writes
+        .iter()
+        .position(|&var| {
+            matches!(function.vars.get(usize::from(var)).map(|var| &var.variable),
+                Some(Variable::Register { root }) if *root == merge_from.root)
+        })
+        .and_then(|index| u8::try_from(index).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::rules::tests::Sketch;
+    use crate::ir::{Aarch64FloatOp, RegisterName};
+
+    fn read(root: &str, bits: u8) -> Value {
+        Value::Read {
+            location: Box::new(Location::Register {
+                slice: RegisterSlice {
+                    root: RegisterName::from(root),
+                    low_bit: 0,
+                    bits,
+                },
+            }),
+        }
+    }
+
+    fn whole(root: &str) -> RegisterSlice {
+        RegisterSlice {
+            root: RegisterName::from(root),
+            low_bit: 0,
+            bits: 128,
+        }
+    }
+
+    /// V8 after a call: its low half kept, its upper half unknown, as SSA
+    /// construction merges them (`Insert { lo: 0, into: unknown, v: low }`).
+    fn after_call(sketch: &mut Sketch, root: &str) -> (VarIdOf, ValueId, ValueId) {
+        let before = sketch.int(128);
+        let Op::LiveIn(var) = sketch.function.value(before).op else {
+            panic!("expected the incoming value");
+        };
+        sketch.function.vars[usize::from(var)].variable = Variable::Register { root: root.into() };
+        let low = sketch.op(Op::Extract { lo: 0, v: before }, 64);
+        let unknown = sketch.unknown(128);
+        let Op::Unknown { cause, .. } = sketch.function.value(unknown).op else {
+            panic!("expected the unknown value");
+        };
+        sketch.function.values[unknown as usize].op = Op::Unknown { var, cause };
+        let merged = sketch.op(
+            Op::Insert {
+                lo: 0,
+                into: unknown,
+                v: low,
+            },
+            128,
+        );
+        (var, unknown, merged)
+    }
+
+    type VarIdOf = super::super::hir::VarId;
+
+    /// `fcmp d8, d8` after a call reads only D8, so the upper half of V8
+    /// the call left unknown reaches nothing, with bit 66; without it the
+    /// comparison reads its argument whole and the unknown stays.
+    #[test]
+    fn a_float_comparison_demands_only_its_operand_slices() {
+        let build = || {
+            let mut sketch = Sketch::new();
+            let fpcr = sketch.int(64);
+            let Op::LiveIn(fpcr_var) = sketch.function.value(fpcr).op else {
+                panic!("expected FPCR's incoming value");
+            };
+            let (v8, unknown, merged) = after_call(&mut sketch, "v8");
+            let nzcv = sketch.var(Variable::Nzcv, 0, Class::Flags);
+            sketch.function.intrinsics.push(IntrinsicDef::Effect {
+                effect: Box::new(Effect::Aarch64Float {
+                    op: Aarch64FloatOp::Compare,
+                    bits: 64,
+                    operands: vec![read("v8", 64), read("v8", 64)],
+                    destination: None,
+                    merge_from: None,
+                }),
+                reads: vec![fpcr_var, v8],
+                writes: vec![nzcv],
+                side_effect: false,
+            });
+            let compare = sketch.place(
+                Op::Intrinsic {
+                    name: 0,
+                    args: Box::new([fpcr, merged]),
+                },
+                0,
+                Class::Tuple,
+            );
+            let flags = sketch.place(
+                Op::Result {
+                    of: compare,
+                    index: 0,
+                },
+                0,
+                Class::Flags,
+            );
+            (sketch.returning(flags), unknown)
+        };
+        let (mut before, unknown) = build();
+        assert!(!run(&mut before, false));
+        assert!(matches!(before.value(unknown).op, Op::Unknown { .. }));
+        let (mut after, unknown) = build();
+        assert!(run(&mut after, true));
+        assert_eq!(after.value(unknown).op, Op::constant(0));
+    }
+
+    /// `fmul d9, d0, d9` merges the upper half of V9 into its result only
+    /// when IsMerging(FPCR) holds: the old V9 is read in D9 and in the upper
+    /// bits the result's readers demand. Read as D9 only, the unknown upper
+    /// half reaches nothing; returned whole, it stays.
+    #[test]
+    fn a_merge_source_is_read_in_the_upper_bits_its_result_supplies() {
+        let build = |whole_result: bool| {
+            let mut sketch = Sketch::new();
+            let fpcr = sketch.int(64);
+            let Op::LiveIn(fpcr_var) = sketch.function.value(fpcr).op else {
+                panic!("expected FPCR's incoming value");
+            };
+            let v0 = sketch.int(128);
+            let Op::LiveIn(v0_var) = sketch.function.value(v0).op else {
+                panic!("expected V0's incoming value");
+            };
+            sketch.function.vars[usize::from(v0_var)].variable =
+                Variable::Register { root: "v0".into() };
+            let (v9, unknown, merged) = after_call(&mut sketch, "v9");
+            sketch.function.intrinsics.push(IntrinsicDef::Effect {
+                effect: Box::new(Effect::Aarch64Float {
+                    op: Aarch64FloatOp::Multiply,
+                    bits: 64,
+                    operands: vec![read("v0", 64), read("v9", 64)],
+                    destination: Some(whole("v9")),
+                    merge_from: Some(whole("v9")),
+                }),
+                reads: vec![fpcr_var, v0_var, v9],
+                writes: vec![v9],
+                side_effect: false,
+            });
+            let product = sketch.place(
+                Op::Intrinsic {
+                    name: 0,
+                    args: Box::new([fpcr, v0, merged]),
+                },
+                0,
+                Class::Tuple,
+            );
+            let result = sketch.op(
+                Op::Result {
+                    of: product,
+                    index: 0,
+                },
+                128,
+            );
+            let observed = if whole_result {
+                result
+            } else {
+                sketch.op(Op::Extract { lo: 0, v: result }, 64)
+            };
+            (sketch.returning(observed), unknown)
+        };
+        let (mut low, unknown) = build(false);
+        assert!(!run(&mut low.clone(), false));
+        assert!(run(&mut low, true));
+        assert_eq!(low.value(unknown).op, Op::constant(0));
+        let (mut full, unknown) = build(true);
+        assert!(!run(&mut full, true));
+        assert!(matches!(full.value(unknown).op, Op::Unknown { .. }));
+    }
 }

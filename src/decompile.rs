@@ -17,6 +17,7 @@ use crate::ssa::{
     Variable,
 };
 pub mod abi;
+pub mod arm32_calls;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;
@@ -57,7 +58,12 @@ pub mod emit;
 pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
+#[cfg(test)]
+mod entry_spill_types_tests;
 pub mod eval;
+pub(crate) mod float_calls;
+#[cfg(test)]
+mod float_calls_tests;
 #[cfg(test)]
 mod frame_stack_tests;
 #[cfg(test)]
@@ -98,10 +104,19 @@ pub mod readable_text;
 pub(crate) mod resource_calls;
 pub mod return_uses;
 pub mod rules;
+#[cfg(test)]
+mod same_callee_answers_tests;
 pub mod sccp;
+#[cfg(test)]
+mod shared_void_exit_tests;
 pub mod simplify;
+#[cfg(test)]
+mod source_conditions_tests;
+#[cfg(test)]
+mod source_expressions_tests;
 pub mod ssa_build;
 mod stack;
+pub mod stack_arguments;
 pub mod stmt;
 mod structure;
 #[cfg(test)]
@@ -116,8 +131,11 @@ pub mod switch;
 mod system_float_values_tests;
 pub mod tailcall;
 pub mod tokens;
+pub mod unwind_parts;
 #[cfg(test)]
 mod use_types_tests;
+#[cfg(test)]
+mod wide_operand_text_tests;
 mod x87;
 mod xmm_results;
 #[cfg(test)]
@@ -3726,7 +3744,7 @@ mod tests {
         for schema in schemas.filter(|schema| crate::ir::supports_schema(*schema)) {
             let context = pipeline::Context::legacy_for_ir(schema);
             assert_eq!(context.profile.ir_schema, schema);
-            assert_eq!(context.profile.id, u64::from(schema) + 3);
+            assert_eq!(context.profile.id, u128::from(schema) + 3);
             for graph in corpus_graphs(architecture, format, corpus) {
                 let output = if owned {
                     pipeline::run_owned(graph, &context)
@@ -3946,6 +3964,7 @@ mod tests {
             crate::decompile::structure_tail::indirect_tail_calls(
                 &mut built,
                 output.side.as_ref(),
+                false,
                 false,
                 output.ir.schema_version,
             );

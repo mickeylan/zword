@@ -370,6 +370,7 @@ pub(crate) fn collect(root: &Path, snapshot: &Path, max_rows: usize) -> Result<O
             library_ordinal: None,
             slots: Vec::new(),
             slots_truncated: false,
+            linkage: None,
         });
     }
     // Pointer slots that image stubs load: imports named by the symbol the
@@ -424,6 +425,7 @@ pub(crate) fn collect(root: &Path, snapshot: &Path, max_rows: usize) -> Result<O
                 relocation_section: "dyld_slide_info".to_owned(),
             }],
             slots_truncated: false,
+            linkage: None,
         });
     }
     Ok(Some(Collected {

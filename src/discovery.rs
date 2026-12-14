@@ -232,6 +232,12 @@ pub enum CandidateEvidence {
         source: u64,
         slot: u64,
     },
+    /// A decoded ARM32 literal load at `source` reads a code pointer from
+    /// the mapped word at `slot` (raw firmware sweep v146). Inferred.
+    Arm32LiteralPool {
+        source: u64,
+        slot: u64,
+    },
     /// A RIP-relative `lea` at `source`, in code decoded from another
     /// entry, computes this address in a PE x86-64 image. The address
     /// starts a run of instructions after INT3 padding or after an
@@ -591,10 +597,27 @@ pub(crate) struct DiscoveryPolicy {
     /// after their start instead of skipping the whole table (sweep v129
     /// on). Every other image reads its rows as before.
     pub pe_any_size_runtime_table: bool,
+    /// Read the exception directory of every PE32+ x64 image as
+    /// `pe_any_size_runtime_table` reads a large one, whatever its row
+    /// count: a row whose end is not after its start, or that starts where
+    /// such a row does, is left out and counted instead of the whole table
+    /// (sweep v139 on). Off in [`DiscoveryPolicy::CURRENT`], so the function
+    /// and code indexes keep their candidates.
+    pub pe_tolerant_runtime_table: bool,
+    /// Read only the first 0x94 bytes of a PE32+ load configuration, the
+    /// fields up to `GuardFlags`, within the structure's own `Size`, for the
+    /// control-flow guard table (sweep v139 on). The reader before took the
+    /// section data from the structure to the end of its section in one
+    /// metadata read, which a large `.rdata` exceeds, so the table was
+    /// skipped. Off in [`DiscoveryPolicy::CURRENT`].
+    pub pe_bounded_guard_config: bool,
     /// Read the Thumb-only core a linked ARM ELF declares in its own
     /// metadata (`Image::arm32_elf_core_mode`) as the mode of its function
     /// seeds and call targets (sweep v134 on).
     pub arm32_elf_core: bool,
+    /// Follow ARM32 literal pool pointers in raw firmware (sweep v146).
+    /// Function and code indexes keep their existing discovery policy.
+    pub arm32_literal_pools: bool,
     /// Seed the functions a Mach-O image's Objective-C and Swift metadata
     /// list: method implementations, selector stubs, type metadata access
     /// functions and the Swift entry point (sweep plans with the discovery
@@ -606,6 +629,25 @@ pub(crate) struct DiscoveryPolicy {
     /// indexes keep the candidates they have until a function-index profile
     /// takes this seed.
     pub macho_metadata_starts: bool,
+    /// Seed the function-entry rows of a Mach-O arm64 image's compact
+    /// unwind index (`__TEXT,__unwind_info`), as the ELF unwind index
+    /// already seeds an ELF image (sweep plans with the discovery marker of
+    /// v143; PR #56). Each row starts a function, whether or not anything
+    /// calls it directly, so the rows reach functions of an image without
+    /// `LC_FUNCTION_STARTS` that only an indirect call reaches; ld64 merges
+    /// neighbouring functions with the same encoding and no LSDA into one
+    /// row, so not every function has one. Off in
+    /// [`DiscoveryPolicy::CURRENT`], like `macho_metadata_starts`: the
+    /// function and code indexes keep the candidates they have.
+    pub macho_unwind_starts: bool,
+    /// Read the compact unwind index of a Mach-O arm64 image as libunwind
+    /// does, a run of rows at one function offset (an alias's) as its last
+    /// row (`macho_unwind::RowOrder::Libunwind`), for the unwind starts
+    /// above and for the inline-data screen (sweeps v148 and v149). Before,
+    /// such a run refused the whole index: the starts were skipped and the
+    /// screen kept every candidate. Off in [`DiscoveryPolicy::CURRENT`],
+    /// whose function and code indexes keep their candidates.
+    pub macho_unwind_libunwind_rows: bool,
 }
 
 impl DiscoveryPolicy {
@@ -618,9 +660,23 @@ impl DiscoveryPolicy {
         stub_sections_and_padding: true,
         user_starts: Vec::new(),
         pe_any_size_runtime_table: true,
+        pe_tolerant_runtime_table: false,
+        pe_bounded_guard_config: false,
         arm32_elf_core: true,
+        arm32_literal_pools: false,
         macho_metadata_starts: false,
+        macho_unwind_starts: false,
+        macho_unwind_libunwind_rows: false,
     };
+
+    /// How this policy reads a Mach-O compact unwind index.
+    pub(crate) fn macho_unwind_rows(&self) -> crate::macho_unwind::RowOrder {
+        if self.macho_unwind_libunwind_rows {
+            crate::macho_unwind::RowOrder::Libunwind
+        } else {
+            crate::macho_unwind::RowOrder::Strict
+        }
+    }
 }
 
 /// Discover with the current policy and the user's function starts.
@@ -638,6 +694,45 @@ pub(crate) fn discover_with_user_starts(
         },
     )
     .0
+}
+
+/// The direct reset transfer of a verified A32 exception vector table.
+/// Its destination begins boot code and does not use an inherited AAPCS frame.
+pub(crate) fn arm32_direct_reset_target(image: &Image) -> Option<u64> {
+    let entry = image.info.entry?;
+    let word = arm32_exception_vectors(image, entry, true)?[0];
+    if arm32_literal_vector(word) {
+        return None;
+    }
+    let displacement = ((word << 8) as i32) >> 6;
+    Some(u64::from(
+        u32::try_from(entry)
+            .ok()?
+            .wrapping_add(8)
+            .wrapping_add_signed(displacement),
+    ))
+}
+
+fn arm32_literal_vector(word: u32) -> bool {
+    word & 0xff7f_f000 == 0xe51f_f000
+}
+
+fn arm32_exception_vectors(image: &Image, entry: u64, arm32_elf_core: bool) -> Option<[u32; 8]> {
+    if observed_arm_mode_with(image, entry, arm32_elf_core) != Some(ArmMode::Arm) {
+        return None;
+    }
+    let bytes: [u8; 32] = image.read_code(entry, 32).ok()?.try_into().ok()?;
+    let words = std::array::from_fn(|index| {
+        let offset = 4 * index;
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"))
+    });
+    let vector = |word| {
+        arm32_literal_vector(word) || word & 0xff00_0000 == 0xea00_0000 || word == 0xe320_f000
+    };
+    (words.iter().copied().all(vector)
+        && words[0] != 0xe320_f000
+        && words[1..].iter().copied().any(arm32_literal_vector))
+    .then_some(words)
 }
 
 /// The v71 XBE plan and earlier profiles predate export-table seeds.
@@ -905,7 +1000,11 @@ fn discover_core(
         jump_references: BTreeMap::new(),
         objc_tail_stubs,
         strict_padding: policy.stub_sections_and_padding,
+        macho_unwind_rows: policy.macho_unwind_rows(),
         arm32_elf_core: policy.arm32_elf_core,
+        arm32_literal_pools: policy.arm32_literal_pools
+            && image.info.format == "raw_firmware"
+            && isa.arm_mode().is_some(),
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
     };
@@ -1030,7 +1129,9 @@ fn discover_core(
                 .push(format!("R5900 .eh_frame discovery skipped: {error:#}")),
         }
     }
-    let runtime_starts = if policy.pe_any_size_runtime_table {
+    let runtime_starts = if policy.pe_tolerant_runtime_table {
+        image.runtime_function_starts_tolerant(limits.max_candidates)
+    } else if policy.pe_any_size_runtime_table {
         image.runtime_function_starts_any_size(limits.max_candidates)
     } else {
         image.runtime_function_starts(limits.max_candidates)
@@ -1153,6 +1254,24 @@ fn discover_core(
                 .push(format!("Mach-O runtime metadata starts skipped: {error}")),
         }
     }
+    if policy.macho_unwind_starts && image.info.format == "macho" {
+        match image.macho_unwind_function_starts(policy.macho_unwind_rows()) {
+            Ok(starts) => {
+                for address in starts {
+                    if state.is_code_address(address) {
+                        state.candidate(
+                            address,
+                            CandidateConfidence::UnwindTable,
+                            CandidateEvidence::UnwindTable,
+                        );
+                    }
+                }
+            }
+            Err(error) => discovery
+                .warnings
+                .push(format!("Mach-O compact unwind starts skipped: {error:#}")),
+        }
+    }
     if image.info.format == "pe" {
         match image.pe_discovery_exports(limits.max_candidates) {
             Ok((base, exports)) => {
@@ -1183,7 +1302,12 @@ fn discover_core(
                 .warnings
                 .push(format!("PE export discovery skipped: {error:#}")),
         }
-        match image.pe_guard_cf_functions(limits.max_candidates) {
+        let guard_functions = if policy.pe_bounded_guard_config {
+            image.pe_guard_cf_functions_bounded(limits.max_candidates)
+        } else {
+            image.pe_guard_cf_functions(limits.max_candidates)
+        };
+        match guard_functions {
             Ok((entries, truncated)) => {
                 if truncated {
                     state
@@ -1729,8 +1853,11 @@ struct Traversal<'a> {
     /// Refuse a PE x86-64 padding-aligned start whose bytes are themselves
     /// padding (sweep v125 on, [`DiscoveryPolicy::stub_sections_and_padding`]).
     strict_padding: bool,
+    /// [`DiscoveryPolicy::macho_unwind_rows`].
+    macho_unwind_rows: crate::macho_unwind::RowOrder,
     /// [`DiscoveryPolicy::arm32_elf_core`].
     arm32_elf_core: bool,
+    arm32_literal_pools: bool,
     /// v134 discovery of an ARM32 ELF: the direct branches of decoded code,
     /// as (branch, target, mode of the code), in traversal order, for
     /// [`Traversal::seed_arm32_crossing_branches`]. Bounded by the
@@ -2036,7 +2163,7 @@ impl Traversal<'_> {
                 {
                     return Some(cursor + 2);
                 }
-                let Some((instruction, mut flow)) = decoded else {
+                let Some((instruction, mut flow, literal_pool)) = decoded else {
                     break;
                 };
                 if isa == InstructionSet::R5900
@@ -2066,6 +2193,11 @@ impl Traversal<'_> {
                 }
                 self.decoded.insert(cursor, instruction.len() as u8);
                 self.decoded_end = self.decoded_end.max(end);
+                if confidence >= CandidateConfidence::Inferred
+                    && let Some(pool) = literal_pool
+                {
+                    self.seed_arm32_literal_pointer(cursor, pool);
+                }
                 let slot = instruction.has_delay_slot().then_some(next);
                 if let Some(slot) = slot {
                     let r5900 = isa == InstructionSet::R5900;
@@ -2100,7 +2232,7 @@ impl Traversal<'_> {
                         return None;
                     }
                     self.attempts += 1;
-                    let Some((slot_instruction, FlowControl::Next)) =
+                    let Some((slot_instruction, FlowControl::Next, _)) =
                         self.decode(slot, read_end, isa, &mut thumb_it)
                     else {
                         self.warnings.insert(if r5900 {
@@ -2441,31 +2573,12 @@ impl Traversal<'_> {
     /// seeded unless all eight words fit and one is an `LDR PC`.
     fn seed_arm32_vector_table(&mut self, entry: u64) {
         let isa = InstructionSet::Arm32(ArmMode::Arm);
-        if observed_arm_mode_with(self.image, entry, self.arm32_elf_core) != Some(ArmMode::Arm) {
-            return;
-        }
-        let Ok(bytes) = self.image.read_code(entry, 32) else {
+        let Some(words) = arm32_exception_vectors(self.image, entry, self.arm32_elf_core) else {
             return;
         };
-        if bytes.len() != 32 {
-            return;
-        }
-        let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
-            .collect();
-        let literal = |word: u32| word & 0xff7f_f000 == 0xe51f_f000;
-        let vector =
-            |word: u32| literal(word) || word & 0xff00_0000 == 0xea00_0000 || word == 0xe320_f000;
-        if !words.iter().all(|&word| vector(word))
-            || words[0] == 0xe320_f000
-            || !words[1..].iter().any(|&word| literal(word))
-        {
-            return;
-        }
         for (index, &word) in words.iter().enumerate().skip(1) {
             let source = entry + 4 * index as u64;
-            if literal(word)
+            if arm32_literal_vector(word)
                 && let Some((target, mode, slot)) = self.arm32_literal_branch(source, isa)
             {
                 self.inferred_arm_candidate(
@@ -2494,6 +2607,63 @@ impl Traversal<'_> {
             CandidateConfidence::Inferred,
             evidence,
             InstructionSet::Arm32(mode),
+        );
+    }
+
+    /// Follow a mapped pool word from a reached load. A newly queued entry
+    /// can expose more pools in the same traversal, within its limits.
+    fn seed_arm32_literal_pointer(&mut self, source: u64, slot: u64) {
+        const WORD_BYTES: usize = 4;
+        if self
+            .decode_read_budget
+            .saturating_sub(self.decode_read_bytes)
+            < WORD_BYTES
+        {
+            self.warnings.insert("decode read budget reached");
+            return;
+        }
+        self.decode_read_bytes += WORD_BYTES;
+        let Ok(word) = self.image.read_mapped_bytes(slot, WORD_BYTES) else {
+            return;
+        };
+        let Ok(bytes) = word.bytes.as_slice().try_into() else {
+            return;
+        };
+        let pointer = u32::from_le_bytes(bytes);
+        let target = u64::from(pointer & !1);
+        if pointer == 0
+            || !self.is_code_address(target)
+            || (slot..slot + WORD_BYTES as u64).contains(&target)
+            || self.decoded.is_interior(target)
+        {
+            return;
+        }
+        let mode = if pointer & 1 != 0 {
+            if !self.is_code_address(target + 1) || self.thumb_it_slots.contains(&target) {
+                return;
+            }
+            ArmMode::Thumb
+        } else {
+            // Raw executable mappings may hold data. An even word in a
+            // Thumb-only view cannot select A32. In other raw views, rely
+            // on an independent direct call that established this entry
+            // in A32; the pooled word alone cannot establish that mode.
+            if self.image.arm32_core_mode(target) == Some(ArmMode::Thumb)
+                || !self.candidates.get(&target).is_some_and(|candidate| {
+                    candidate.arm_mode == Some(ArmMode::Arm)
+                        && candidate.evidence.iter().any(|evidence| {
+                            matches!(evidence, CandidateEvidence::DirectCall { .. })
+                        })
+                })
+            {
+                return;
+            }
+            ArmMode::Arm
+        };
+        self.inferred_arm_candidate(
+            target,
+            mode,
+            CandidateEvidence::Arm32LiteralPool { source, slot },
         );
     }
 
@@ -2678,7 +2848,7 @@ impl Traversal<'_> {
         code_end: Option<u64>,
         isa: InstructionSet,
         thumb_it: &mut ThumbItState,
-    ) -> Option<(DecodedInstruction, FlowControl)> {
+    ) -> Option<(DecodedInstruction, FlowControl, Option<u64>)> {
         if !isa.is_aligned(address) {
             self.warnings.insert(if isa.arm_mode().is_some() {
                 "ARM32 control flow is not aligned to its instruction mode"
@@ -2761,6 +2931,7 @@ impl Traversal<'_> {
         };
         let instruction =
             InstructionDecoder::with_arm32_profile(isa, &bytes[offset..end], address, profile)
+                .with_arm64e_x1(self.image.is_arm64e_x1())
                 .decode();
         let mut flow = instruction.flow();
         if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb) && instruction.len() != 0 {
@@ -2789,7 +2960,19 @@ impl Traversal<'_> {
             self.warnings.insert(warning);
             return None;
         };
-        Some((instruction, flow))
+        // Use the accepted instruction's bytes in the decode window.
+        let literal_pool = if self.arm32_literal_pools {
+            isa.arm_mode().and_then(|mode| {
+                crate::quick_refs::arm32_literal_pool(
+                    mode,
+                    &bytes[offset..offset + instruction.len()],
+                    address,
+                )
+            })
+        } else {
+            None
+        };
+        Some((instruction, flow, literal_pool))
     }
 
     /// Queue the start of each run of undecoded bytes that decodes as code
@@ -2856,8 +3039,9 @@ impl Traversal<'_> {
                     }
                     self.attempts += 1;
                     let address = cursor + offset as u64;
-                    let instruction =
-                        InstructionDecoder::new(self.isa, &bytes[offset..], address).decode();
+                    let instruction = InstructionDecoder::new(self.isa, &bytes[offset..], address)
+                        .with_arm64e_x1(self.image.is_arm64e_x1())
+                        .decode();
                     let length = instruction.len();
                     let Some(flow) = instruction
                         .flow()
@@ -3293,7 +3477,8 @@ impl Traversal<'_> {
                     if self.isa == InstructionSet::Aarch64 {
                         if self.isa.is_aligned(address)
                             && last_frame.is_none_or(|last| address > last)
-                            && let Some(frame) = aarch64::frame_sequence(suffix)
+                            && let Some(frame) =
+                                aarch64::frame_sequence(suffix, self.image.is_arm64e_x1())
                         {
                             last_frame = address.checked_add(frame as u64);
                             self.candidate(

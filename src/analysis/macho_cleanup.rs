@@ -1,4 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The warning of a Mach-O arm64 function whose cleanup landing pads are
+/// decoded: the registers at a pad's entry are not modeled by the graph.
+pub(crate) const MACHO_PAD_ENTRY_WARNING: &str =
+    "Mach-O exception cleanup entry state is unmodeled";
+/// The prefix of each warning of the pads' detached traversal.
+pub(crate) const MACHO_DETACHED_WARNING_PREFIX: &str = "Mach-O exception cleanup: ";
 use std::num::NonZeroU64;
 use std::ops::Range;
 
@@ -259,8 +266,9 @@ pub(super) fn append(
     profile: AnalysisProfile,
     typed: bool,
     action_pads: bool,
+    order: crate::macho_unwind::RowOrder,
 ) {
-    let cleanup = match image.macho_cleanup(graph.entry, typed) {
+    let cleanup = match image.macho_cleanup(graph.entry, typed, order) {
         Ok(Some(cleanup)) => cleanup,
         Ok(None) => return,
         Err(reason) => {
@@ -395,10 +403,7 @@ pub(super) fn append(
         call_targets: Vec::new(),
     };
     if has_cleanup_pads {
-        unmodeled(
-            graph,
-            "Mach-O exception cleanup entry state is unmodeled".to_owned(),
-        );
+        unmodeled(graph, MACHO_PAD_ENTRY_WARNING.to_owned());
     }
 
     let mut blocks = Vec::new();
@@ -457,7 +462,7 @@ pub(super) fn append(
                     for warning in detached.warnings {
                         push_warning(
                             &mut graph.warnings,
-                            format!("Mach-O exception cleanup: {warning}"),
+                            format!("{MACHO_DETACHED_WARNING_PREFIX}{warning}"),
                         );
                     }
                     graph.instruction_count += detached.instruction_count;

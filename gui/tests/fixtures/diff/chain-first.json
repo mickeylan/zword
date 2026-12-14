@@ -1,0 +1,29 @@
+{
+ "message": "The diff is not ready within this call's budget. What was prepared is saved. Repeat the same call to continue; it finishes in a bounded number of calls. Pass a larger budget_ms to wait longer in one call. This is not an empty result.",
+ "preparing": {
+  "budget_ms": 1,
+  "side": "new",
+  "stage": "diff_features",
+  "stage_progress": 0.0
+ },
+ "retry": {
+  "arguments": {
+   "budget_ms": 1,
+   "detail": null,
+   "from": null,
+   "function": null,
+   "limit": null,
+   "name_contains": null,
+   "new_binary_id": "7caabf822e341b033ccb5ffd4c5510ef98992883113024caa7524f22a30ecacf",
+   "no_names": false,
+   "offset": null,
+   "old_binary_id": "599e1794f1352fd438cc6b8912a4a5d600fbd88c6f032c4f6fe9bf02c2485944",
+   "side": null,
+   "to": null,
+   "view": null
+  },
+  "tool": "diff_binaries"
+ },
+ "retryable": true,
+ "status": "preparing"
+}

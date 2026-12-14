@@ -99,5 +99,5 @@ if data.get("draft_note"):
              rotation=18, fontweight="bold")
     fig.text(0.96, 0.015, data["draft_note"], fontsize=9, color=RED, ha="right", va="bottom")
 
-fig.savefig(out, dpi=150, facecolor="white")
+fig.savefig(out, dpi=150, facecolor="white", metadata={"Software": None})
 print("wrote", out, FONT)

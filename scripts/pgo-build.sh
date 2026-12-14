@@ -47,6 +47,8 @@
 #                   loader reads about 0.5 MiB less relocation table at every start
 #                   (benchmarks/results/speed-batch11-floor). Needs binutils 2.38 or lld 15 to link
 #                   and glibc 2.36 to run; 0 leaves it out. Other targets are not affected
+#   PGO_ORDER_CODE  native Linux x86-64 GNU dist builds group the functions used in training with
+#                   the pinned toolchain's lld. Set to 0 when using a different linker.
 #   PGO_INSTALL_DIR when set, zword and zword-mcp are copied there with build-info.json (profile,
 #                   PGO, features, commit, training set), the layout the benchmark harnesses read
 #                   through ZWORD_BIN_DIR (peer and mainstream comparisons) or ZWORD_BIN and
@@ -93,11 +95,18 @@ if [ "$exe" = .exe ] && [ "${MSYS2_ENV_CONV_EXCL:-}" != '*' ]; then
   export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CARGO_ENCODED_RUSTFLAGS"
 fi
 
+order_file=""
+order_digest=""
 cargo_build() {
   local phase_flag=$1 flags=$base_flags
   shift
   if [ -n "$phase_flag" ]; then
     flags="${flags:+$flags$flag_separator}$phase_flag"
+  fi
+  if [ -n "$order_file" ] && [ "$phase_flag" = "-Cprofile-use=$work/zword.profdata" ]; then
+    # LTO inlines or removes many functions named by the instrumented build.
+    flags+="$flag_separator-Clink-arg=-Xlinker$flag_separator-Clink-arg=--symbol-ordering-file=$order_file"
+    flags+="$flag_separator-Clink-arg=-Wl,--no-warn-symbol-ordering"
   fi
   # --target keeps rustflags off build scripts and proc macros.
   CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --locked --profile "$profile" --target "$target" \
@@ -216,6 +225,26 @@ echo "== merge"
 "$profdata" merge -o "$work/zword.profdata" "$work/raw"
 ls -l "$work/zword.profdata"
 
+if [ "$profile" = dist ] && [ "$host" = x86_64-unknown-linux-gnu ] &&
+  [ "$target" = "$host" ] && [ "${PGO_ORDER_CODE:-1}" = 1 ]; then
+  # Cluster the sweep's code on fewer executable pages. Order by symbol
+  # within the group so small variations in counts do not reshuffle it.
+  # The self-sweep here is ELF x86-64. Keep the arm64 and Mach-O paths
+  # missed by the small cross-target fixtures together in a second group.
+  # LLVM prefixes local names with the compilation unit and a semicolon.
+  "$profdata" show --all-functions --value-cutoff=1 "$work/zword.profdata" |
+    sed -nE 's/^  ([^;]*;)?([^ :]+):$/\2/p' | LC_ALL=C sort -u > "$work/trained.txt"
+  test -s "$work/trained.txt"
+  "$profdata" show --list-below-cutoff --value-cutoff=1 "$work/zword.profdata" |
+    sed -nE 's/^  ([^;]*;)?([^ :]+): \(Max = 0 .*$/\2/p' |
+    LC_ALL=C awk 'tolower($0) ~ /aarch64|arm64|yaxpeax|macho|darwin/' |
+    LC_ALL=C sort -u > "$work/cross-target.txt"
+  LC_ALL=C awk '!seen[$0]++' "$work/trained.txt" "$work/cross-target.txt" > "$work/symbols.txt"
+  order_digest=$(sha256sum < "$work/symbols.txt" | cut -d' ' -f1)
+  order_file="$work/$order_digest.order"
+  cp "$work/symbols.txt" "$order_file"
+fi
+
 echo "== optimized build ($profile, $target)"
 cargo_build "-Cprofile-use=$work/zword.profdata" --bin zword --bin zword-mcp
 out="$root/target/$target/$outdir"
@@ -267,7 +296,7 @@ if [ -n "${PGO_INSTALL_DIR:-}" ]; then
   cat > "$PGO_INSTALL_DIR/build-info.json" <<JSON
 {"schema": "zword-build-info-v1", "version": "$version", "profile": "$profile", "pgo": true,
  "features": "$features", "target": "$target", "link_flags": "$linkflags", "rustc": "$(rustc -V)",
- "training_record_sha256": "$training", "built_by": "scripts/pgo-build.sh"}
+ "training_record_sha256": "$training", "symbol_order_sha256": "$order_digest", "built_by": "scripts/pgo-build.sh"}
 JSON
   echo "installed into $PGO_INSTALL_DIR"
 fi

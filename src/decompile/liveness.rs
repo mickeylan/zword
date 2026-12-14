@@ -101,6 +101,18 @@ pub fn solve(
     exit_uses: &BitMatrix,
     budget: &mut Budget,
 ) -> Result<Liveness, LimitHit> {
+    solve_from(successors, predecessors, uses, defs, exit_uses, budget)
+}
+
+/// [`solve`] over borrowed or inline edge lists.
+pub(super) fn solve_from<S: AsRef<[u32]>, P: AsRef<[u32]>>(
+    successors: &[S],
+    predecessors: &[P],
+    uses: &BitMatrix,
+    defs: &BitMatrix,
+    exit_uses: &BitMatrix,
+    budget: &mut Budget,
+) -> Result<Liveness, LimitHit> {
     let blocks = successors.len();
     let bits = uses.bits();
     let words = uses.words() as u64;
@@ -114,7 +126,7 @@ pub fn solve(
         let block = block as usize;
         queued[block] = false;
         scratch.copy_from_slice(exit_uses.row(block));
-        for &successor in &successors[block] {
+        for &successor in successors[block].as_ref() {
             budget.spend(words + 1)?;
             for (out, &input) in scratch.iter_mut().zip(live_in.row(successor as usize)) {
                 *out |= input;
@@ -130,7 +142,7 @@ pub fn solve(
             *slot = value;
         }
         if changed {
-            for &predecessor in &predecessors[block] {
+            for &predecessor in predecessors[block].as_ref() {
                 if !std::mem::replace(&mut queued[predecessor as usize], true) {
                     pending.push(predecessor);
                 }

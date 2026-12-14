@@ -1014,7 +1014,13 @@ fn decode_source(
         return None;
     }
     let encoded = decode_hex(&record.bytes)?;
-    let decoded = InstructionDecoder::new(isa, &encoded, record.address).decode();
+    let mut decoded = InstructionDecoder::new(isa, &encoded, record.address).decode();
+    // A recorded transfer the vendored decoder rejects was decoded as
+    // arm64e.x1 code (`aarch64::decode_x1`): only an x1 graph records a
+    // flow for such a word; every other graph records it as invalid.
+    if matches!(decoded, DecodedInstruction::Aarch64(Err(_), _)) {
+        decoded = crate::aarch64::decode_x1(&encoded);
+    }
     let decoded_flow = decoded.flow();
     let predicated_thumb_branch = isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb)
         && flow == FlowControl::ConditionalBranch

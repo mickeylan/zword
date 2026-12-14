@@ -322,8 +322,10 @@ fn fold_shared_jumps(list: &mut Vec<Node>, depth: usize, dropped: &mut u32) {
         )
     };
     // The shown nodes of the list's end: `if (c) J`, `S`, `J`.
-    let shown_at: Vec<usize> = (0..list.len()).filter(|&at| !quiet(&list[at])).collect();
-    let [.., test, statement, last] = shown_at[..] else {
+    let mut shown_back = (0..list.len()).rev().filter(|&at| !quiet(&list[at]));
+    let (Some(last), Some(statement), Some(test)) =
+        (shown_back.next(), shown_back.next(), shown_back.next())
+    else {
         return;
     };
     let Node::If { then_, else_, .. } = &list[test] else {
@@ -486,6 +488,62 @@ pub(crate) fn hoist_tails(nodes: &mut Vec<Node>, label_used: &[bool]) -> u32 {
     let mut hoisted = 0;
     hoist_list(nodes, label_used, 0, &mut hoisted);
     hoisted
+}
+
+/// Fold a final guard and the fallthrough into one bare return. Both
+/// paths must already name the same exit block. Only the earlier
+/// fallthrough statements move, and only the same path executes them.
+pub(crate) fn hoist_shared_void_exit(
+    nodes: &mut Vec<Node>,
+    function: &super::hir::Function,
+    label_used: &[bool],
+) {
+    let Some((Node::Exit { block: exit }, prefix)) = nodes.split_last() else {
+        return;
+    };
+    let super::hir::Terminator::Return { target, values, .. } =
+        &function.blocks[*exit as usize].term
+    else {
+        return;
+    };
+    if super::emit::returned(function, values).is_some()
+        || super::emit::pac_lr_return_target(function, *target).is_some()
+    {
+        return;
+    }
+    let unnamed = |node: &Node| matches!(node, Node::Label(block) if label_used.get(*block as usize) == Some(&false));
+    // Both copies may name the memory phi of that return block. Keep one
+    // copy of those joins at the shared exit, after either path has run.
+    let exit_start = prefix
+        .iter()
+        .rposition(|node| !unnamed(node) && !matches!(node, Node::Stmt(Stmt::MemJoin { .. })))
+        .map_or(0, |index| index + 1);
+    let before_exit = &prefix[..exit_start];
+    let Some(at) = before_exit
+        .iter()
+        .rposition(|node| !matches!(node, Node::Stmt(_)) && !unnamed(node))
+    else {
+        return;
+    };
+    let Node::If { then_, else_, .. } = &nodes[at] else {
+        return;
+    };
+    let visible_statement = |node: &Node| matches!(node, Node::Stmt(stmt) if !matches!(stmt, Stmt::MemJoin { .. } | Stmt::HiddenSave { .. }));
+    if !before_exit[at + 1..].iter().any(visible_statement)
+        || !else_.is_empty()
+        || !then_
+            .iter()
+            .filter(|node| !unnamed(node))
+            .eq(nodes[exit_start..].iter().filter(|node| !unnamed(node)))
+    {
+        return;
+    }
+    let rest = nodes.drain(at + 1..exit_start).collect();
+    let Node::If { cond, then_, .. } = &mut nodes[at] else {
+        unreachable!("the shared exit follows an if");
+    };
+    cond.negate = !cond.negate;
+    *then_ = rest;
 }
 
 fn hoist_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, hoisted: &mut u32) {

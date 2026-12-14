@@ -676,10 +676,9 @@ impl<'a> Analyzer<'a> {
                 if length == 0 {
                     break;
                 }
-                if self
+                if !self
                     .cache
-                    .read_va(chunk_start, &mut buffer[..length])
-                    .is_err()
+                    .read_scan_chunk(chunk_start, &mut buffer[..length])
                 {
                     // Unbacked (zero-fill) or split mapping: skip one page.
                     unbacked += 1;
@@ -2018,7 +2017,7 @@ pub fn callers(cache: &Kernelcache, target: u64, limit: usize) -> Vec<(u64, bool
             if length == 0 {
                 break;
             }
-            if cache.read_va(chunk_start, &mut buffer[..length]).is_err() {
+            if !cache.read_scan_chunk(chunk_start, &mut buffer[..length]) {
                 unbacked += 1;
                 let next = chunk_start
                     .checked_add(0x1000)

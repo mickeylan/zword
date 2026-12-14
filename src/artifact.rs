@@ -2342,8 +2342,9 @@ pub(crate) fn persist_generated<T>(
     let generated = match result {
         Ok(value) => value,
         Err(error) => {
-            drop(file);
-            let _ = fs::remove_file(&temporary);
+            // The generation error is the one reported; a staging file
+            // left behind is unlocked, so the next cleanup reclaims it.
+            let _ = retire_generated(file, &temporary);
             return Err(error);
         }
     };
@@ -2402,15 +2403,71 @@ pub(crate) fn persist_generated<T>(
             Err(error) => Err(error).context("publishing materialized artifact"),
         }
     })();
-    drop(file);
-    let cleanup = match fs::remove_file(&temporary) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    };
+    let cleanup = retire_generated(file, &temporary);
     publish?;
-    cleanup?;
+    cleanup.context("removing the generated staging file")?;
     Ok((final_path, size, sha256, generated))
+}
+
+/// Remove a writer's own staging file, then release its lease.
+///
+/// The name goes while the writer still holds the lock it took when it
+/// created the file, so the cleanup in another writer never finds this
+/// file unlocked under its name: it cannot take it for an abandoned one,
+/// and no two parties remove the same name. (When the writer released the
+/// lock first, a concurrent cleanup could lock and remove it in between,
+/// and on Windows the two removals met as "Access is denied" on a
+/// delete-pending file.) Every handle on a staging file shares deletion,
+/// so Windows removes the name of an open file; at worst the file is
+/// delete-pending until the `drop` below.
+fn retire_generated(file: File, temporary: &Path) -> io::Result<()> {
+    remove_generated_name(temporary)?;
+    // Windows can defer releasing locks on close. Readers may open the
+    // published hard link as soon as we return.
+    #[cfg(windows)]
+    file.unlock()?;
+    drop(file);
+    Ok(())
+}
+
+/// Remove a staging name: whether this call removed it. A name already gone
+/// is not an error. On Windows a sharing violation (another program, such
+/// as a virus scanner, holding the file without sharing deletion) or a
+/// denial while the file is delete-pending is retried for a bounded time;
+/// an error that persists is returned, not ignored.
+fn remove_generated_name(path: &Path) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + GENERATED_TRANSIENT_WAIT;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error)
+                if transient_generated_error(&error) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// How long a Windows sharing violation or delete-pending denial on a
+/// staging file is waited out before it is reported.
+const GENERATED_TRANSIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether an error on a staging file can be transient: on Windows a
+/// sharing or lock violation (32, 33), or "Access is denied" (5), which is
+/// also what opening or removing a delete-pending file gives. Nowhere else.
+fn transient_generated_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// What a macOS refusal of a generated output path says: which object and
@@ -2593,11 +2650,27 @@ fn generated_admission_lock(directory: &Path) -> Result<File> {
     }
 }
 
-fn cleanup_abandoned_generated(directory: &Path) -> Result<()> {
+/// The admission lock already excludes other scanners. On Windows a shared
+/// lock conflicts with the writer's exclusive lease but lets readers use
+/// the published hard link if the writer retired the name after our open.
+fn try_lock_generated_candidate(file: &File) -> Result<(), fs::TryLockError> {
+    #[cfg(windows)]
+    return file.try_lock_shared();
+    #[cfg(not(windows))]
+    file.try_lock()
+}
+
+/// Remove the staging files in `directory` that no writer holds: each is
+/// opened and removed only once its lock is taken, which a writer holds from
+/// before its file is named in a scan (creation is under the admission lock
+/// this runs under) until after it removes the name itself
+/// ([`retire_generated`]). Returns how many names it removed.
+fn cleanup_abandoned_generated(directory: &Path) -> Result<usize> {
+    let mut removed = 0;
     let mut entries = fs::read_dir(directory)?;
     for _ in 0..MAX_GENERATED_TEMP_ENTRIES {
         let Some(entry) = entries.next() else {
-            return Ok(());
+            return Ok(removed);
         };
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -2606,8 +2679,12 @@ fn cleanup_abandoned_generated(directory: &Path) -> Result<()> {
         if !managed_generated_name(&name) {
             continue;
         }
-        let path = entry.path();
-        let metadata = match fs::symlink_metadata(&path) {
+        // Windows supplies these attributes with the directory entry. A
+        // fresh lookup by name can race retire_generated and fail with
+        // access denied while the writer still holds the delete-pending
+        // file. Leave the first such lookup to open_abandoned_candidate,
+        // then check the opened file itself before taking its lock.
+        let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -2615,11 +2692,10 @@ fn cleanup_abandoned_generated(directory: &Path) -> Result<()> {
         if !metadata.is_file() || crate::store::is_redirect(&metadata) {
             continue;
         }
-        let file = match open_generated_for_cleanup(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            #[cfg(windows)]
-            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => continue,
+        let path = entry.path();
+        let file = match open_abandoned_candidate(&path) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
             Err(error) => return Err(error.into()),
         };
         let opened = file.metadata()?;
@@ -2633,26 +2709,51 @@ fn cleanup_abandoned_generated(directory: &Path) -> Result<()> {
                 continue;
             }
         }
-        match file.try_lock() {
+        match try_lock_generated_candidate(&file) {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => continue,
             Err(fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+        // Locked, so its writer is gone, or has already removed the name
+        // (this scan opened the file before the writer retired it): then
+        // the name is not found, and nothing is removed. No one else
+        // removes this name: cleanups run one at a time, under the
+        // admission lock, and writers remove theirs while locked.
         #[cfg(windows)]
         drop(file);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        let gone = remove_generated_name(&path)?;
         #[cfg(not(windows))]
         drop(file);
+        removed += usize::from(gone);
     }
     ensure!(
         entries.next().is_none(),
         "generated temporary directory has too many entries; retry to finish bounded cleanup"
     );
-    Ok(())
+    Ok(removed)
+}
+
+/// Open a staging file the cleanup found, or `None` when it is gone or busy.
+/// A sharing violation means another program holds it: it is left for a
+/// later cleanup. "Access is denied" can mean a writer's removal left it
+/// delete-pending until its handle closes, so that is retried until the
+/// name goes or the bounded wait ends; a denial that persists is an error.
+fn open_abandoned_candidate(path: &Path) -> io::Result<Option<File>> {
+    let deadline = std::time::Instant::now() + GENERATED_TRANSIENT_WAIT;
+    loop {
+        match open_generated_for_cleanup(path) {
+            Ok(file) => return Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(windows)]
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => return Ok(None),
+            Err(error)
+                if transient_generated_error(&error) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -3496,6 +3597,229 @@ mod tests {
         ensure!(waited, "locked digest was read before release");
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    /// Four writers publish (two of them the same bytes, one failing every
+    /// other generation) while a cleanup keeps scanning the staging folder
+    /// under the admission lock, as each writer's own cleanup does. No call
+    /// fails but the deliberate generation errors, the cleanup never takes a
+    /// writer's staging file for an abandoned one (it removes only the
+    /// abandoned files planted before), and no staging file is left.
+    #[test]
+    fn concurrent_writers_and_cleanup_leave_no_staging_files() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Barrier};
+
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 40;
+        const PLANTED: usize = 3;
+        #[cfg(windows)]
+        let root = private_windows_generated_root("generated-race")?;
+        #[cfg(not(windows))]
+        let root = {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "zword-generated-race-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir(&root)?;
+            root
+        };
+        let temporary_dir = prepare_generated_temporary_directory(&root)?;
+        let staging = |directory: &Path| -> Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in fs::read_dir(directory)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                if managed_generated_name(&name) {
+                    names.push(name);
+                }
+            }
+            Ok(names)
+        };
+        // Staging files whose writers ended: unlocked, so reclaimed.
+        for _ in 0..PLANTED {
+            let path = generated_temporary_path(&temporary_dir);
+            let mut file = crate::store::private_file_options().open(&path)?;
+            file.lock()?;
+            file.write_all(b"abandoned")?;
+        }
+        {
+            let _admission = generated_admission_lock(&temporary_dir)?;
+            assert_eq!(cleanup_abandoned_generated(&temporary_dir)?, PLANTED);
+        }
+        assert_eq!(staging(&temporary_dir)?, Vec::<String>::new());
+
+        let start = Arc::new(Barrier::new(WRITERS + 1));
+        let done = Arc::new(AtomicBool::new(false));
+        let cleanup = {
+            let (temporary_dir, start, done) = (temporary_dir.clone(), start.clone(), done.clone());
+            std::thread::spawn(move || -> Result<(usize, usize)> {
+                start.wait();
+                // At least one pass, however soon the writers finish.
+                let (mut passes, mut removed) = (0, 0);
+                loop {
+                    {
+                        let _admission = generated_admission_lock(&temporary_dir)?;
+                        removed += cleanup_abandoned_generated(&temporary_dir)?;
+                    }
+                    passes += 1;
+                    if done.load(Ordering::Acquire) {
+                        return Ok((passes, removed));
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            })
+        };
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (root, start) = (root.clone(), start.clone());
+                std::thread::spawn(move || -> Result<()> {
+                    start.wait();
+                    for round in 0..ROUNDS {
+                        let fails = writer == 3 && round % 2 == 1;
+                        let result = persist_generated(&root, 256, |output| {
+                            let bytes = if writer < 2 {
+                                b"shared".to_vec()
+                            } else {
+                                format!("writer {writer} round {round}").into_bytes()
+                            };
+                            output.write_all(&bytes)?;
+                            if fails {
+                                bail!("generation failed on purpose");
+                            }
+                            Ok(bytes)
+                        });
+                        match (fails, result) {
+                            (false, Ok((path, size, _, bytes))) => {
+                                ensure!(size == bytes.len() as u64);
+                                ensure!(fs::read(&path)? == bytes, "{}", path.display());
+                            }
+                            (true, Err(error)) => ensure!(
+                                format!("{error:#}") == "generation failed on purpose",
+                                "writer {writer} round {round}: {error:#}"
+                            ),
+                            (true, Ok(_)) => bail!("a failed generation was published"),
+                            (false, Err(error)) => {
+                                bail!("writer {writer} round {round}: {error:#}")
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        let mut failures = Vec::new();
+        for writer in writers {
+            if let Err(error) = writer.join().expect("a writer") {
+                failures.push(format!("{error:#}"));
+            }
+        }
+        done.store(true, Ordering::Release);
+        let (passes, removed) = cleanup.join().expect("the cleanup")?;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(passes > 0);
+        assert_eq!(removed, 0, "the cleanup removed a writer's staging file");
+        assert_eq!(staging(&temporary_dir)?, Vec::<String>::new());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_windows_late_cleanup_lock_allows_published_reads() -> Result<()> {
+        use crate::windows_path_trust::windows_profile::create_private_generated_file;
+
+        let root = private_windows_generated_root("generated-late-lock")?;
+        let check = || -> Result<()> {
+            let staging = generated_temporary_path(&root);
+            let published = root.join("published");
+            let mut writer = create_private_generated_file(&staging)?;
+            writer.lock()?;
+            writer.write_all(b"published bytes")?;
+            fs::hard_link(&staging, &published)?;
+
+            // Cleanup can open while the writer is active and take the
+            // lock only after the writer removes its staging name.
+            let scanner = open_generated_for_cleanup(&staging)?;
+            ensure!(matches!(
+                try_lock_generated_candidate(&scanner),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            retire_generated(writer, &staging)?;
+            try_lock_generated_candidate(&scanner)?;
+            ensure!(fs::read(&published)? == b"published bytes");
+            drop(scanner);
+            ensure!(!staging.try_exists()?);
+            Ok(())
+        };
+        let result = check();
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_windows_cleanup_reports_only_persistent_delete_pending() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+        let root = private_windows_generated_root("generated-pending")?;
+        let pending = || -> Result<File> {
+            let path = generated_temporary_path(&root);
+            let writer = File::create_new(&path)?;
+            writer.lock()?;
+            // Closing the second handle marks the name for deletion until
+            // the writer closes. Enumeration can still supply metadata.
+            drop(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                    .open(&path)?,
+            );
+            let denial = open_generated_for_cleanup(&path)
+                .err()
+                .context("opened a delete-pending file")?;
+            ensure!(denial.raw_os_error() == Some(5), "{denial}");
+            Ok(writer)
+        };
+        let check = || -> Result<()> {
+            let writer = pending()?;
+            let removed = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    drop(writer);
+                });
+                cleanup_abandoned_generated(&root)
+            })?;
+            ensure!(removed == 0 && fs::read_dir(&root)?.next().is_none());
+
+            // A handle still held at the deadline must not be mistaken for
+            // a successful cleanup or a missing name.
+            let writer = pending()?;
+            let started = std::time::Instant::now();
+            let scan = cleanup_abandoned_generated(&root);
+            let elapsed = started.elapsed();
+            drop(writer);
+            ensure!(fs::read_dir(&root)?.next().is_none());
+            let error = scan.err().context("ignored a persistent denial")?;
+            ensure!(
+                error
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(5),
+                "{error:#}"
+            );
+            ensure!(
+                elapsed >= GENERATED_TRANSIENT_WAIT && elapsed < GENERATED_TRANSIENT_WAIT * 5,
+                "unexpected wait for a delete-pending file: {elapsed:?}"
+            );
+            Ok(())
+        };
+        let result = check();
+        fs::remove_dir_all(root)?;
+        result
     }
 
     #[test]

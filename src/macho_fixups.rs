@@ -91,6 +91,13 @@ const LC_DYLD_CHAINED_FIXUPS: u32 = 0x34 | LC_REQ_DYLD;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 /// `CPU_SUBTYPE_ARM64E`.
 pub const CPU_SUBTYPE_ARM64E: u32 = 2;
+/// The subtype ID (low 24 bits) of the arm64e.x1 slices of macOS 27 and
+/// iOS 27 binaries (`cpusubtype` 0x8000000c). Checked against 1,954
+/// universal system binaries of macOS 27.2.1: apart from this field, an x1
+/// slice has the header flags, load commands, sections, chained-fixup
+/// pointer formats (1 and 12), fixup kinds, PAC keys and diversity data of
+/// the arm64e slice beside it, so it is read with the arm64e rules.
+pub const CPU_SUBTYPE_ARM64E_X1: u32 = 12;
 const CPU_SUBTYPE_MASK: u32 = 0xff00_0000;
 const CPU_SUBTYPE_ARM64E_VERSIONED_ABI_MASK: u32 = 0x8000_0000;
 const CPU_SUBTYPE_ARM64E_KERNEL_ABI_MASK: u32 = 0x4000_0000;
@@ -161,10 +168,12 @@ pub fn format_stride_and_width(pointer_format: u16) -> Option<(u64, u8)> {
 
 /// Whether the image can be described as arm64e, from its CPU type and
 /// subtype. The capability bits of the subtype carry the pointer
-/// authentication ABI version (`<mach/machine.h>`).
+/// authentication ABI version (`<mach/machine.h>`). arm64e.x1 is an arm64e
+/// variant whose code may also use FEAT_CSSC, FEAT_CPA, FEAT_PAuth_LR and
+/// FEAT_CMPBR instructions (`crate::aarch64_ext`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ArchitectureVariant {
-    /// `arm64e`.
+    /// `arm64e`, or `arm64e.x1`.
     pub name: &'static str,
     /// The raw `cpusubtype` field.
     pub cpu_subtype: u32,
@@ -178,18 +187,30 @@ pub struct ArchitectureVariant {
 }
 
 pub fn architecture_variant(cpu_type: u32, cpu_subtype: u32) -> Option<ArchitectureVariant> {
-    if cpu_type != CPU_TYPE_ARM64 || cpu_subtype & !CPU_SUBTYPE_MASK != CPU_SUBTYPE_ARM64E {
-        return None;
-    }
+    let name = match (cpu_type, cpu_subtype & !CPU_SUBTYPE_MASK) {
+        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E) => "arm64e",
+        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E_X1) => ARM64E_X1,
+        _ => return None,
+    };
     let versioned = cpu_subtype & CPU_SUBTYPE_ARM64E_VERSIONED_ABI_MASK != 0;
     Some(ArchitectureVariant {
-        name: "arm64e",
+        name,
         cpu_subtype,
         ptrauth_abi_versioned: versioned,
         ptrauth_abi_version: versioned
             .then_some(((cpu_subtype & CPU_SUBTYPE_ARM64E_PTR_AUTH_MASK) >> 24) as u8),
         kernel_abi: cpu_subtype & CPU_SUBTYPE_ARM64E_KERNEL_ABI_MASK != 0,
     })
+}
+
+/// The name `lipo` gives the arm64e.x1 slice.
+pub const ARM64E_X1: &str = "arm64e.x1";
+
+impl ArchitectureVariant {
+    /// arm64e.x1 ([`CPU_SUBTYPE_ARM64E_X1`]).
+    pub fn is_arm64e_x1(&self) -> bool {
+        self.name == ARM64E_X1
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -357,7 +378,21 @@ pub struct FixupImport {
     pub name: Option<String>,
     pub weak: bool,
     pub addend: i64,
+    /// File offset, from the Mach-O header, of the record that declares
+    /// the import: its `dyld_chained_import*` row, or the opcode of a bind
+    /// stream that first set its name.
+    #[serde(skip)]
+    pub(crate) record_offset: Option<u64>,
+    /// The `LC_DYLD_INFO` bind streams that bind the import:
+    /// [`OPCODE_BIND`], [`OPCODE_WEAK_BIND`], [`OPCODE_LAZY_BIND`].
+    #[serde(skip)]
+    pub(crate) opcode_tables: u8,
 }
+
+/// Bits of [`FixupImport::opcode_tables`].
+pub(crate) const OPCODE_BIND: u8 = 1;
+pub(crate) const OPCODE_WEAK_BIND: u8 = 2;
+pub(crate) const OPCODE_LAZY_BIND: u8 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FixupTable {
@@ -1440,6 +1475,7 @@ fn chained(
     let symbols_format = header(24)?;
     read_imports(
         &blob,
+        u64::from(offset),
         commands,
         imports_offset,
         imports_count,
@@ -1605,6 +1641,7 @@ fn library_name(commands: &Commands, ordinal: i32) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn read_imports(
     blob: &[u8],
+    blob_offset: u64,
     commands: &Commands,
     imports_offset: usize,
     count: u32,
@@ -1706,6 +1743,8 @@ fn read_imports(
             name,
             weak,
             addend,
+            record_offset: blob_offset.checked_add(at as u64),
+            opcode_tables: 0,
         });
     }
     if unnamed != 0 {
@@ -1861,7 +1900,15 @@ fn opcodes(
         let result = if index == 0 {
             rebase_opcodes(source, commands, &bytes, pointer, table)
         } else {
-            bind_opcodes(commands, &bytes, pointer, index, &mut imports, table)
+            bind_opcodes(
+                commands,
+                &bytes,
+                u64::from(offset),
+                pointer,
+                index,
+                &mut imports,
+                table,
+            )
         };
         if let Err(error) = result {
             table.warn(format!("{name} opcodes: {error:#}"));
@@ -1995,9 +2042,11 @@ fn rebase_opcodes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_opcodes(
     commands: &Commands,
     bytes: &[u8],
+    stream_offset: u64,
     pointer: u64,
     table_index: usize,
     imports: &mut BTreeMap<(i32, String, bool, i64), u32>,
@@ -2005,7 +2054,10 @@ fn bind_opcodes(
 ) -> Result<()> {
     let lazy = table_index == 3;
     let weak_table = table_index == 2;
+    let stream_bit = [0, OPCODE_BIND, OPCODE_WEAK_BIND, OPCODE_LAZY_BIND][table_index];
     let mut stream = Opcodes { bytes, at: 0 };
+    // Where the opcode that set the current symbol name starts.
+    let mut symbol_at = 0_usize;
     let mut ordinal = if weak_table { -3 } else { 0_i32 };
     let mut symbol: Option<String> = None;
     let mut weak_import = false;
@@ -2018,6 +2070,7 @@ fn bind_opcodes(
                     offset: u64,
                     ordinal: i32,
                     symbol: &Option<String>,
+                    symbol_at: usize,
                     weak: bool,
                     addend: i64|
      -> Result<()> {
@@ -2025,7 +2078,12 @@ fn bind_opcodes(
         let location = opcode_location(commands, segment, offset, pointer)?;
         let key = (ordinal, name.clone(), weak, addend);
         let import = match imports.get(&key) {
-            Some(&index) => index,
+            Some(&index) => {
+                if let Some(import) = table.imports.get_mut(index as usize) {
+                    import.opcode_tables |= stream_bit;
+                }
+                index
+            }
             None => {
                 ensure!(table.imports.len() < MAX_IMPORTS, "too many distinct binds");
                 // The name is held twice (row and map key), with the
@@ -2042,6 +2100,8 @@ fn bind_opcodes(
                     name: Some(name),
                     weak,
                     addend,
+                    record_offset: stream_offset.checked_add(symbol_at as u64),
+                    opcode_tables: stream_bit,
                 });
                 imports.insert(key, index);
                 index
@@ -2081,6 +2141,7 @@ fn bind_opcodes(
                 };
             }
             0x40 => {
+                symbol_at = stream.at - 1;
                 symbol = Some(stream.c_string()?);
                 weak_import = immediate & 1 != 0;
             }
@@ -2100,6 +2161,7 @@ fn bind_opcodes(
                     offset,
                     ordinal,
                     &symbol,
+                    symbol_at,
                     weak_import,
                     addend,
                 )?;
@@ -2112,6 +2174,7 @@ fn bind_opcodes(
                     offset,
                     ordinal,
                     &symbol,
+                    symbol_at,
                     weak_import,
                     addend,
                 )?;
@@ -2124,6 +2187,7 @@ fn bind_opcodes(
                     offset,
                     ordinal,
                     &symbol,
+                    symbol_at,
                     weak_import,
                     addend,
                 )?;
@@ -2141,6 +2205,7 @@ fn bind_opcodes(
                         offset,
                         ordinal,
                         &symbol,
+                        symbol_at,
                         weak_import,
                         addend,
                     )?;
@@ -2277,6 +2342,75 @@ mod tests {
                 .read_static_dispatch_table(BASE + builder::DATA, 8)
                 .is_err()
         );
+        drop(image);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A dynamic linker image (`MH_DYLINKER`, dyld itself) has its dispatch
+    /// tables read only under a Mach-O arm64 analysis of
+    /// `AnalysisProfile::Current` (`callee_keeps::Setting::dylinker_tables`,
+    /// sweeps from v178), with the same checks as any image: a table in
+    /// read-only code is read, one in the writable data segment is not.
+    #[test]
+    fn dispatch_tables_of_a_dynamic_linker_need_the_dylinker_setting() {
+        use crate::analysis::{AnalysisProfile, callee_keeps};
+        let starts = SegmentStarts {
+            page_size: 0x4000,
+            pointer_format: super::format::ARM64E_USERLAND24,
+            segment_offset: builder::DATA,
+            max_valid_pointer: 0,
+            page_count: 1,
+            page_starts: vec![0],
+        };
+        let blob = builder::chained(
+            &[None, Some(starts), None],
+            1,
+            &[Import::Plain(1, false, 1)],
+            0,
+            b"\0_first\0",
+        );
+        let mut bytes = builder::image(
+            builder::CPU_TYPE_ARM64,
+            builder::ARM64E_PAC00,
+            BASE,
+            Fixups::Chained(blob),
+            &[builder::slot64(builder::DATA, 0x1000)],
+        );
+        // MH_DYLINKER in place of the builder's MH_DYLIB.
+        assert_eq!(bytes[12..16], 6_u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&7_u32.to_le_bytes());
+        let directory =
+            std::env::temp_dir().join(format!("zword-fixup-dylinker-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("dyld");
+        std::fs::write(&path, &bytes).unwrap();
+        let image = Image::open(&path).unwrap();
+        let in_code = BASE + builder::CODE + 0x100;
+        let setting = |dylinker_tables| callee_keeps::Setting {
+            profile: AnalysisProfile::Current,
+            system_summaries: true,
+            auth_slots: true,
+            dylinker_tables,
+        };
+        assert!(image.read_static_dispatch_table(in_code, 8).is_err());
+        {
+            let _scope = callee_keeps::enter(Some(setting(false)));
+            assert!(image.read_static_dispatch_table(in_code, 8).is_err());
+        }
+        {
+            let _scope = callee_keeps::enter(Some(setting(true)));
+            let (offset, read) = image.read_static_dispatch_table(in_code, 8).unwrap();
+            assert_eq!(offset, builder::CODE + 0x100);
+            assert_eq!(read, bytes[0x1100..0x1108]);
+            assert!(
+                image
+                    .read_static_dispatch_table(BASE + builder::DATA, 8)
+                    .is_err()
+            );
+            // The legacy read never accepts it.
+            assert!(image.read_static_jump_table(in_code, 8).is_err());
+        }
+        assert!(image.read_static_dispatch_table(in_code, 8).is_err());
         drop(image);
         let _ = std::fs::remove_dir_all(&directory);
     }
