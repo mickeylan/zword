@@ -479,6 +479,7 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::ConflictingWrites => "instruction writes the same state twice",
         IssueKind::MalformedEffect => "effect violates the IR schema",
         IssueKind::InferredCallAbi => "call results assume the inferred convention",
+        IssueKind::UnprovenI386Stack => "i386 callee stack depth unproven at return",
         IssueKind::UnresolvedCallAbi => "call convention is unresolved",
         IssueKind::UnresolvedContinuation => "block continuation is unresolved",
         IssueKind::UnsupportedCondition => "condition code is not supported",
@@ -492,6 +493,12 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         }
         IssueKind::SecondResultInRdx => {
             "a value is left in rdx at the return; it may be the second half of the result"
+        }
+        IssueKind::M68kValueLeftInRegister => {
+            "a value the function wrote is left in a register other than d0 at the return; it may be a result"
+        }
+        IssueKind::M68kConditionCodesLeft => {
+            "the condition codes of a compare or test reach the return unread; they may be a result"
         }
     }
 }

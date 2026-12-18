@@ -165,8 +165,13 @@ mod unix {
 
     fn open_at(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<File> {
         // Relative names are single components of an already open directory.
+        // SAFETY: `name` is a C string, and `parent` is AT_FDCWD or a
+        // descriptor of a `File` that the caller has borrowed. No caller asks
+        // to create a file, so openat reads no mode argument.
         let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
         if fd >= 0 {
+            // SAFETY: openat just returned this descriptor, so nothing else
+            // owns it.
             return Ok(unsafe { File::from_raw_fd(fd) });
         }
         let error = io::Error::last_os_error();
@@ -176,8 +181,10 @@ mod unix {
         #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
         if error.raw_os_error() == Some(libc::EINVAL) && flags & libc::O_SEARCH == libc::O_SEARCH {
             let flags = (flags & !libc::O_SEARCH) | libc::O_RDONLY;
+            // SAFETY: as for the first open; only the access mode differs.
             let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
             if fd >= 0 {
+                // SAFETY: this descriptor is new as well.
                 return Ok(unsafe { File::from_raw_fd(fd) });
             }
             return Err(io::Error::last_os_error());
@@ -215,6 +222,8 @@ mod unix {
     #[cfg(target_os = "macos")]
     fn open_leaf(parent: &File, name: &CStr) -> Result<File> {
         let mut before = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the directory is open, `name` is a C string, and `before` is
+        // writable for the one stat that the call fills.
         let result = unsafe {
             libc::fstatat(
                 parent.as_raw_fd(),
@@ -226,6 +235,7 @@ mod unix {
         if result != 0 {
             return Err(io::Error::last_os_error().into());
         }
+        // SAFETY: fstatat succeeded, so it filled the whole structure.
         let before = unsafe { before.assume_init() };
         match before.st_mode & libc::S_IFMT {
             libc::S_IFLNK => return Err(io::Error::from_raw_os_error(libc::ELOOP).into()),
@@ -255,6 +265,8 @@ mod unix {
     #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
     fn open_leaf(parent: &File, name: &CStr) -> Result<File> {
         let mut before = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the directory is open, `name` is a C string, and `before` is
+        // writable for the one stat that the call fills.
         let result = unsafe {
             libc::fstatat(
                 parent.as_raw_fd(),
@@ -266,6 +278,7 @@ mod unix {
         if result != 0 {
             return Err(io::Error::last_os_error().into());
         }
+        // SAFETY: fstatat succeeded, so it filled the whole structure.
         let before = unsafe { before.assume_init() };
         match before.st_mode & libc::S_IFMT {
             libc::S_IFLNK => return Err(io::Error::from_raw_os_error(libc::ELOOP).into()),
@@ -305,6 +318,8 @@ mod unix {
     fn read_link(parent: &File, name: &CString) -> io::Result<PathBuf> {
         let mut target = vec![0; MAX_LINK_BYTES + 1];
         // Do not let the kernel resolve the link or open its target.
+        // SAFETY: the directory is open, `name` is a C string, and `target` is
+        // writable for the number of bytes passed.
         let len = unsafe {
             libc::readlinkat(
                 parent.as_raw_fd(),
@@ -587,6 +602,10 @@ mod windows {
         };
         // The only absolute object name is the configured local drive root. Each
         // subsequent name is one component relative to an already opened parent.
+        // SAFETY: `attributes` points to `name`, and that to `spelling`, whose
+        // length in bytes it states. They and the two outputs are locals that
+        // outlive the call, and `parent` keeps the root handle open. The
+        // pointers left null are optional.
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
@@ -611,11 +630,14 @@ mod windows {
                     return Err(NonRegularImportFile.into());
                 }
             }
+            // SAFETY: the call maps one number to another.
             let error = unsafe { RtlNtStatusToDosError(status) };
             return Err(io::Error::from_raw_os_error(error as i32))
                 .context("opening a held Windows import component");
         }
         ensure!(!handle.is_null(), "Windows import returned no handle");
+        // SAFETY: NtCreateFile succeeded, so this is a new handle that nothing
+        // else owns. The options make its I/O synchronous, as `File` needs.
         let file = unsafe { File::from_raw_handle(handle) };
         if access != Access::Metadata {
             let metadata = file.metadata()?;
@@ -668,6 +690,8 @@ mod windows {
     pub(super) fn open_root(path: &Path) -> Result<File> {
         let (drive, components) = dos_path(path)?;
         let drive_path = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+        // SAFETY: `drive_path` is a drive root such as `C:\` that ends in a
+        // NUL.
         let kind = unsafe { GetDriveTypeW(drive_path.as_ptr()) };
         // Removable, fixed, read-only optical, and RAM drives are local.
         ensure!(
@@ -707,6 +731,8 @@ mod windows {
             volume_serial: 0,
             file_id: [0; 16],
         };
+        // SAFETY: the file is open, and `id` has the layout of the Win32
+        // FILE_ID_INFO, which this class fills, and its size.
         let ok = unsafe {
             GetFileInformationByHandleEx(
                 file.as_raw_handle(),
@@ -731,6 +757,8 @@ mod windows {
 
     fn final_path(file: &File) -> Result<PathBuf> {
         let mut path = vec![0; 32_768];
+        // SAFETY: the file is open, and `path` has the number of UTF-16 units
+        // passed, which the closing NUL counts against.
         let size = unsafe {
             GetFinalPathNameByHandleW(
                 file.as_raw_handle(),
@@ -940,6 +968,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         use nix::libc;
 
+        // SAFETY: geteuid takes no arguments and always succeeds.
         if unsafe { libc::geteuid() } == 0 {
             // Root bypasses the directory read permission checked by this test.
             return Ok(());
@@ -985,6 +1014,7 @@ mod tests {
         let scratch = Scratch::new("anchored-import-fifo");
         let root = scratch.0.canonicalize()?;
         let fifo = CString::new(root.join("fifo").as_os_str().as_bytes())?;
+        // SAFETY: `fifo` is a C string that outlives the call.
         if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } != 0 {
             return Err(io::Error::last_os_error().into());
         }

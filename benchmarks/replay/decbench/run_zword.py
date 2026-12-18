@@ -149,6 +149,8 @@ def run_one(job: dict, decbench_root: str, tree: str, scope: str) -> dict:
         "decompiled": len(res.functions),
         "failed": len(res.decompiler.failed_functions),
         "failures": (res.decompiler.extra or {}).get("failures", {}),
+        "no_line_maps": (res.decompiler.extra or {}).get("no_line_maps", {}),
+        "provenance": (res.decompiler.extra or {}).get("native_provenance_sanitizer", {}),
         "routes": routes,
         "timeout": res.decompiler.timeout_occurred,
         "seconds": round(time.time() - t0, 3),

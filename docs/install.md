@@ -12,7 +12,7 @@ zword --version
 
 Then connect your agent: see [the agent quickstart](quickstart-agents.md). The rest of this page covers prebuilt archives, each platform's linker, smaller builds and tests.
 
-Keep your store when upgrading from 0.2.1. You must [prepare sweeps again](release-0.2.2.md#upgrading-a-store) to use them with 0.2.2.
+Keep your store when upgrading from 0.2.2. You must [prepare sweeps again](release-0.2.3.md#upgrading-a-store) to use them with 0.2.3.
 
 The engine includes two executables. The optional [desktop preview](#desktop-preview) is a separate download on Windows and builds from source on macOS and Linux.
 
@@ -49,6 +49,24 @@ Each archive holds both executables and the guides. Check the exact archive name
 Then put the directory on your `PATH`, or call the executables by absolute path. On macOS, verify the public archive attestation below or the digest from your trusted private Actions run before clearing quarantine with `xattr -d com.apple.quarantine zword zword-mcp`.
 
 Earlier local beta archives (`zword-0.1.0-beta.N-<os>-x86_64.zip`, made by the `zword-release` packer) follow the [local beta archive instructions](quickstart.md#earlier-local-beta-archives).
+
+### Scoop on Windows
+
+[Scoop](https://scoop.sh/) has a `zword` package in its `main` bucket for Windows x86-64 and ARM64. It downloads the Windows archive of a release from the Zword release page, checks it against the SHA-256 recorded in the package, and puts `zword` and `zword-mcp` on your `PATH`.
+
+The community maintains this package, not the Zword project. It can lag behind the latest release: `scoop info zword` shows the version it installs. For a newer release, use the archive above.
+
+```powershell
+scoop install zword
+zword --version
+```
+
+```powershell
+scoop update zword       # update
+scoop uninstall zword    # remove; stores stay
+```
+
+The package suggests `extras/vcredist2022` for the Microsoft Visual C++ runtime the MSVC builds need. It does not include the desktop preview.
 
 ### Verifying a release candidate
 
@@ -112,9 +130,9 @@ and extraction commands work for both public and private builds.
 
 ## Desktop preview
 
-`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.2 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
+`zword-gui` is an optional egui client for static analysis. It starts `zword-mcp` locally or attaches to a session under your account. Use version 0.2.3 of both executables. The GUI has its own Cargo workspace and lock file under `gui/`, so building the engine alone skips the GUI dependencies.
 
-**Windows.** Download the separate desktop preview from the 0.2.2 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
+**Windows.** Download the separate desktop preview from the 0.2.3 release. Keep `zword-gui.exe` and its notices together. Place the matching `zword-mcp.exe` beside it or set the server's absolute path under **File → Settings**. Double-click `zword-gui.exe`. The Windows preview is unsigned and SmartScreen will warn you. If you trust the download, choose **More info** → **Run anyway**.
 
 **macOS and Linux.** Build from source with Rust 1.98 or newer. On macOS, install the Xcode command line tools (`xcode-select --install`). On Linux, install a C linker and check the [desktop libraries and file portal](../gui/DEVELOPMENT.md#build-and-run). From the source root, build both programs into the same directory so the GUI can find the server.
 
@@ -169,7 +187,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.2.2 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.3 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 
@@ -302,4 +320,4 @@ A newer build reads a store an earlier release wrote: its imports carry over, bu
 
 ## Uninstall
 
-Run `cargo uninstall zword` or delete the two engine executables. If you installed the desktop preview, remove `zword-gui` separately. Saved analysis and annotations remain in your stores. See [the agent quickstart](quickstart-agents.md#the-store) for what is in a store and [desktop folders](../gui/DEVELOPMENT.md#per-user-folders) for the GUI settings and workspace.
+Run `cargo uninstall zword`, run `scoop uninstall zword` for a Scoop install, or delete the two engine executables. If you installed the desktop preview, remove `zword-gui` separately. Saved analysis and annotations remain in your stores. See [the agent quickstart](quickstart-agents.md#the-store) for what is in a store and [desktop folders](../gui/DEVELOPMENT.md#per-user-folders) for the GUI settings and workspace.

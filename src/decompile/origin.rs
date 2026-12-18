@@ -7,6 +7,7 @@
 //! assumed or unknown, and says so.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
@@ -162,9 +163,20 @@ impl OriginTable {
             return b;
         }
         let key = (a.min(b), a.max(b));
-        if let Some(&id) = self.memo.get(&key) {
-            return id;
-        }
+        // One lookup finds the union or the place to remember it. The memo
+        // is set aside while the union is made: interning does not read it.
+        let aside = HashMap::with_hasher(self.memo.hasher().clone());
+        let mut memo = std::mem::replace(&mut self.memo, aside);
+        let id = match memo.entry(key) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(unknown) => *unknown.insert(self.merged(a, b)),
+        };
+        self.memo = memo;
+        id
+    }
+
+    /// The union of two different, nonempty sets.
+    fn merged(&mut self, a: OriginId, b: OriginId) -> OriginId {
         let mut truncated = self.truncated(a) || self.truncated(b);
         let (left, right) = (self.members(a), self.members(b));
         let mut merged = [0; MAX_ORIGIN_MEMBERS];
@@ -202,9 +214,7 @@ impl OriginTable {
             merged[len] = next;
             len += 1;
         }
-        let id = self.intern(&merged[..len], truncated);
-        self.memo.insert(key, id);
-        id
+        self.intern(&merged[..len], truncated)
     }
 
     /// A table holding only the sets marked in `keep`, with the new

@@ -26,10 +26,27 @@ pub struct FirmwareArgs {
     #[arg(long)]
     #[serde(default)]
     pub base: Option<String>,
-    /// aarch64 or arm to override the instruction guess; cortex-m with --base for raw flash.
+    /// aarch64 or arm to override the instruction guess; cortex-m with --base for raw
+    /// flash; m68k or m68020 with --base for a raw 68000-family image.
     #[arg(long)]
     #[serde(default)]
     pub arch: Option<String>,
+    /// m68k/m68020: an address of code (0x...); repeat for several.
+    #[arg(long)]
+    #[serde(default)]
+    pub entry: Vec<String>,
+    /// m68k/m68020: the image starts with the exception vector table (initial
+    /// stack pointer, reset PC and the vectors that follow).
+    #[arg(long)]
+    #[serde(default)]
+    pub vectors: bool,
+    /// m68k/m68020: the calling convention calls and returns are read
+    /// under: none (the default: a call may change anything, a function may
+    /// return in any register) or gcc (stack arguments, result in D0,
+    /// D2-D7 and A2-A6 preserved).
+    #[arg(long)]
+    #[serde(default)]
+    pub abi: Option<String>,
     /// Unwrapped AES IV followed by the key, hex. Keys are never searched for.
     #[arg(long)]
     #[serde(default)]
@@ -99,6 +116,9 @@ impl std::fmt::Debug for FirmwareArgs {
             .debug_struct("FirmwareArgs")
             .field("base", &self.base)
             .field("arch", &self.arch)
+            .field("entry", &self.entry)
+            .field("vectors", &self.vectors)
+            .field("abi", &self.abi)
             .field("iv_key", &self.iv_key.as_ref().map(|_| "[redacted]"))
             .field("child", &self.child)
             .field("symbol_kind", &self.symbol_kind)
@@ -174,7 +194,10 @@ fn parse_arch(text: &Option<String>) -> Result<Option<RawArch>> {
         Some("aarch64" | "arm64") => Some(RawArch::Aarch64),
         Some("arm" | "arm32" | "armv7") => Some(RawArch::Arm32),
         Some(other) => {
-            bail!("unknown architecture {other:?}; use aarch64, arm, or cortex-m (raw flash)")
+            bail!(
+                "unknown architecture {other:?}; use aarch64, arm, cortex-m (raw flash), m68k \
+                 or m68020"
+            )
         }
     })
 }
@@ -211,6 +234,56 @@ pub fn run_operation(
         };
         let base = parse_u64(&args.base, "base")?.context("--arch cortex-m needs --base")?;
         return raw_firmware::cortex_m(&raw_firmware::read_input(input)?, base, selection);
+    }
+    // A raw 68000-family image the user describes, or a Sega Mega Drive ROM
+    // (its header says what it is; --arch and --base are then optional).
+    let m68k = args.arch.as_deref().and_then(|name| match name {
+        crate::m68k::M68000_ARCHITECTURE => Some(crate::m68k::Cpu::M68000),
+        crate::m68k::M68020_ARCHITECTURE => Some(crate::m68k::Cpu::M68020),
+        _ => None,
+    });
+    let abi = match args.abi.as_deref() {
+        None => crate::m68k::Abi::None,
+        Some(name) => crate::m68k::Abi::for_name(name)
+            .with_context(|| format!("unknown --abi {name}: none or gcc"))?,
+    };
+    let whole = matches!(operation, Operation::Inspect | Operation::Select) && args.child.is_none();
+    if m68k.is_some() || (args.arch.is_none() && whole && raw_firmware::file_is_mega_drive(input)) {
+        let selection = match operation {
+            Operation::Inspect => None,
+            Operation::Select if args.child.is_none() => Some((
+                store,
+                input_id.context("select needs the input's binary ID")?,
+            )),
+            _ => bail!("--arch m68k is for inspect or select on a whole raw image"),
+        };
+        let bytes = raw_firmware::read_input(input)?;
+        let entries = args
+            .entry
+            .iter()
+            .map(|text| parse_u64(&Some(text.clone()), "entry").map(Option::unwrap_or_default))
+            .collect::<Result<Vec<_>>>()?;
+        let options = match m68k {
+            Some(cpu) => Some(raw_firmware::M68kOptions {
+                cpu,
+                base: match parse_u64(&args.base, "base")? {
+                    Some(base) => base,
+                    None if crate::m68k::is_mega_drive(&bytes) => 0,
+                    None => {
+                        bail!("--arch m68k needs --base (the address of the file's first byte)")
+                    }
+                },
+                entries: &entries,
+                vectors: args.vectors,
+            }),
+            None => None,
+        };
+        return raw_firmware::m68k(&bytes, options.as_ref(), abi, selection);
+    }
+    if args.abi.is_some() {
+        bail!(
+            "--abi is for a raw 68000-family image (--arch m68k or m68020) or a Sega Mega Drive ROM"
+        );
     }
     let options = inspect_options(args)?;
     match operation {

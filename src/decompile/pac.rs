@@ -107,20 +107,20 @@ fn register_var(function: &Function, root: &str) -> Option<VarId> {
         .map(|index| index as VarId)
 }
 
-fn is_x30(value: &IrValue) -> bool {
+pub(super) fn is_x30(value: &IrValue) -> bool {
     matches!(value, IrValue::Read { location }
         if matches!(location.as_ref(), Location::Register { slice }
             if slice.root == "x30" && slice.bits == 64 && slice.low_bit == 0))
 }
 
-fn is_sp(value: &IrValue) -> bool {
+pub(super) fn is_sp(value: &IrValue) -> bool {
     matches!(value, IrValue::Read { location }
         if matches!(location.as_ref(), Location::Register { slice }
             if slice.root == "sp" && slice.bits == 64 && slice.low_bit == 0))
 }
 
 /// None is unproved. Some(None) is the single-modifier operation.
-fn known_second_modifier(modifier: Option<&IrValue>) -> Option<Option<u64>> {
+pub(super) fn known_second_modifier(modifier: Option<&IrValue>) -> Option<Option<u64>> {
     match modifier {
         None => Some(None),
         Some(IrValue::Constant { value, bits: 64 }) => Some(Some(*value)),

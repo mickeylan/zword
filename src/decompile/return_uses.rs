@@ -36,6 +36,30 @@
 //! Only a function with at least one call site, no use at any of them and
 //! no other way in is answered: its result is unread.
 //!
+//! A call reads its argument registers, and XMM0 and XMM1 are the first two
+//! of both conventions (`h(f(x))` is `call f; call h` with XMM0 untouched
+//! between). A call reached while XMM0 or XMM1 may still hold what the
+//! function left there is therefore recorded with the answer
+//! ([`ReachedCalls`]) unless the callee is code of the image whose body
+//! writes the register, or returns, before reading it
+//! ([`CallerIndex::callee_may_read`]): a callee the walk cannot see into (a
+//! call through a pointer, a body that reads the register or that the walk
+//! cannot follow) may take it, and an import is listed for its prototype
+//! to say ([`float_reaches_a_taker`]). From semantic profile bit 91
+//! (`PassSet::FLOAT_RESULT_CALLS`) a function that writes a floating-point
+//! result register keeps its result when a caller reaches such a call: the
+//! result is not known to be unread. The x87 stack is empty at a call
+//! under both conventions, so ST0 passes nothing to a callee.
+//!
+//! RDX is an argument register as well (the third of System V AMD64):
+//! `write(1, f().ptr, f().len)` leaves the length in RDX from the call of
+//! `f` to the call of `write`. From semantic profile bit 92
+//! (`PassSet::PAIR_RESULT_CALLS`) the calls RDX reaches untouched are part
+//! of the answers ([`ReachedCalls::second`],
+//! `SecondResult::RdxReachesCalls`), and the pair-results layer asks what
+//! each reached callee does with its third argument instead of taking the
+//! call for an overwrite.
+//!
 //! Every `void` the layer prints is inferred and listed in the reply's
 //! `library_types` metadata with the call sites it rests on (source
 //! `callers`). A function the image's own name tables give a documented
@@ -46,8 +70,8 @@ use std::ops::Range;
 use std::sync::Mutex;
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-    OpKind, Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
+    Mnemonic, OpAccess, OpKind, Register,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +82,8 @@ use super::calls::{Callee, CalleeSource};
 use super::hir::{Function, RetLoc, Terminator};
 use super::pair_results::{SecondResult, SecondResultView};
 use crate::ir::FunctionIr;
+
+pub(super) mod call_pointers;
 
 /// Executable bytes one index reads.
 const MAX_CODE_BYTES: u64 = 256 << 20;
@@ -105,6 +131,263 @@ pub struct UnreadResult {
     /// return-types layer's own answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_on: Vec<u64>,
+    /// The result registers that reach a later call of some caller
+    /// untouched, where the callee may take them as arguments. Read only
+    /// from semantic profile bit 91 on ([`UnreadView`]); a source hands an
+    /// earlier profile the answer without it.
+    #[serde(default, skip_serializing_if = "ReachedCalls::is_empty")]
+    pub reached_calls: ReachedCalls,
+}
+
+/// The result registers of a function that, after some call of it, reach a
+/// later call (or, for a caller that hands the result on, a later call of
+/// that caller's callers) before anything writes them. A call reads its
+/// argument registers, so such a register is not known to be unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachedCalls {
+    /// XMM0 or XMM1, the first two floating-point argument registers of
+    /// the System V AMD64 and Microsoft x64 conventions, reach a call
+    /// nothing is known of: a call through a register or a computed
+    /// address, or more callees than `float_callees` lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub float: bool,
+    /// They reach a call of code of the image whose body reads the
+    /// register before writing it: a reader, whatever else is reached.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub float_read: bool,
+    /// The callees XMM0 or XMM1 reach that a prototype can speak for (at
+    /// most [`MAX_FLOAT_CALLEES`], sorted): imports, and code of the image
+    /// the walk cannot follow to an answer. What each does with the
+    /// register is [`takes_float`]'s to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_callees: Vec<ReachedCallee>,
+    /// RDX, the third integer argument register of the System V AMD64
+    /// convention, reaches a call (semantic profile bit 92). What the
+    /// callees do with it is in the second-register answer
+    /// (`SecondResult::RdxReachesCalls`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub second: bool,
+}
+
+/// A callee that a result register reaches untouched: code of the image
+/// or an import stub in it (`callee`), or an import called through the
+/// slot `call [rip + slot]` loads its address from (`slot`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReachedCallee {
+    pub callee: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slot: bool,
+    /// AL is zero at the call on every path the walk took to it (`xor
+    /// eax, eax`, `mov eax, 0`): the count of vector registers a variadic
+    /// call passes, under System V AMD64.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub al_zero: bool,
+}
+
+/// Callees listed in [`ReachedCalls::float_callees`].
+pub const MAX_FLOAT_CALLEES: usize = 64;
+
+impl ReachedCalls {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What a profile with `view` reads of it.
+    pub(crate) fn visible(&self, view: UnreadView) -> Self {
+        let mut visible = Self::default();
+        if view.float_calls {
+            visible.float = self.float;
+            visible.float_read = self.float_read;
+            visible.float_callees = self.float_callees.clone();
+        }
+        visible.second = self.second && view.second_calls;
+        visible
+    }
+
+    /// Adds what one walk after a call site found.
+    fn add(&mut self, outcome: &Outcome) {
+        self.float |= outcome.float_reaches_call;
+        self.float_read |= outcome.float_read;
+        self.second |= outcome.second_reaches_call;
+        self.add_callees(outcome.float_callees.as_slice());
+    }
+
+    /// Adds what the callers of a caller that hands the result on reach.
+    fn merge(&mut self, above: &Self) {
+        self.float |= above.float;
+        self.float_read |= above.float_read;
+        self.second |= above.second;
+        self.add_callees(&above.float_callees);
+    }
+
+    fn add_callees(&mut self, callees: &[ReachedCallee]) {
+        for callee in callees {
+            if self.float_callees.contains(callee) {
+                continue;
+            }
+            if self.float_callees.len() < MAX_FLOAT_CALLEES {
+                self.float_callees.push(*callee);
+            } else {
+                self.float = true;
+            }
+        }
+    }
+
+    /// The answer's form.
+    fn finish(mut self) -> Self {
+        self.float_callees.sort_unstable();
+        self
+    }
+}
+
+/// What a listed callee does with a floating-point argument register that
+/// reaches it untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TakesFloat {
+    /// Its prototype has integer-class parameters only and is not
+    /// variadic, or it is variadic and AL at the call is zero.
+    No,
+    /// Nothing declares it, or its prototype has a parameter this pass
+    /// cannot place.
+    Unknown,
+    /// Its prototype has a floating-point parameter, or it is variadic
+    /// (or declared without a prototype) and AL at the call is not known
+    /// to be zero.
+    Yes,
+}
+
+pub(crate) fn takes_float(callees: &dyn CalleeSource, reached: &ReachedCallee) -> TakesFloat {
+    let callee = if reached.slot {
+        Callee::Slot(reached.callee)
+    } else {
+        Callee::Address(reached.callee)
+    };
+    let Some(prototype) = callees.prototype(&callee) else {
+        return TakesFloat::Unknown;
+    };
+    let Some(row) = super::protos::by_row_id(super::protos::RowId(prototype.row)) else {
+        return TakesFloat::Unknown;
+    };
+    if row.is_unprototyped() || row.is_variadic() || prototype.variadic {
+        return if reached.al_zero {
+            TakesFloat::No
+        } else {
+            TakesFloat::Yes
+        };
+    }
+    let kinds = row.param_kinds(super::abi::DataModel::Lp64);
+    if kinds
+        .iter()
+        .any(|kind| matches!(kind, super::abi::ParamKind::Float { .. }))
+    {
+        TakesFloat::Yes
+    } else if kinds
+        .iter()
+        .all(|kind| matches!(kind, super::abi::ParamKind::Integer { .. }))
+    {
+        TakesFloat::No
+    } else {
+        TakesFloat::Unknown
+    }
+}
+
+/// Whether a call that a caller reaches with XMM0 or XMM1 untouched may
+/// take the register as an argument: `reached` (as the profile sees it,
+/// [`ReachedCalls::visible`]) says so itself, or lists a callee that is
+/// not known to take none ([`takes_float`]).
+pub(crate) fn float_reaches_a_taker(callees: &dyn CalleeSource, reached: &ReachedCalls) -> bool {
+    reached.float
+        || reached.float_read
+        || reached
+            .float_callees
+            .iter()
+            .any(|reached| takes_float(callees, reached) != TakesFloat::No)
+}
+
+/// Whether a call that a caller reaches with XMM0 or XMM1 untouched is
+/// known to take a floating-point argument there: code of the image whose
+/// body reads the register first, or a listed callee whose prototype says
+/// so ([`TakesFloat::Yes`]). A call through a register, an undeclared
+/// import and code the walk cannot follow are not.
+pub(crate) fn float_reaches_a_reader(callees: &dyn CalleeSource, reached: &ReachedCalls) -> bool {
+    reached.float_read
+        || reached
+            .float_callees
+            .iter()
+            .any(|reached| takes_float(callees, reached) == TakesFloat::Yes)
+}
+
+/// Which parts of an [`UnreadResult`] a profile reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnreadView {
+    /// [`ReachedCalls::float`] and [`ReachedCalls::float_callees`]
+    /// (semantic profile bit 91).
+    pub float_calls: bool,
+    /// [`ReachedCalls::second`] (semantic profile bit 92).
+    pub second_calls: bool,
+}
+
+impl UnreadView {
+    /// The view without the calls a floating-point register reaches: the
+    /// question a profile asks first, which costs no walk of a callee.
+    pub(crate) const fn without_float_calls(self) -> Self {
+        Self {
+            float_calls: false,
+            ..self
+        }
+    }
+}
+
+/// What a callee source answers for `unread_result` and
+/// `unread_result_handed_on` under `view`: `answer` without the parts the
+/// view does not read, so a profile before their bits reads, and records,
+/// what it read before they existed.
+pub(crate) fn visible_unread_result(
+    answer: Option<std::sync::Arc<UnreadResult>>,
+    view: UnreadView,
+) -> Option<std::sync::Arc<UnreadResult>> {
+    let answer = answer?;
+    let reached_calls = answer.reached_calls.visible(view);
+    if reached_calls == answer.reached_calls {
+        return Some(answer);
+    }
+    Some(std::sync::Arc::new(UnreadResult {
+        reached_calls,
+        ..UnreadResult::clone(&answer)
+    }))
+}
+
+/// `CalleeSource::unread_result` as a profile with `view` reads it. A
+/// profile that reads no more than the answer always held asks the
+/// question it always asked.
+pub(crate) fn unread_result_for(
+    callees: &dyn CalleeSource,
+    entry: u64,
+    view: UnreadView,
+) -> Option<std::sync::Arc<UnreadResult>> {
+    // A source that holds a fuller answer (a replayed log of a run that
+    // asked more of the same entry) gives the parts asked for.
+    let answer = if view == UnreadView::default() {
+        callees.unread_result(entry)
+    } else {
+        callees.unread_result_viewed(entry, view)
+    };
+    visible_unread_result(answer, view)
+}
+
+/// `CalleeSource::unread_result_handed_on` as a profile with `view` reads
+/// it (see [`unread_result_for`]).
+pub(crate) fn unread_result_handed_on_for(
+    callees: &dyn CalleeSource,
+    entry: u64,
+    view: UnreadView,
+) -> Option<std::sync::Arc<UnreadResult>> {
+    let answer = if view == UnreadView::default() {
+        callees.unread_result_handed_on(entry)
+    } else {
+        callees.unread_result_handed_on_viewed(entry, view)
+    };
+    visible_unread_result(answer, view)
 }
 
 impl UnreadResult {
@@ -138,10 +421,15 @@ pub struct CallerIndex {
     /// `(target, jump address)` of every direct jump, sorted.
     jumps: Sites,
     /// The rows of `jumps` that are `jmp rel32` (opcode 0xe9): the jumps
-    /// the call order takes as tail calls.
-    tail_jumps: Sites,
+    /// the call order takes as tail calls. One bit for each row of `jumps`,
+    /// set for those rows: a list of their own would hold them again.
+    tail_jumps: Vec<u64>,
     /// Addresses some instruction or datum may take, sorted.
     taken: Vec<u64>,
+    /// What the body of a callee of the image does with the registers of
+    /// a live set (`callee_reads`), by `(entry, live set)`: at most
+    /// [`MAX_KNOWN_READERS`] answers.
+    readers: Mutex<HashMap<(u64, u8), Reader>>,
     /// The Cortex-M exception handlers of a linked ARM32 ELF whose core
     /// runs Thumb only, when the image is one (`Arm32Handlers`).
     arm32: Option<Arm32Handlers>,
@@ -543,6 +831,34 @@ impl Sites {
             Self::Wide(rows) => Rows::Wide(targeted(rows, entry)),
         }
     }
+
+    /// The index of the first row from `from` on whose target is `target` or
+    /// above, for a caller that asks in ascending order: the cost grows
+    /// with the rows passed over, not with all of them.
+    fn seek(&self, from: usize, target: u64) -> usize {
+        fn gallop<T>(rows: &[T], below: impl Fn(&T) -> bool) -> usize {
+            let (mut low, mut step) = (0, 1);
+            while rows.get(low + step - 1).is_some_and(&below) {
+                low += step;
+                step *= 2;
+            }
+            low + rows[low..rows.len().min(low + step)].partition_point(below)
+        }
+        match self {
+            Self::Narrow { base, rows } => {
+                let target = target.saturating_sub(*base);
+                from + gallop(&rows[from..], |row| u64::from(row.0) < target)
+            }
+            Self::Wide(rows) => from + gallop(&rows[from..], |row| row.0 < target),
+        }
+    }
+
+    fn slice(&self, rows: Range<usize>) -> Rows<'_> {
+        match self {
+            Self::Narrow { base, rows: all } => Rows::Narrow(*base, &all[rows]),
+            Self::Wide(all) => Rows::Wide(&all[rows]),
+        }
+    }
 }
 
 /// Some rows of [`Sites`].
@@ -562,6 +878,20 @@ impl<'a> Rows<'a> {
 
     fn is_empty(self) -> bool {
         self.len() == 0
+    }
+
+    /// `f` of the `(target, address)` of each row, in order.
+    fn each(self, mut f: impl FnMut(u64, u64)) {
+        match self {
+            Self::Narrow(base, rows) => {
+                for &(target, address) in rows {
+                    f(base + u64::from(target), base + u64::from(address));
+                }
+            }
+            Self::Wide(rows) => rows
+                .iter()
+                .for_each(|&(target, address)| f(target, address)),
+        }
     }
 
     /// `(target, address)` of each row, in order.
@@ -1207,8 +1537,18 @@ impl CallerIndex {
     pub fn call_order(&self, entries: &[u64]) -> CallOrder {
         CallOrder::from_sites(
             entries,
-            call_sites(self.calls.all().iter()).chain(self.tail_jumps.all().iter()),
+            call_sites(self.calls.all().iter()).chain(self.tail_jump_rows()),
         )
+    }
+
+    /// `(target, jump address)` of the `jmp rel32` rows of `jumps`, sorted.
+    fn tail_jump_rows(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.jumps
+            .all()
+            .iter()
+            .enumerate()
+            .filter(|&(row, _)| self.tail_jumps[row / 64] >> (row % 64) & 1 == 1)
+            .map(|(_, site)| site)
     }
 
     /// Whether some direct call or jump of the image's bytes may reach
@@ -1221,6 +1561,19 @@ impl CallerIndex {
     /// the call sites and the jumps to the entry when it is, `None` when it
     /// may be read or the evidence does not say.
     pub fn unread_result(&self, entry: u64) -> Option<UnreadResult> {
+        self.unread_result_with(entry, true)
+    }
+
+    /// As [`unread_result`](Self::unread_result) without the calls a
+    /// floating-point register reaches (`ReachedCalls::float`,
+    /// `float_read` and `float_callees` stay empty): the walk every
+    /// profile asks for, which follows no callee for them. The rest of the
+    /// answer is the same.
+    pub fn unread_result_without_float_calls(&self, entry: u64) -> Option<UnreadResult> {
+        self.unread_result_with(entry, false)
+    }
+
+    fn unread_result_with(&self, entry: u64, floats: bool) -> Option<UnreadResult> {
         if let Some(arm32) = &self.arm32 {
             let at = arm32
                 .handlers
@@ -1232,6 +1585,7 @@ impl CallerIndex {
                 float_handed_on: false,
                 vector: Some(arm32.handlers[at].1),
                 handed_on: Vec::new(),
+                reached_calls: ReachedCalls::default(),
             });
         }
         if self.taken.binary_search(&entry).is_ok() {
@@ -1247,8 +1601,11 @@ impl CallerIndex {
         }
         let mut calls = Vec::with_capacity(sites.len());
         let mut float_handed_on = false;
+        let mut reached_calls = ReachedCalls::default();
         for (_, next) in sites.iter() {
-            float_handed_on |= self.after_call(next)?.float_handed_on;
+            let outcome = self.after_call_with(next, floats)?;
+            float_handed_on |= outcome.float_handed_on;
+            reached_calls.add(&outcome);
             calls.push(next - 5);
         }
         calls.sort_unstable();
@@ -1262,6 +1619,7 @@ impl CallerIndex {
             float_handed_on,
             vector: None,
             handed_on: Vec::new(),
+            reached_calls: reached_calls.finish(),
         })
     }
 
@@ -1274,10 +1632,23 @@ impl CallerIndex {
     /// return outside that function, the result counts as read.
     pub fn unread_result_handed_on(&self, entry: u64) -> Option<UnreadResult> {
         let mut asking = Vec::new();
-        self.unread_handed_on(entry, &mut asking)
+        self.unread_handed_on(entry, &mut asking, true)
     }
 
-    fn unread_handed_on(&self, entry: u64, asking: &mut Vec<u64>) -> Option<UnreadResult> {
+    /// As [`unread_result_handed_on`](Self::unread_result_handed_on)
+    /// without the calls a floating-point register reaches (see
+    /// [`unread_result_without_float_calls`](Self::unread_result_without_float_calls)).
+    pub fn unread_result_handed_on_without_float_calls(&self, entry: u64) -> Option<UnreadResult> {
+        let mut asking = Vec::new();
+        self.unread_handed_on(entry, &mut asking, false)
+    }
+
+    fn unread_handed_on(
+        &self,
+        entry: u64,
+        asking: &mut Vec<u64>,
+        floats: bool,
+    ) -> Option<UnreadResult> {
         if asking.len() > MAX_HANDED_ON_DEPTH || asking.contains(&entry) {
             return None;
         }
@@ -1295,13 +1666,16 @@ impl CallerIndex {
         let mut calls = Vec::with_capacity(sites.len());
         let mut handed_on = Vec::new();
         let mut float_handed_on = false;
+        let mut reached_calls = ReachedCalls::default();
         for (_, next) in sites.iter() {
             let call = next - 5;
             let mut factory = InstructionInfoFactory::new();
             let mut callees = HashMap::new();
             let mut returns = Vec::new();
-            let outcome = self.walk_handing_on(next, &mut factory, &mut callees, &mut returns)?;
+            let outcome =
+                self.walk_handing_on(next, floats, &mut factory, &mut callees, &mut returns)?;
             float_handed_on |= outcome.float_handed_on;
+            reached_calls.add(&outcome);
             if !returns.is_empty() {
                 let caller = self.function_of(call)?;
                 if returns
@@ -1311,10 +1685,13 @@ impl CallerIndex {
                     return None;
                 }
                 asking.push(entry);
-                let above = self.unread_handed_on(caller, asking);
+                let above = self.unread_handed_on(caller, asking, floats);
                 asking.pop();
                 let above = above?;
                 float_handed_on |= above.float_handed_on;
+                // What the caller returns reaches what its own callers
+                // call next.
+                reached_calls.merge(&above.reached_calls);
                 handed_on.push(caller);
             }
             calls.push(call);
@@ -1332,6 +1709,7 @@ impl CallerIndex {
             float_handed_on,
             handed_on,
             vector: None,
+            reached_calls: reached_calls.finish(),
         })
     }
 
@@ -1345,6 +1723,50 @@ impl CallerIndex {
     /// [`SecondResult::Forwarded`] for known callers that can return it
     /// untouched (visible only under the call-boundaries layer).
     pub fn second_result(&self, entry: u64) -> Option<SecondResult> {
+        self.second_result_and_calls(entry).0
+    }
+
+    /// [`second_result`](Self::second_result), with the calls RDX reaches
+    /// as the function left it (semantic profile bit 92): where a caller
+    /// gets to a call before anything writes RDX, and no caller reads it,
+    /// the answer is [`SecondResult::RdxReachesCalls`] around the answer
+    /// above, which took each such call for an overwrite. A reached callee
+    /// of the image's own code comes with what its body does with RDX
+    /// ([`callee_reads_rdx`](Self::callee_reads_rdx)).
+    pub fn second_result_with_calls(&self, entry: u64) -> Option<SecondResult> {
+        let (answer, mut reached, mut unresolved) = self.second_result_and_calls(entry);
+        if matches!(answer, Some(SecondResult::Read { .. })) || (reached.is_empty() && !unresolved)
+        {
+            return answer;
+        }
+        reached.sort_unstable_by_key(|reached| (reached.call, reached.callee, reached.slot));
+        reached.dedup_by_key(|reached| (reached.call, reached.callee, reached.slot));
+        if reached.len() > super::pair_results::MAX_REACHED_CALLS {
+            reached.truncate(super::pair_results::MAX_REACHED_CALLS);
+            unresolved = true;
+        }
+        Some(SecondResult::RdxReachesCalls {
+            reached,
+            unresolved,
+            otherwise: answer.map(Box::new),
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn second_result_and_calls(
+        &self,
+        entry: u64,
+    ) -> (
+        Option<SecondResult>,
+        Vec<super::pair_results::ReachedCall>,
+        bool,
+    ) {
+        let mut reached = Reached::default();
+        let answer = self.second_result_reaching(entry, &mut reached);
+        (answer, reached.calls, reached.unresolved)
+    }
+
+    fn second_result_reaching(&self, entry: u64, reached: &mut Reached) -> Option<SecondResult> {
         let sites = self.calls.targeting(entry);
         if sites.is_empty() || sites.len() > MAX_CALL_SITES {
             return None;
@@ -1354,7 +1776,7 @@ impl CallerIndex {
         let mut overwritten = true;
         let mut forwarded = Vec::new();
         for (_, next) in sites.iter() {
-            match self.rdx_after_call(next, &mut factory, &mut callees, &mut forwarded) {
+            match self.rdx_after_call(next, &mut factory, &mut callees, &mut forwarded, reached) {
                 RdxUse::Read => return Some(SecondResult::Read { call: next - 5 }),
                 RdxUse::Overwritten => {}
                 RdxUse::Unknown => overwritten = false,
@@ -1396,6 +1818,7 @@ impl CallerIndex {
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, bool>,
         forwarded: &mut Vec<u64>,
+        reached: &mut Reached,
     ) -> RdxUse {
         let mut unknown = false;
         let mut seen: HashSet<u64> = HashSet::new();
@@ -1433,6 +1856,7 @@ impl CallerIndex {
                     RdxAccess::Write => break,
                     RdxAccess::None => {}
                 }
+                let was_straight = straight;
                 if instruction.flow_control() != FlowControl::Next {
                     straight = false;
                 }
@@ -1455,6 +1879,9 @@ impl CallerIndex {
                     FlowControl::Exception => break,
                     FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
                     FlowControl::Call | FlowControl::IndirectCall => {
+                        // RDX is the callee's third argument register: the
+                        // call is reached with what the function left there.
+                        self.rdx_reaches(&instruction, next - 5, was_straight, reached);
                         // The convention lets every callee overwrite RDX. A
                         // callee of the image's own code that may leave it
                         // as it found it keeps the value live past the call.
@@ -1495,6 +1922,146 @@ impl CallerIndex {
         } else {
             RdxUse::Overwritten
         }
+    }
+
+    /// Records the call `instruction`, which the code after the call at
+    /// `site` reaches while RDX is as the function called at `site` left
+    /// it.
+    fn rdx_reaches(
+        &self,
+        instruction: &Instruction,
+        site: u64,
+        straight: bool,
+        reached: &mut Reached,
+    ) {
+        use super::pair_results::ReachedCall;
+        let (callee, slot) = match near_target(instruction) {
+            Some(target) => (target, false),
+            // `call [rip + slot]`: an import slot, or a pointer the image
+            // keeps.
+            None if instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RIP
+                && instruction.memory_index() == Register::None =>
+            {
+                (instruction.ip_rel_memory_address(), true)
+            }
+            None => {
+                reached.unresolved = true;
+                return;
+            }
+        };
+        if reached
+            .calls
+            .iter()
+            .any(|known| known.call == site && known.callee == callee && known.slot == slot)
+        {
+            // A straight path to it was seen first, or it does not matter.
+            return;
+        }
+        if reached.calls.len() >= MAX_REACHED {
+            reached.unresolved = true;
+            return;
+        }
+        let reads = if !slot && self.code.contains(callee) {
+            let mut factory = InstructionInfoFactory::new();
+            self.callee_reads_rdx(callee, 0, &mut factory, &mut reached.reads)
+        } else {
+            None
+        };
+        reached.calls.push(ReachedCall {
+            call: site,
+            callee,
+            slot,
+            straight,
+            reads,
+        });
+    }
+
+    /// Whether the code at `start`, called, reads RDX as it found it:
+    /// `Some(false)` when every path writes RDX, returns or traps before
+    /// any instruction reads it, `Some(true)` when a path reads it first,
+    /// `None` when the walk cannot tell (a path it cannot follow, a jump
+    /// through an import slot or a call it cannot see into reached with
+    /// RDX untouched, a `push rdx`, more than [`MAX_STEPS`] instructions,
+    /// more than [`MAX_CALL_DEPTH`] levels of calls).
+    fn callee_reads_rdx(
+        &self,
+        start: u64,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+        known: &mut HashMap<u64, Option<bool>>,
+    ) -> Option<bool> {
+        if let Some(&answer) = known.get(&start) {
+            return answer;
+        }
+        // A cycle of calls back to here is not followed.
+        known.insert(start, None);
+        let answer = self.callee_reads_rdx_walk(start, depth, factory, known);
+        known.insert(start, answer);
+        answer
+    }
+
+    fn callee_reads_rdx_walk(
+        &self,
+        start: u64,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+        known: &mut HashMap<u64, Option<bool>>,
+    ) -> Option<bool> {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut work = vec![start];
+        let mut steps = 0usize;
+        let mut keeps = HashMap::new();
+        while let Some(mut address) = work.pop() {
+            loop {
+                if !seen.insert(address) {
+                    break;
+                }
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return None;
+                }
+                let instruction = self.decode_at(address)?;
+                match rdx_access(factory, &instruction) {
+                    // A push may only align the stack or save the register.
+                    RdxAccess::Read if instruction.mnemonic() == Mnemonic::Push => return None,
+                    RdxAccess::Read => return Some(true),
+                    RdxAccess::Unknown => return None,
+                    RdxAccess::Write => break,
+                    RdxAccess::None => {}
+                }
+                match instruction.flow_control() {
+                    FlowControl::Next => address = instruction.next_ip(),
+                    FlowControl::ConditionalBranch => {
+                        work.push(near_target(&instruction)?);
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::UnconditionalBranch => address = near_target(&instruction)?,
+                    FlowControl::Exception | FlowControl::Return => break,
+                    FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        // The nested callee is handed RDX as it is.
+                        let target = near_target(&instruction)
+                            .filter(|target| self.code.contains(*target))?;
+                        if depth + 1 >= MAX_CALL_DEPTH {
+                            return None;
+                        }
+                        match self.callee_reads_rdx(target, depth + 1, factory, known) {
+                            Some(false) => {}
+                            answer => return answer,
+                        }
+                        if !self.callee_keeps_rdx(target, depth + 1, factory, &mut keeps) {
+                            break;
+                        }
+                        address = instruction.next_ip();
+                    }
+                    FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::XbeginXabortXend => return None,
+                }
+            }
+        }
+        Some(false)
     }
 
     /// Whether some path of the code at `start`, called, returns with RDX
@@ -1588,6 +2155,265 @@ impl CallerIndex {
         false
     }
 
+    /// What the callee of the call `instruction` may do with the registers
+    /// of `live` (XMM0, XMM1), which reach it as a function left them.
+    /// `al`: what is known of AL at the call ([`AL_ZERO`], [`AL_ONE`]).
+    fn float_taker(
+        &self,
+        instruction: &Instruction,
+        live: u8,
+        al: u8,
+        factory: &mut InstructionInfoFactory,
+    ) -> Taker {
+        let al_zero = al & AL_ZERO != 0;
+        match near_target(instruction) {
+            Some(target) if self.code.contains(target) => {
+                let listed = Taker::Listed(ReachedCallee {
+                    callee: target,
+                    slot: false,
+                    al_zero,
+                });
+                if self.import_stub(target) {
+                    return listed;
+                }
+                // AL at the call goes with the registers: a variadic
+                // callee saves them only when AL is not zero, and is
+                // passed XMM0 alone when AL is one.
+                let handed = live | al;
+                match self.callee_reads(target, handed, factory) {
+                    Reader::No => Taker::No,
+                    Reader::Reads => Taker::Reads,
+                    // Its prototype, if the image has one, may say.
+                    Reader::Unknown => listed,
+                }
+            }
+            // `call [rip + slot]`: an import, or a pointer the image keeps.
+            None if instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RIP
+                && instruction.memory_index() == Register::None =>
+            {
+                Taker::Listed(ReachedCallee {
+                    callee: instruction.ip_rel_memory_address(),
+                    slot: true,
+                    al_zero,
+                })
+            }
+            _ => Taker::May,
+        }
+    }
+
+    /// Whether the code at `address` is an import stub: a jump through a
+    /// RIP-relative slot, after an `endbr64` if there is one.
+    fn import_stub(&self, address: u64) -> bool {
+        let Some(mut instruction) = self.decode_at(address) else {
+            return false;
+        };
+        if instruction.mnemonic() == Mnemonic::Endbr64 {
+            match self.decode_at(instruction.next_ip()) {
+                Some(next) => instruction = next,
+                None => return false,
+            }
+        }
+        instruction.flow_control() == FlowControl::IndirectBranch
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_base() == Register::RIP
+    }
+
+    /// What the code at `start`, called, does with the registers of `live`
+    /// as it found them: [`Reader::Reads`] when an instruction on some
+    /// path reads one before anything writes it; [`Reader::No`] when every
+    /// path writes each of them, returns or traps first; and
+    /// [`Reader::Unknown`] when no read was seen and some path could not
+    /// be followed: a jump or call out of the image's code or through a
+    /// pointer reached with one still live, more than [`MAX_STEPS`]
+    /// instructions, more than [`MAX_CALL_DEPTH`] levels of calls.
+    fn callee_reads(&self, start: u64, live: u8, factory: &mut InstructionInfoFactory) -> Reader {
+        let known = self
+            .readers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(start, live))
+            .copied();
+        if let Some(known) = known {
+            return known;
+        }
+        let reads = self.callee_reads_walk(start, live, 0, factory);
+        let mut readers = self
+            .readers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if readers.len() < MAX_KNOWN_READERS {
+            readers.insert((start, live), reads);
+        }
+        reads
+    }
+
+    fn callee_reads_walk(
+        &self,
+        start: u64,
+        live: u8,
+        depth: usize,
+        factory: &mut InstructionInfoFactory,
+    ) -> Reader {
+        let mut seen: HashSet<(u64, u8)> = HashSet::new();
+        let mut work = vec![(start, live)];
+        let mut steps = 0usize;
+        // Some path could not be followed. The others are still walked: a
+        // read on one of them is an answer.
+        let mut unknown = false;
+        while let Some((mut address, mut live)) = work.pop() {
+            // The instruction before this one was `test al, al` with AL
+            // known ([`AL_ZERO`] or [`AL_ONE`], else 0): the branch on it
+            // goes one way.
+            let mut al_tested = 0u8;
+            // The instruction before this one was `push rax` with AL known
+            // so: a `pop rax` now puts the same value back.
+            let mut al_pushed = 0u8;
+            // The instructions since that branch, taken with AL one, were
+            // the saves of vector registers it guards.
+            let mut saving = false;
+            loop {
+                if !seen.insert((address, live)) {
+                    break;
+                }
+                steps += 1;
+                if steps > MAX_STEPS {
+                    return Reader::Unknown;
+                }
+                let Some(instruction) = self.decode_at(address) else {
+                    unknown = true;
+                    break;
+                };
+                let tested = std::mem::replace(
+                    &mut al_tested,
+                    if instruction.mnemonic() == Mnemonic::Test
+                        && instruction.op0_kind() == OpKind::Register
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op0_register() == Register::AL
+                        && instruction.op1_register() == Register::AL
+                    {
+                        live & AL_KNOWN
+                    } else {
+                        0
+                    },
+                );
+                let pushed = std::mem::replace(
+                    &mut al_pushed,
+                    if instruction.mnemonic() == Mnemonic::Push
+                        && instruction.op0_kind() == OpKind::Register
+                        && instruction.op0_register() == Register::RAX
+                    {
+                        live & AL_KNOWN
+                    } else {
+                        0
+                    },
+                );
+                // A variadic function entered with AL one was passed XMM0
+                // alone: its saves of XMM1 and up, which follow the test
+                // of AL one after another, store registers that are no
+                // arguments. They read nothing the caller handed over.
+                if saving {
+                    if saves_unpassed_vector(&instruction) {
+                        address = instruction.next_ip();
+                        continue;
+                    }
+                    saving = saves_vector(&instruction);
+                }
+                live = match step(factory, &instruction, live) {
+                    Some(live) => live,
+                    // `syscall` and `int` count as a use of RAX, not as a
+                    // read of these registers.
+                    None if matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Syscall | Mnemonic::Sysenter | Mnemonic::Int | Mnemonic::Into
+                    ) =>
+                    {
+                        unknown = true;
+                        break;
+                    }
+                    None => return Reader::Reads,
+                };
+                if live & LIVE_ALL == 0 {
+                    break;
+                }
+                live = al_after(&instruction, live);
+                // `push rax; pop rax` (the stack probe at the entry of a
+                // function that does not return) leaves RAX as it was.
+                if pushed != 0
+                    && instruction.mnemonic() == Mnemonic::Pop
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::RAX
+                {
+                    live |= pushed;
+                }
+                match instruction.flow_control() {
+                    FlowControl::Next => address = instruction.next_ip(),
+                    FlowControl::ConditionalBranch => {
+                        let Some(target) = near_target(&instruction) else {
+                            unknown = true;
+                            break;
+                        };
+                        // `test al, al; je` around the register saves of a
+                        // variadic function, entered with AL zero.
+                        match instruction.condition_code() {
+                            ConditionCode::e if tested == AL_ZERO => address = target,
+                            ConditionCode::ne if tested == AL_ZERO => {
+                                address = instruction.next_ip()
+                            }
+                            ConditionCode::e if tested == AL_ONE => {
+                                saving = true;
+                                address = instruction.next_ip();
+                            }
+                            ConditionCode::ne if tested == AL_ONE => {
+                                saving = true;
+                                address = target;
+                            }
+                            _ => {
+                                work.push((target, live));
+                                address = instruction.next_ip();
+                            }
+                        }
+                    }
+                    FlowControl::UnconditionalBranch => match near_target(&instruction) {
+                        Some(target) => address = target,
+                        None => {
+                            unknown = true;
+                            break;
+                        }
+                    },
+                    FlowControl::Exception | FlowControl::Return => break,
+                    FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        // The nested callee is handed the registers as they
+                        // are; after it they hold what it left.
+                        let nested =
+                            near_target(&instruction).filter(|target| self.code.contains(*target));
+                        match nested {
+                            Some(target)
+                                if depth + 1 < MAX_CALL_DEPTH && !self.import_stub(target) =>
+                            {
+                                match self.callee_reads_walk(target, live, depth + 1, factory) {
+                                    Reader::Reads => return Reader::Reads,
+                                    Reader::Unknown => unknown = true,
+                                    Reader::No => {}
+                                }
+                            }
+                            _ => unknown = true,
+                        }
+                        break;
+                    }
+                    FlowControl::IndirectBranch
+                    | FlowControl::Interrupt
+                    | FlowControl::XbeginXabortXend => {
+                        unknown = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if unknown { Reader::Unknown } else { Reader::No }
+    }
+
     /// The instruction at `address`, when its bytes decode.
     fn decode_at(&self, address: u64) -> Option<Instruction> {
         let (bytes, length) = self.code.window(address)?;
@@ -1601,12 +2427,19 @@ impl CallerIndex {
     /// read one, the walk's outcome otherwise. Whatever the walk cannot
     /// follow is a read.
     pub fn after_call(&self, next: u64) -> Option<Outcome> {
+        self.after_call_with(next, true)
+    }
+
+    /// As `after_call`; without `floats` the walk records nothing of the
+    /// calls XMM0 and XMM1 reach and follows no callee for them.
+    fn after_call_with(&self, next: u64, floats: bool) -> Option<Outcome> {
         let mut factory = InstructionInfoFactory::new();
         let mut callees = HashMap::new();
         self.walk(
             next,
             LIVE_ALL,
             Mode::Caller,
+            floats,
             0,
             &mut factory,
             &mut callees,
@@ -1619,6 +2452,7 @@ impl CallerIndex {
     fn walk_handing_on(
         &self,
         next: u64,
+        floats: bool,
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, Option<bool>>,
         returns: &mut Vec<u64>,
@@ -1627,6 +2461,7 @@ impl CallerIndex {
             next,
             LIVE_ALL,
             Mode::Caller,
+            floats,
             0,
             factory,
             callees,
@@ -1635,6 +2470,12 @@ impl CallerIndex {
     }
 
     /// Follow every path from `start` with `live` result registers.
+    ///
+    /// With `floats`, a caller's walk records the calls XMM0 and XMM1
+    /// reach untouched and AL at them, and follows the callees for what
+    /// they do with the registers; without, it does neither, and the rest
+    /// of its answer is the same unless the walk with them ran out of
+    /// steps.
     ///
     /// In `Mode::Caller` a return with RAX live hands the result on: a
     /// read. In `Mode::Callee` (the body of a function the walk calls, with
@@ -1648,6 +2489,7 @@ impl CallerIndex {
         start: u64,
         live: u8,
         mode: Mode,
+        floats: bool,
         depth: usize,
         factory: &mut InstructionInfoFactory,
         callees: &mut HashMap<u64, Option<bool>>,
@@ -1659,7 +2501,7 @@ impl CallerIndex {
         let mut steps = 0usize;
         while let Some((mut address, mut live)) = work.pop() {
             loop {
-                if live == 0 || !seen.insert((address, live)) {
+                if live & LIVE_ALL == 0 || !seen.insert((address, live)) {
                     break;
                 }
                 steps += 1;
@@ -1681,6 +2523,9 @@ impl CallerIndex {
                     return None;
                 }
                 live = step(factory, &instruction, live)?;
+                if floats && mode == Mode::Caller && live & (XMM0 | XMM1) != 0 {
+                    live = al_after(&instruction, live);
+                }
                 match instruction.flow_control() {
                     FlowControl::Next => address = instruction.next_ip(),
                     FlowControl::ConditionalBranch => {
@@ -1693,6 +2538,25 @@ impl CallerIndex {
                     FlowControl::Exception => break,
                     FlowControl::Interrupt if instruction.mnemonic() == Mnemonic::Int3 => break,
                     FlowControl::Call | FlowControl::IndirectCall => {
+                        // XMM0 and XMM1 are argument registers too: what
+                        // they still hold, the callee may take.
+                        if floats && mode == Mode::Caller && live & (XMM0 | XMM1) != 0 {
+                            match self.float_taker(
+                                &instruction,
+                                live & (XMM0 | XMM1),
+                                live & AL_KNOWN,
+                                factory,
+                            ) {
+                                Taker::No => {}
+                                Taker::Reads => outcome.float_read = true,
+                                Taker::Listed(callee) if outcome.float_callees.push(callee) => {}
+                                Taker::Listed(_) | Taker::May => outcome.float_reaches_call = true,
+                            }
+                        }
+                        // So is RDX.
+                        if mode == Mode::Caller && live & RDX != 0 {
+                            outcome.second_reaches_call = true;
+                        }
                         // The convention lets every callee overwrite the
                         // result registers. A direct call of the image's
                         // own code is followed: it may keep RAX.
@@ -1710,6 +2574,7 @@ impl CallerIndex {
                                                     target,
                                                     RAX,
                                                     Mode::Callee,
+                                                    false,
                                                     depth + 1,
                                                     factory,
                                                     callees,
@@ -1791,7 +2656,73 @@ pub struct Outcome {
     /// may still hold what the function left there: a caller returning a
     /// floating-point value would hand the function's on.
     pub float_handed_on: bool,
+    /// A path of a caller reaches a call while XMM0 or XMM1 may still hold
+    /// what the function left there, and the callee may take it as an
+    /// argument (`CallerIndex::float_taker`).
+    pub float_reaches_call: bool,
+    /// Such a path reaches code of the image whose body reads the
+    /// register first.
+    pub float_read: bool,
+    /// The callees such a path reaches that a prototype may speak for.
+    pub float_callees: SiteCallees,
+    /// A path of a caller reaches a call while RDX may still hold what the
+    /// function left there.
+    pub second_reaches_call: bool,
 }
+
+/// The imports one walk reaches with a result register untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiteCallees {
+    len: u8,
+    held: [ReachedCallee; MAX_SITE_CALLEES],
+}
+
+/// Imports one walk lists; a walk that reaches more answers that the
+/// register may be taken.
+const MAX_SITE_CALLEES: usize = 8;
+
+impl SiteCallees {
+    /// Adds `callee`; `false` when there is no room for another.
+    fn push(&mut self, callee: ReachedCallee) -> bool {
+        if self.as_slice().contains(&callee) {
+            return true;
+        }
+        let Some(slot) = self.held.get_mut(self.len as usize) else {
+            return false;
+        };
+        *slot = callee;
+        self.len += 1;
+        true
+    }
+
+    pub fn as_slice(&self) -> &[ReachedCallee] {
+        &self.held[..self.len as usize]
+    }
+}
+
+/// What the callee of a call reached with a floating-point result register
+/// untouched may do with it.
+enum Taker {
+    /// Its body, code of the image, writes the register or returns first.
+    No,
+    /// Its prototype says, when it is known ([`takes_float`]).
+    Listed(ReachedCallee),
+    /// Its body, code of the image, reads the register first.
+    Reads,
+    /// It may read it: nothing is known of it.
+    May,
+}
+
+/// `CallerIndex::callee_reads`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    No,
+    Unknown,
+    Reads,
+}
+
+/// Answers kept in `CallerIndex::readers`.
+const MAX_KNOWN_READERS: usize = 4096;
 
 /// Bytes one instruction the code scan reads spans at most (`movabs`).
 const SCAN_SPAN: usize = 10;
@@ -1947,12 +2878,28 @@ impl CodeScan {
         calls.finish();
         jumps.finish();
         tail_jumps.finish();
+        // Every row of `tail_jumps` is a row of `jumps`, and both are
+        // sorted: each is found by one walk along `jumps`.
+        let mut bits = vec![0u64; jumps.all().len().div_ceil(64)];
+        {
+            let mut rows = jumps.all().iter().enumerate();
+            for tail in tail_jumps.all().iter() {
+                for (row, jump) in rows.by_ref() {
+                    if jump == tail {
+                        bits[row / 64] |= 1 << (row % 64);
+                        break;
+                    }
+                }
+            }
+        }
+        drop(tail_jumps);
         CallerIndex {
             code,
             calls,
             jumps,
-            tail_jumps,
+            tail_jumps: bits,
             taken,
+            readers: Mutex::default(),
             arm32: None,
             functions: Vec::new(),
         }
@@ -2100,6 +3047,82 @@ const XMM0: u8 = 4;
 const XMM1: u8 = 8;
 const ST0: u8 = 16;
 const LIVE_ALL: u8 = RAX | RDX | XMM0 | XMM1 | ST0;
+/// Beside the live registers of a caller's walk: AL is zero, on the path
+/// the walk took.
+const AL_ZERO: u8 = 128;
+/// AL is one, likewise. Under System V AMD64 AL at a variadic call bounds
+/// the vector registers the call passes: zero passes none, one passes XMM0
+/// alone. The walk follows XMM0 and XMM1 only, so a larger count says no
+/// more of them than an unknown one and is not kept.
+const AL_ONE: u8 = 64;
+const AL_KNOWN: u8 = AL_ZERO | AL_ONE;
+
+/// `live` after `instruction`, for [`AL_ZERO`]: set by an instruction that
+/// zeroes AL (`xor eax, eax`, `sub eax, eax`, `mov eax, 0` and their
+/// other widths), and for [`AL_ONE`]: set by `mov eax, 1` and its other
+/// widths. [`step`] has cleared both for any write of RAX.
+fn al_after(instruction: &Instruction, live: u8) -> u8 {
+    let rax = |register: Register| {
+        register != Register::None
+            && register.full_register() == Register::RAX
+            && register != Register::AH
+    };
+    let immediate = instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && rax(instruction.op0_register())
+        && matches!(
+            instruction.op1_kind(),
+            OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate64
+                | OpKind::Immediate32to64
+        );
+    if immediate && instruction.immediate(1) == 1 {
+        return live | AL_ONE;
+    }
+    let zeroes = match instruction.mnemonic() {
+        Mnemonic::Xor | Mnemonic::Sub => {
+            instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register() == instruction.op1_register()
+                && rax(instruction.op0_register())
+        }
+        Mnemonic::Mov => immediate && instruction.immediate(1) == 0,
+        _ => false,
+    };
+    if zeroes { live | AL_ZERO } else { live }
+}
+
+/// `movaps [memory], xmmN` and the other whole-register stores of a
+/// vector register: the register number.
+fn saved_vector(instruction: &Instruction) -> Option<usize> {
+    (matches!(
+        instruction.mnemonic(),
+        Mnemonic::Movaps
+            | Mnemonic::Movups
+            | Mnemonic::Movdqa
+            | Mnemonic::Movdqu
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu
+    ) && instruction.op_count() == 2
+        && instruction.op0_kind() == OpKind::Memory
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op1_register().is_xmm())
+    .then(|| instruction.op1_register().number())
+}
+
+/// A save of a vector argument register (XMM0 to XMM7).
+fn saves_vector(instruction: &Instruction) -> bool {
+    saved_vector(instruction).is_some_and(|number| number < 8)
+}
+
+/// A save of one of them a call with AL one does not pass (XMM1 to XMM7).
+fn saves_unpassed_vector(instruction: &Instruction) -> bool {
+    saved_vector(instruction).is_some_and(|number| (1..8).contains(&number))
+}
 
 /// The bit of a register the walk follows.
 fn result_bit(register: Register) -> u8 {
@@ -2126,6 +3149,22 @@ fn overwritten_bit(register: Register) -> u8 {
         _ => 0,
     }
 }
+
+/// The calls the code after the calls of one function reaches with RDX
+/// untouched ([`CallerIndex::second_result_with_calls`]).
+#[derive(Default)]
+struct Reached {
+    calls: Vec<super::pair_results::ReachedCall>,
+    /// A call through a register or a computed address is reached, or
+    /// more calls than are listed.
+    unresolved: bool,
+    /// What the bodies of the image's own callees do with RDX.
+    reads: HashMap<u64, Option<bool>>,
+}
+
+/// Reached calls kept while the callers of one function are followed; the
+/// answer lists `pair_results::MAX_REACHED_CALLS` of them.
+const MAX_REACHED: usize = 64;
 
 /// What the code after a call does with RDX ([`CallerIndex::second_result`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2259,6 +3298,17 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
     let info = factory.info(instruction);
     let mut after = live;
     for used in info.used_registers() {
+        // A write of RAX ends what is known of AL (`AL_ZERO`, which
+        // `al_after` sets again for an instruction that zeroes it).
+        if live & AL_KNOWN != 0
+            && used.register().full_register() == Register::RAX
+            && !matches!(
+                used.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None
+            )
+        {
+            after &= !AL_KNOWN;
+        }
         if result_bit(used.register()) & live == 0 {
             continue;
         }
@@ -2276,7 +3326,8 @@ fn step(factory: &mut InstructionInfoFactory, instruction: &Instruction, live: u
 /// The layer's change to a built function, before it is summarised:
 /// when every caller in the image ignores the function's result
 /// (`CalleeSource::unread_result`), its returns show no value. Returns the
-/// evidence when it applied; nothing changes otherwise.
+/// evidence when it applied; nothing changes otherwise. `view` is what the
+/// profile reads of the callers' evidence ([`UnreadView`]).
 ///
 /// A function some return of which shows no value already, and whose tail
 /// calls (if any) are its only other exits, is left to the layers before.
@@ -2287,6 +3338,8 @@ pub(crate) fn forget_unread_result(
     callees: &dyn CalleeSource,
     handed_on: bool,
     call_boundaries: bool,
+    view: UnreadView,
+    float_kept: Option<&[super::xmm_results::Hidden]>,
 ) -> Option<UnreadResult> {
     let mut shows = false;
     let mut shows_pair = false;
@@ -2316,13 +3369,17 @@ pub(crate) fn forget_unread_result(
     // callers that all ignore it does not read it either.
     // The handed-on answer holds whenever the plain one does; a source that
     // gives only the plain one keeps it.
-    let unread = if handed_on {
-        callees
-            .unread_result_handed_on(function.entry)
-            .or_else(|| callees.unread_result(function.entry))?
-    } else {
-        callees.unread_result(function.entry)?
+    // Asked first without the calls a floating-point register reaches:
+    // only a function that leaves a floating-point value needs them.
+    let answer = |view: UnreadView| {
+        if handed_on {
+            unread_result_handed_on_for(callees, function.entry, view)
+                .or_else(|| unread_result_for(callees, function.entry, view))
+        } else {
+            unread_result_for(callees, function.entry, view)
+        }
     };
+    let unread = answer(view.without_float_calls())?;
     // The call-boundaries layer: a function the image exports, or one a
     // caller that exports itself hands the result on to, has callers the
     // image does not show.
@@ -2339,7 +3396,55 @@ pub(crate) fn forget_unread_result(
     }
     // A caller that returns while XMM0 or ST0 still hold what the function
     // left there would hand on a floating-point result the function made.
-    if unread.float_handed_on && writes_float_result(ir) {
+    // From semantic profile bit 91, so would a caller that reaches a call
+    // with XMM0 or XMM1 untouched: the callee may take the result as its
+    // argument (`h(f(x))`).
+    // A function whose only writes of XMM0 load whole blocks of memory it
+    // also stores (a copy through the register), and whose returns the
+    // floating-point layer finds no value at, leaves no scalar there for
+    // such a call.
+    // One that clears the registers it may have used before every return
+    // (`cleared_before_returns`) leaves a zero there with the registers
+    // that return nothing: no value it made. Its result is kept only
+    // where a caller reaches a call known to read the register
+    // (`float_reaches_a_reader`), not one that merely may. Where such a
+    // run leaves RAX alone the compiler returns a value there, and the
+    // result stays whoever reads it.
+    // The walk with those calls can run out of steps where the one
+    // without them did not: then a taker may be reached.
+    // The result such a function keeps is the one in RAX: the zero the
+    // run leaves in XMM0 is no result, so the returns stop naming it.
+    let left =
+        (view.float_calls && writes_float_result(ir)).then(|| float_left(ir, function, float_kept));
+    if left == Some(FloatLeft::BesideAResult) {
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                values.retain(|(loc, _)| !matches!(loc, RetLoc::Vector(_)));
+            }
+        }
+        return None;
+    }
+    if writes_float_result(ir)
+        && (unread.float_handed_on
+            || (view.float_calls
+                && match left.unwrap_or(FloatLeft::Value) {
+                    FloatLeft::Nothing => false,
+                    FloatLeft::BesideAResult => true,
+                    FloatLeft::Cleared => answer(view).is_none_or(|reaching| {
+                        float_reaches_a_reader(callees, &reaching.reached_calls.visible(view))
+                    }),
+                    FloatLeft::Value => answer(view).is_none_or(|reaching| {
+                        float_reaches_a_taker(callees, &reaching.reached_calls.visible(view))
+                    }),
+                }))
+    {
+        return None;
+    }
+    // From semantic profile bit 92: a caller that reaches a call with RDX
+    // untouched may pass on the second half of a pair, which the
+    // pair-results layer shows (or reports) at the returns: the first half
+    // stays beside it.
+    if unread.reached_calls.visible(view).second && shows_pair {
         return None;
     }
     // A jump to the entry must be the function's own.
@@ -2372,6 +3477,7 @@ const RDX_FORWARDING: SecondResultView = SecondResultView {
     past_branches: false,
     extensions: false,
     call_reads: false,
+    rdx_calls: false,
 };
 
 /// The ordinary unread-result walk follows RAX. A caller can replace
@@ -2419,6 +3525,285 @@ fn exported_above(
                 .is_none_or(|answer| above(&answer.handed_on))
         }
     })
+}
+
+/// Whether the floating-point layer (`xmm_results`) finds a value in the
+/// floating-point return register at a return of `function`: one the text
+/// shows there, or one of `kept`, the values it reports as not shown.
+/// Without `kept` which values it reports is not known, and one may be.
+fn float_at_a_return(function: &Function, kept: Option<&[super::xmm_results::Hidden]>) -> bool {
+    function.blocks.iter().any(|block| {
+        matches!(&block.term, Terminator::Return { values, .. }
+            if values.iter().any(|(loc, _)| matches!(loc, RetLoc::Vector(_))))
+    }) || kept.is_none_or(|kept| {
+        kept.iter()
+            .any(|entry| entry.kind == super::hir::IssueKind::FloatReturnNotRendered)
+    })
+}
+
+/// What the function may leave in a floating-point result register for a
+/// call one of its callers reaches (semantic profile bit 91).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatLeft {
+    /// No scalar: the floating-point layer finds no value at a return, and
+    /// every write of the registers loads a block of memory.
+    Nothing,
+    /// A zero written with the registers that return nothing: a
+    /// register-clearing run ends every return
+    /// ([`cleared_before_returns`]), or the function is as
+    /// [`FloatLeft::Nothing`] but for instructions of such runs.
+    Cleared,
+    /// The same zero, from runs one of which clears other general-purpose
+    /// registers and leaves RAX alone: the compiler keeps a result there.
+    BesideAResult,
+    /// A value the function may have made.
+    Value,
+}
+
+/// A function every `ret` of which ends a register-clearing run
+/// ([`cleared_before_returns`]) returns with the run's zero in XMM0
+/// whatever else it wrote there: a `double` it computed and stored is gone
+/// by then. The run also says what the function returns: a compiler
+/// clears XMM0 only in a function that returns nothing there, so what a
+/// callee the function ends in by a tail call leaves in XMM0 is no result
+/// of the function either.
+///
+/// What such a run leaves alone says as much. A compiler that clears every
+/// call-used register leaves out only those the function returns a value
+/// in, so a run that clears other general-purpose registers and not RAX
+/// stands in a function the compiler returns a value from in RAX (a
+/// `return 0` of such a function looks like a run that clears RAX too, so
+/// one run that leaves it is enough). The callers that drop that value do
+/// not make the function `void`: [`FloatLeft::BesideAResult`].
+///
+/// Otherwise every instruction of the function that writes XMM0 (YMM0,
+/// ZMM0) or an x87 register is looked at. A whole-register move from
+/// memory (`movups`, `movaps`, `movdqu`, `movdqa` and their VEX and EVEX
+/// forms) loads sixteen bytes or more, which no compiler loads a `float`
+/// or a `double` with: a compiler copies a block of memory through the
+/// register. An instruction of a clearing run leaves a zero. Any other may
+/// make a value, and so may a function the floating-point layer finds a
+/// value at a return of ([`float_at_a_return`]).
+fn float_left(
+    ir: &FunctionIr,
+    function: &Function,
+    kept: Option<&[super::xmm_results::Hidden]>,
+) -> FloatLeft {
+    let runs = cleared_before_returns(ir);
+    if runs.every_return {
+        return if runs.keeps_rax {
+            FloatLeft::BesideAResult
+        } else {
+            FloatLeft::Cleared
+        };
+    }
+    let mut cleared = false;
+    for insn in ir.blocks.iter().flat_map(|block| &block.instructions) {
+        let Some(bytes) = crate::ir::decode_hex(insn.bytes.as_str()) else {
+            return FloatLeft::Value;
+        };
+        if !bytes_write_float(insn.address, &bytes) || loads_block(insn.address, &bytes) {
+            continue;
+        }
+        if !runs.clears.contains(&insn.address) {
+            return FloatLeft::Value;
+        }
+        cleared = true;
+    }
+    if float_at_a_return(function, kept) {
+        FloatLeft::Value
+    } else if cleared {
+        FloatLeft::Cleared
+    } else {
+        FloatLeft::Nothing
+    }
+}
+
+/// What one instruction of a register-clearing run does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    /// `xor r, r`: a general-purpose register is zero.
+    General,
+    /// `pxor x, x`, `xorps x, x`, `xorpd x, x` and their VEX forms: the
+    /// vector register of this number is zero.
+    Vector(u32),
+    /// `fldz`: a zero is pushed on the x87 stack.
+    X87Push,
+    /// `fstp st(0)`: the top of the x87 stack is popped and stored nowhere.
+    X87Pop,
+}
+
+fn clear_of(instruction: &Instruction) -> Option<Clear> {
+    let same_registers = |count: u32| {
+        instruction.op_count() == count
+            && (0..count).all(|op| {
+                instruction.op_kind(op) == OpKind::Register
+                    && instruction.op_register(op) == instruction.op0_register()
+            })
+            && !instruction.has_op_mask()
+    };
+    match instruction.mnemonic() {
+        Mnemonic::Xor if same_registers(2) && instruction.op0_register().is_gpr() => {
+            Some(Clear::General)
+        }
+        Mnemonic::Pxor | Mnemonic::Xorps | Mnemonic::Xorpd
+            if same_registers(2) && instruction.op0_register().is_xmm() =>
+        {
+            Some(Clear::Vector(instruction.op0_register().number() as u32))
+        }
+        Mnemonic::Vpxor | Mnemonic::Vxorps | Mnemonic::Vxorpd
+            if same_registers(3) && instruction.op0_register().is_vector_register() =>
+        {
+            Some(Clear::Vector(instruction.op0_register().number() as u32))
+        }
+        Mnemonic::Fldz => Some(Clear::X87Push),
+        Mnemonic::Fstp
+            if instruction.op_count() == 1
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::ST0 =>
+        {
+            Some(Clear::X87Pop)
+        }
+        _ => None,
+    }
+}
+
+/// The instructions of the function that write XMM0 or the x87 stack
+/// only to clear them before a return: a compiler asked to zero the
+/// registers a function may have used (GCC's `-fzero-call-used-regs`)
+/// ends every return with a run of `xor r, r`, `pxor x, x` and, for the
+/// x87 stack, as many `fldz` as `fstp st(0)`. It never clears a register
+/// the function returns a value in, and it clears the general-purpose
+/// registers before the vector ones, so a `pxor xmm0, xmm0` that makes a
+/// returned `0.0` stands before the run, not in it.
+///
+/// A run counts when it is the instructions directly before a `ret`, one
+/// after another in the image, each a clear; the x87 pushes and pops in it
+/// leave the stack as deep as it was and never pop what the run did not
+/// push; XMM0 is cleared in it after a general-purpose register; and a
+/// vector register that returns nothing under either x86-64 convention
+/// (XMM2 and up) is cleared in it too: a write no instruction can read,
+/// which only clearing explains.
+fn cleared_before_returns(ir: &FunctionIr) -> ClearingRuns {
+    let mut instructions: Vec<(u64, Instruction)> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|insn| {
+            let bytes = crate::ir::decode_hex(insn.bytes.as_str())?;
+            let mut decoder = Decoder::with_ip(64, &bytes, insn.address, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            (instruction.code() != iced_x86::Code::INVALID).then_some((insn.address, instruction))
+        })
+        .collect();
+    instructions.sort_unstable_by_key(|(address, _)| *address);
+    instructions.dedup_by_key(|(address, _)| *address);
+    let mut clears = HashSet::new();
+    let mut returns = 0usize;
+    let mut cleared_returns = 0usize;
+    let mut keeps_rax = false;
+    for (end, (_, instruction)) in instructions.iter().enumerate() {
+        if instruction.flow_control() != FlowControl::Return {
+            continue;
+        }
+        returns += 1;
+        // The clears directly before the return, last first.
+        let mut start = end;
+        while start > 0 {
+            let (address, before) = &instructions[start - 1];
+            if before.next_ip() != instructions[start].0
+                || *address != before.ip()
+                || clear_of(before).is_none()
+            {
+                break;
+            }
+            start -= 1;
+        }
+        let run = &instructions[start..end];
+        let mut depth = 0usize;
+        // No instruction of the run rules it out.
+        let mut balanced = true;
+        let mut general = false;
+        let mut first = false;
+        let mut unreturned = false;
+        let mut rax = false;
+        for (_, instruction) in run {
+            match clear_of(instruction) {
+                Some(Clear::General) => {
+                    general = true;
+                    rax |= instruction.op0_register().full_register() == Register::RAX;
+                }
+                // A clear of XMM0 before any general-purpose register may
+                // be a returned `0.0`.
+                Some(Clear::Vector(0)) if !general => balanced = false,
+                Some(Clear::Vector(0)) => first = true,
+                Some(Clear::Vector(1)) => {}
+                Some(Clear::Vector(_)) => unreturned = true,
+                Some(Clear::X87Push) => depth += 1,
+                Some(Clear::X87Pop) if depth > 0 => depth -= 1,
+                Some(Clear::X87Pop) | None => balanced = false,
+            }
+        }
+        if !(balanced && depth == 0 && first && unreturned) {
+            continue;
+        }
+        cleared_returns += 1;
+        keeps_rax |= !rax;
+        clears.extend(run.iter().filter_map(|(address, instruction)| {
+            matches!(
+                clear_of(instruction),
+                Some(Clear::Vector(0) | Clear::X87Push | Clear::X87Pop)
+            )
+            .then_some(*address)
+        }));
+    }
+    ClearingRuns {
+        clears,
+        every_return: returns > 0 && cleared_returns == returns,
+        keeps_rax,
+    }
+}
+
+/// The register-clearing runs of a function ([`cleared_before_returns`]).
+struct ClearingRuns {
+    /// The addresses of the runs' clears of XMM0 and of their x87
+    /// instructions.
+    clears: HashSet<u64>,
+    /// Every `ret` of the function ends such a run, and there is one: at
+    /// each, XMM0 holds the run's zero and the x87 stack what it held
+    /// before the run.
+    every_return: bool,
+    /// One of the runs clears no part of RAX (each clears some
+    /// general-purpose register: XMM0 is cleared after one).
+    keeps_rax: bool,
+}
+
+fn loads_block(address: u64, bytes: &[u8]) -> bool {
+    let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
+    let instruction = decoder.decode();
+    matches!(
+        instruction.mnemonic(),
+        Mnemonic::Movups
+            | Mnemonic::Movaps
+            | Mnemonic::Movupd
+            | Mnemonic::Movapd
+            | Mnemonic::Movdqu
+            | Mnemonic::Movdqa
+            | Mnemonic::Vmovups
+            | Mnemonic::Vmovaps
+            | Mnemonic::Vmovupd
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovdqu
+            | Mnemonic::Vmovdqa
+            | Mnemonic::Vmovdqu8
+            | Mnemonic::Vmovdqu16
+            | Mnemonic::Vmovdqu32
+            | Mnemonic::Vmovdqu64
+            | Mnemonic::Vmovdqa32
+            | Mnemonic::Vmovdqa64
+    ) && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Memory
+        && !instruction.has_op_mask()
 }
 
 /// Whether an instruction of the function writes XMM0 (or YMM0, ZMM0) or

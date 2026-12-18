@@ -44,6 +44,10 @@ pub(crate) type PeImportIndex = BTreeMap<u64, PeImportTarget>;
 pub enum PeImportTable {
     Ordinary,
     DelayLoad,
+    /// Not a PE table: a 16-bit NE relocation record that patches the far
+    /// pointer of a far call or far jump (`crate::ne`). The slot is the
+    /// patched pointer; the file offsets are 0.
+    NeRelocation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,10 +136,46 @@ impl Directory {
     }
 }
 
+/// How the section table and the ordinary import directory are read.
+///
+/// Every reader whose answer reaches a stored document (the import indexes,
+/// the PE32 guard slot and base relocations, the exports of discovery and
+/// the Go tables of `crate::go_pe`, all read through `crate::image::Image`)
+/// reads [`Layout::Declared`], as every release up to 0.2.2 did: the
+/// candidates, graphs and text of a sweep plan, and what one-function
+/// commands store, are made from the same evidence whichever build runs
+/// them. Only the page readers, which answer one request from the file and
+/// store nothing (`pe-imports`, `pe-delay-imports`, `pe-exports` and the
+/// header report's entry names), read [`Layout::Loaded`]. Analysis can read
+/// `Loaded` only under a sweep version and analyzer of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// A section spans the larger of VirtualSize and SizeOfRawData, all of
+    /// its raw data is readable, and the import descriptor scan stops at
+    /// the directory's Size.
+    Declared,
+    /// A section spans what the Windows loader maps, and the import
+    /// descriptor scan runs to the null descriptor (issue #76, an image
+    /// dumped from memory).
+    Loaded,
+}
+
+/// One header or section mapping. Under [`Layout::Loaded`] it is sized as
+/// the Windows loader maps it and not as the section table's raw fields
+/// declare it.
 struct Mapping {
     rva: u64,
+    /// End of the mapping. Under [`Layout::Declared`], `rva` plus the larger
+    /// of VirtualSize and SizeOfRawData. Under [`Layout::Loaded`], while
+    /// `Pe::parse` checks for overlap this is the end the section declares
+    /// (`rva` plus VirtualSize, or SizeOfRawData when VirtualSize is zero);
+    /// afterwards it is that end rounded up to SectionAlignment, never past
+    /// the next mapping.
     virtual_end: u64,
     file_start: u64,
+    /// File bytes that back the mapping from `rva`. Under
+    /// [`Layout::Loaded`], never more than the section declares and never
+    /// past `virtual_end`.
     raw_size: u64,
 }
 
@@ -218,6 +258,7 @@ struct Pe {
     directories: [Directory; 14],
     thunk_size: u32,
     image_base: u64,
+    layout: Layout,
 }
 
 fn word(data: &[u8], offset: usize) -> u16 {
@@ -229,7 +270,7 @@ fn dword(data: &[u8], offset: usize) -> u32 {
 }
 
 impl Pe {
-    fn parse(mut file: ImageInput) -> Result<Option<Self>> {
+    fn parse(mut file: ImageInput, layout: Layout) -> Result<Option<Self>> {
         file.rewind()?;
         let mut pe = Self {
             file_len: file.len()?,
@@ -242,6 +283,7 @@ impl Pe {
             directories: [Directory::default(); 14],
             thunk_size: 0,
             image_base: 0,
+            layout,
         };
         if pe.file_len < 2 || pe.read::<2>(0)? != *b"MZ" {
             return Ok(None);
@@ -303,7 +345,16 @@ impl Pe {
             let rva = u64::from(dword(&section, 12));
             let raw_size = u64::from(dword(&section, 16));
             let file_start = u64::from(dword(&section, 20));
-            let size = virtual_size.max(raw_size);
+            let size = match layout {
+                Layout::Declared => virtual_size.max(raw_size),
+                // The loader maps VirtualSize bytes, or SizeOfRawData when
+                // VirtualSize is zero. Raw data longer than that is not
+                // part of the section: in an image dumped from memory it
+                // can run past the RVA of the next section without
+                // overlapping it.
+                Layout::Loaded if virtual_size == 0 => raw_size,
+                Layout::Loaded => virtual_size,
+            };
             if size == 0 {
                 continue;
             }
@@ -326,6 +377,28 @@ impl Pe {
                 .all(|pair| pair[0].virtual_end <= pair[1].rva),
             "overlapping PE virtual mappings"
         );
+        // The loader maps whole SectionAlignment units, and file bytes after
+        // VirtualSize in the last unit can still be visible in memory. Keep
+        // them readable (tables may end in that tail), but never bytes past
+        // the unit or at the RVA of the next mapping. The header mapping
+        // sorts first (a section at RVA 0 overlaps it) and is left as it is.
+        let section_alignment = u64::from(dword(&optional, 32));
+        let clipped = match layout {
+            Layout::Declared => 0,
+            Layout::Loaded => pe.mappings.len(),
+        };
+        for index in 1..clipped {
+            let limit = pe.mappings.get(index + 1).map_or(1 << 32, |next| next.rva);
+            let map = &mut pe.mappings[index];
+            let size = map.virtual_end - map.rva;
+            let aligned = if section_alignment.is_power_of_two() {
+                size.next_multiple_of(section_alignment)
+            } else {
+                size
+            };
+            map.virtual_end = (map.rva + aligned).min(limit);
+            map.raw_size = map.raw_size.min(map.virtual_end - map.rva);
+        }
         let mut raw: Vec<_> = pe.mappings.iter().filter(|map| map.raw_size > 0).collect();
         raw.sort_unstable_by_key(|map| map.file_start);
         ensure!(
@@ -445,7 +518,8 @@ fn read_page_from_file<T>(
         "PE page limit must be in 1..={MAX_PAGE}"
     );
     let mut page = PePage::new(offset, limit);
-    let result = match Pe::parse(file.into()) {
+    // A page is one answer read from the file: nothing stored depends on it.
+    let result = match Pe::parse(file.into(), Layout::Loaded) {
         Ok(Some(mut pe)) => scan(&mut pe, &mut page),
         Ok(None) => {
             page.status = "unsupported";
@@ -834,6 +908,182 @@ mod delay_tests {
         })
     }
 
+    fn parsed(bytes: &[u8]) -> Result<Pe> {
+        parsed_as(bytes, Layout::Loaded)
+    }
+
+    fn parsed_as(bytes: &[u8], layout: Layout) -> Result<Pe> {
+        Pe::parse(ImageInput::from_bytes(std::sync::Arc::from(bytes)), layout)?
+            .context("not a PE image")
+    }
+
+    /// The PE32+ import index as analysis would read it under
+    /// `Layout::Loaded`. `read_import_index`, which analysis calls, reads
+    /// `Layout::Declared`.
+    fn loaded_import_index(path: &Path) -> Result<Option<PeImportIndex>> {
+        read_import_index_of_width(File::open(path)?.into(), 8, Layout::Loaded)
+    }
+
+    /// The fixture with a second section of 0x100 virtual bytes at `rva`,
+    /// and `raw_size` bytes of raw data in the first section (whose
+    /// VirtualSize is 0x500, at RVA 0x1000 and file offset 0x200).
+    fn two_section_fixture(raw_size: u32, rva: u32) -> Vec<u8> {
+        let mut bytes = fixture(true, false);
+        bytes.resize(0x200 + raw_size as usize, 0);
+        bytes[0x86] = 2;
+        let sections = 0x98 + 112 + 16 * 8;
+        put32(&mut bytes, sections + 16, raw_size);
+        for (field, value) in [(8, 0x100), (12, rva)] {
+            put32(&mut bytes, sections + 40 + field, value);
+        }
+        bytes
+    }
+
+    #[test]
+    fn raw_data_past_virtual_size_is_not_part_of_the_section() -> Result<()> {
+        // An image dumped from memory: the first section's raw data (0x600)
+        // runs past its VirtualSize (0x500) into the RVA of the next one.
+        let mut bytes = two_section_fixture(0x600, 0x1500);
+        bytes[0x700..0x800].fill(0xcc);
+        pages(&bytes, "dumped", |path| {
+            let page = delay_imports(path, 0, 1)?;
+            assert_eq!(page.status, "complete");
+            assert_eq!(page.records[0].library.text, "demo.dll");
+            Ok(())
+        })?;
+        // The raw bytes past VirtualSize are not read as the next section.
+        let pe = parsed(&bytes)?;
+        assert_eq!(pe.mapped(0x14ff), Some((0x6ff, 1)));
+        assert_eq!(pe.mapped(0x1500), None);
+        assert!(pe.map(0x14fc, 8).is_err());
+        // A table that would need them fails closed.
+        let directory = 0x98 + 112 + 8;
+        put32(&mut bytes, directory, 0x1500);
+        put32(&mut bytes, directory + 4, 20);
+        pages(&bytes, "dumped-unmapped", |path| {
+            let page = read_imports(path, 0, 1)?;
+            assert_eq!(page.status, "malformed");
+            assert!(page.diagnostic.unwrap().contains("unmapped"));
+            Ok(())
+        })
+    }
+
+    /// Every reader analysis calls keeps `Layout::Declared`: of an image
+    /// dumped from memory each answers what 0.2.2 answered.
+    #[test]
+    fn analysis_readers_read_a_dumped_image_as_declared() -> Result<()> {
+        const BEFORE: &str = "overlapping PE virtual mappings";
+        let bytes = two_section_fixture(0x600, 0x1500);
+        let input = || ImageInput::from_bytes(std::sync::Arc::from(&bytes[..]));
+        assert!(parsed_as(&bytes, Layout::Loaded).is_ok());
+        let errors = [
+            parsed_as(&bytes, Layout::Declared).err(),
+            read_import_index(input()).err(),
+            read_pe32_import_index(input()).err(),
+            read_pe32_guard_check_slot(input()).err(),
+            read_pe32_base_relocations(input(), 16).err(),
+            read_exports_for_discovery(input(), 16).err(),
+        ];
+        for error in errors {
+            assert_eq!(error.context("read as loaded")?.to_string(), BEFORE);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sections_that_overlap_in_memory_stay_malformed() -> Result<()> {
+        // 0x1000 + VirtualSize 0x500 reaches past a section at 0x14ff, with
+        // or without raw data past VirtualSize.
+        for (raw_size, suffix) in [(0x400, "overlap"), (0x600, "overlap-dumped")] {
+            pages(&two_section_fixture(raw_size, 0x14ff), suffix, |path| {
+                let page = delay_imports(path, 0, 1)?;
+                assert_eq!(page.status, "malformed");
+                assert!(page.records.is_empty());
+                assert!(
+                    page.diagnostic
+                        .unwrap()
+                        .contains("overlapping PE virtual mappings")
+                );
+                Ok(())
+            })?;
+        }
+        // VirtualSize 0: SizeOfRawData is the mapped size, and overlaps.
+        let mut bytes = two_section_fixture(0x600, 0x1500);
+        put32(&mut bytes, 0x98 + 112 + 16 * 8 + 8, 0);
+        assert!(
+            parsed(&bytes)
+                .err()
+                .context("accepted an overlap")?
+                .to_string()
+                .contains("overlapping PE virtual mappings")
+        );
+        // Two sections that claim the same file bytes within VirtualSize.
+        let mut bytes = two_section_fixture(0x400, 0x1500);
+        let second = 0x98 + 112 + 16 * 8 + 40;
+        put32(&mut bytes, second + 16, 0x100);
+        put32(&mut bytes, second + 20, 0x500);
+        assert!(
+            parsed(&bytes)
+                .err()
+                .context("accepted a file overlap")?
+                .to_string()
+                .contains("overlapping PE file mappings")
+        );
+        // Raw data the file does not hold is refused as before, also when
+        // only the part past VirtualSize is missing.
+        let mut bytes = two_section_fixture(0x600, 0x1500);
+        bytes.truncate(0x7ff);
+        assert!(
+            parsed(&bytes)
+                .err()
+                .context("accepted truncated raw data")?
+                .to_string()
+                .contains("raw extent exceeds file")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn file_bytes_stay_readable_to_the_section_alignment_and_no_further() -> Result<()> {
+        // VirtualSize 0x100 with 0x400 raw bytes at RVA 0x1000.
+        let section = 0x98 + 112 + 16 * 8;
+        let image = |alignment: u32, next: Option<u32>| -> Result<Pe> {
+            let mut bytes = match next {
+                Some(rva) => two_section_fixture(0x400, rva),
+                None => fixture(true, false),
+            };
+            put32(&mut bytes, section + 8, 0x100);
+            put32(&mut bytes, 0x98 + 32, alignment);
+            parsed(&bytes)
+        };
+        // The whole raw extent lies in the section's last aligned unit.
+        let pe = image(0x1000, None)?;
+        assert_eq!(pe.mapped(0x1100), Some((0x300, 0x300)));
+        assert_eq!(pe.mapped(0x13ff), Some((0x5ff, 1)));
+        assert_eq!(pe.mapped(0x1400), None);
+        // Clipped at the aligned end.
+        let pe = image(0x200, None)?;
+        assert_eq!(pe.mapped(0x11ff), Some((0x3ff, 1)));
+        assert_eq!(pe.mapped(0x1200), None);
+        // Clipped at the next section, which keeps its own (empty) backing.
+        let pe = image(0x1000, Some(0x1180))?;
+        assert_eq!(pe.mapped(0x1100), Some((0x300, 0x80)));
+        assert_eq!(pe.mapped(0x1180), None);
+        // An alignment the loader refuses adds nothing to VirtualSize.
+        for alignment in [0, 0x300, 0xffff_ffff] {
+            let pe = image(alignment, None)?;
+            assert_eq!(pe.mapped(0x10ff), Some((0x2ff, 1)));
+            assert_eq!(pe.mapped(0x1100), None);
+        }
+        // The largest alignment cannot carry a mapping past 4 GiB.
+        let pe = image(0x8000_0000, None)?;
+        assert_eq!(pe.mapped(0x1100), Some((0x300, 0x300)));
+        assert!(pe.mappings.iter().all(|map| map.virtual_end <= 1 << 32
+            && map.rva + map.raw_size <= map.virtual_end
+            && map.file_start + map.raw_size <= pe.file_len));
+        Ok(())
+    }
+
     fn mixed_import_fixture() -> Vec<u8> {
         let mut bytes = fixture(true, false);
         let directory = 0x98 + 112 + 8;
@@ -877,6 +1127,125 @@ mod delay_tests {
     }
 
     #[test]
+    fn a_null_descriptor_just_past_the_directory_size_ends_the_table() -> Result<()> {
+        // Size covers the one descriptor and not the null one after it, or
+        // nothing at all: the import table rebuilt for a dumped image.
+        for (size, suffix) in [(20, "short-size"), (0, "zero-size"), (39, "odd-size")] {
+            let mut bytes = mixed_import_fixture();
+            put32(&mut bytes, 0x98 + 112 + 8 + 4, size);
+            pages(&bytes, suffix, |path| {
+                let index = loaded_import_index(path)?.context("missing import index")?;
+                assert_eq!(index.len(), 3);
+                assert_eq!(index[&0x1_0000_1188].descriptor_file_offset, 0x340);
+                let page = read_imports(path, 0, 256)?;
+                assert_eq!(page.records.len(), 1);
+                assert_eq!(
+                    page.diagnostic.as_deref(),
+                    Some("delay-load imports are outside this page's coverage")
+                );
+                // Analysis reads the table as 0.2.2 did: no index.
+                let error = read_import_index(File::open(path)?.into()).unwrap_err();
+                assert_eq!(
+                    format!("{error:#}"),
+                    "reading PE ordinary import index: unterminated PE import descriptor table"
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The mixed fixture with its ordinary descriptor moved to `offset` in
+    /// the file, the directory declaring that one descriptor.
+    fn moved_descriptor_fixture(offset: usize) -> Vec<u8> {
+        let mut bytes = mixed_import_fixture();
+        bytes.copy_within(0x340..0x354, offset);
+        bytes[0x340..0x354].fill(0);
+        let directory = 0x98 + 112 + 8;
+        put32(&mut bytes, directory, 0x1000 + (offset as u32 - 0x200));
+        put32(&mut bytes, directory + 4, 20);
+        bytes
+    }
+
+    #[test]
+    fn a_descriptor_table_without_a_null_descriptor_stays_partial() -> Result<()> {
+        // The descriptor is the last 20 file-backed bytes of its section
+        // (raw data 0x200..0x600): no null descriptor can follow it.
+        let bytes = moved_descriptor_fixture(0x5ec);
+        pages(&bytes, "unterminated", |path| {
+            let page = read_imports(path, 0, 256)?;
+            assert_eq!(page.status, "partial");
+            assert_eq!(page.records.len(), 1);
+            assert!(
+                page.diagnostic
+                    .unwrap()
+                    .contains("unterminated PE import descriptor table")
+            );
+            let error = loaded_import_index(path).unwrap_err();
+            assert!(format!("{error:#}").contains("unterminated"));
+            let error = read_import_index(File::open(path)?.into()).unwrap_err();
+            assert!(format!("{error:#}").contains("unterminated"));
+            Ok(())
+        })?;
+        // Fewer than 20 bytes follow it: they are not read as a descriptor.
+        let bytes = moved_descriptor_fixture(0x5e0);
+        pages(&bytes, "unterminated-tail", |path| {
+            let page = read_imports(path, 0, 256)?;
+            assert_eq!(page.status, "partial");
+            assert!(page.diagnostic.unwrap().contains("unterminated"));
+            Ok(())
+        })?;
+        // Bytes past Size that are not a descriptor are an error, not rows.
+        let mut bytes = moved_descriptor_fixture(0x500);
+        put32(&mut bytes, 0x514 + 16, 0x4000);
+        pages(&bytes, "garbage-past-size", |path| {
+            let page = read_imports(path, 0, 256)?;
+            assert_eq!(page.status, "partial");
+            assert_eq!(page.records.len(), 1);
+            assert!(page.diagnostic.unwrap().contains("unmapped"));
+            assert!(loaded_import_index(path).is_err());
+            assert!(read_import_index(File::open(path)?.into()).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn descriptors_past_the_directory_size_count_against_the_scan_limit() -> Result<()> {
+        // Eight bound descriptors (skipped without rows) after a Size of
+        // one, then zero bytes.
+        let mut bytes = fixture(true, false);
+        let directory = 0x98 + 112 + 8;
+        put32(&mut bytes, directory, 0x1300);
+        put32(&mut bytes, directory + 4, 20);
+        for index in 0..8 {
+            put32(&mut bytes, 0x500 + index * 20 + 4, 1);
+            put32(&mut bytes, 0x500 + index * 20 + 16, 0x1000);
+        }
+        let scan = |max_work| -> Result<PeImportPage> {
+            let mut pe = parsed(&bytes)?;
+            let mut page = PeImportPage::new(0, 16);
+            scan_ordinary_import_rows(&mut pe, &mut page, max_work, false)?;
+            Ok(page)
+        };
+        let page = scan(4)?;
+        assert_eq!(page.status, "partial");
+        assert!(page.diagnostic.unwrap().contains("scan limit reached"));
+        let page = scan(9)?;
+        assert!(!page.diagnostic.unwrap().contains("scan limit reached"));
+        // Without a null descriptor the scan ends with the file-backed
+        // bytes of the section (0x500..0x600 holds twelve descriptors).
+        for index in 8..12 {
+            put32(&mut bytes, 0x500 + index * 20 + 4, 1);
+            put32(&mut bytes, 0x500 + index * 20 + 16, 0x1000);
+        }
+        let mut pe = parsed(&bytes)?;
+        let mut page = PeImportPage::new(0, 16);
+        let error = scan_ordinary_import_rows(&mut pe, &mut page, 1000, false).unwrap_err();
+        assert!(error.to_string().contains("unterminated"));
+        Ok(())
+    }
+
+    #[test]
     fn import_index_fails_closed_for_overlapping_slots_or_partial_tables() -> Result<()> {
         for (iat, suffix) in [(0x10a0, "index-duplicate"), (0x10a4, "index-overlap")] {
             let mut bytes = mixed_import_fixture();
@@ -907,14 +1276,14 @@ pub fn read_imports(path: &Path, offset: usize, limit: usize) -> Result<PeImport
 /// Identify on-disk import slots in preferred-address coordinates on PE32+.
 /// Neither table may be incomplete, since either could claim the same slot.
 pub(crate) fn read_import_index(file: ImageInput) -> Result<Option<PeImportIndex>> {
-    read_import_index_of_width(file, 8)
+    read_import_index_of_width(file, 8, Layout::Declared)
 }
 
 /// The same index for a PE32 image (4-byte slots), for the 32-bit x86 call
 /// evidence of `crate::x86_32_abi`. The image's shared index stays PE32+
 /// only, so every earlier profile reads PE32 images as it did.
 pub(crate) fn read_pe32_import_index(file: ImageInput) -> Result<Option<PeImportIndex>> {
-    read_import_index_of_width(file, 4)
+    read_import_index_of_width(file, 4, Layout::Declared)
 }
 
 /// The `GuardCFCheckFunctionPointer` slot of a PE32 image's load
@@ -922,7 +1291,7 @@ pub(crate) fn read_pe32_import_index(file: ImageInput) -> Result<Option<PeImport
 /// offset 72), when the directory is long enough to hold it.
 pub(crate) fn read_pe32_guard_check_slot(file: ImageInput) -> Result<Option<u64>> {
     const FIELD: usize = 72;
-    let Some(mut pe) = Pe::parse(file)? else {
+    let Some(mut pe) = Pe::parse(file, Layout::Declared)? else {
         return Ok(None);
     };
     let directory = pe.directories[10];
@@ -961,7 +1330,7 @@ pub(crate) fn read_pe32_base_relocations(
     limit: usize,
 ) -> Result<Option<Pe32Relocations>> {
     const HIGHLOW: u16 = 3;
-    let Some(mut pe) = Pe::parse(file)? else {
+    let Some(mut pe) = Pe::parse(file, Layout::Declared)? else {
         return Ok(None);
     };
     let directory = pe.directories[5];
@@ -1025,8 +1394,12 @@ pub(crate) fn read_pe32_base_relocations(
     Ok(Some(out))
 }
 
-fn read_import_index_of_width(file: ImageInput, thunk_size: u32) -> Result<Option<PeImportIndex>> {
-    let Some(mut pe) = Pe::parse(file)? else {
+fn read_import_index_of_width(
+    file: ImageInput,
+    thunk_size: u32,
+    layout: Layout,
+) -> Result<Option<PeImportIndex>> {
+    let Some(mut pe) = Pe::parse(file, layout)? else {
         return Ok(None);
     };
     if pe.thunk_size != thunk_size || !(pe.directories[1].present() || pe.directories[13].present())
@@ -1133,12 +1506,24 @@ fn scan_ordinary_import_rows(
         return Ok(());
     }
     let start = pe.map(dir.rva, u64::from(dir.size))?;
+    let descriptors = match pe.layout {
+        Layout::Declared => u64::from(dir.size / 20),
+        // The loader walks descriptors to the null one and does not stop at
+        // the directory's Size, which in an import table rebuilt for a
+        // dumped image can leave the null descriptor out. The walk past
+        // Size stays inside the file bytes of the mapping that holds the
+        // table, and inside `max_work`.
+        Layout::Loaded => {
+            let (_, available) = pe.mapped(dir.rva).context("unmapped PE metadata RVA")?;
+            available / 20
+        }
+    };
     let ordinal_flag = 1_u64 << (pe.thunk_size * 8 - 1);
     let step = u64::from(pe.thunk_size);
     let mut cursor = 0;
     let mut work = 0;
     let mut skipped_bound_iat = false;
-    for index in 0..u64::from(dir.size / 20) {
+    for index in 0..descriptors {
         work += 1;
         if work > max_work {
             page.partial("import lookup scan limit reached");
@@ -1255,7 +1640,7 @@ pub(crate) fn read_exports_for_discovery(
     file: ImageInput,
     limit: usize,
 ) -> Result<(u64, PeExportPage)> {
-    let mut pe = Pe::parse(file)?.context("expected a linked PE image")?;
+    let mut pe = Pe::parse(file, Layout::Declared)?.context("expected a linked PE image")?;
     let mut page = PeExportPage {
         status: "complete",
         offset: 0,

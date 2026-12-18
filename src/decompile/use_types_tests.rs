@@ -241,8 +241,8 @@ fn an_int_result_keeps_its_cast() {
     // call fchdir; cmp eax, 0; setl al; movzx eax, al; ret. The prototype
     // returns `int`, but the text's call is its whole register: the signed
     // comparison keeps its cast.
-    let (before, after) = texts(
-        FCHDIR,
+    let graph = block(
+        Some(FCHDIR),
         &[
             &[0x83, 0xf8, 0x00],
             &[0x0f, 0x9c, 0xc0],
@@ -250,13 +250,14 @@ fn an_int_result_keeps_its_cast() {
             RET,
         ],
     );
-    println!(
-        "{before}
-----
-{after}"
-    );
+    let previous = run_with(&graph, profile::before_prototype_widths());
+    let (before, current) = texts_of(graph);
     assert!(before.contains("(int32_t)fchdir(rdi) < 0"), "{before}");
-    assert_eq!(before, after);
+    assert_eq!(before, previous.decompilation.text());
+    // The fixed prototype changes only the input declaration. Check the
+    // entire function, including the result cast, under both profiles.
+    assert!(before.contains("uint64_t rdi"), "{before}");
+    assert_eq!(current, before.replacen("uint64_t rdi", "uint32_t rdi", 1));
 }
 
 #[test]

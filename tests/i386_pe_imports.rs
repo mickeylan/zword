@@ -386,7 +386,7 @@ fn a_new_pe32_sweep_names_every_import_call_form() {
         .unwrap_or_else(|| panic!("no entry row: {rows}"));
     let encoded = row.split('\t').nth(2).expect("a pseudocode column");
     let pseudocode = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
-    // The sweep (v128, semantic row 84) names every import call form.
+    // The PE i386 sweep (v188, semantic row 84) names every import call form.
     for call in ["printf(", "CreateFileA(", "CloseHandle(v", "MessageBeep(0)"] {
         assert!(pseudocode.contains(call), "{call}: {pseudocode}");
     }

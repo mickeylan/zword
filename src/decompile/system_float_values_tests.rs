@@ -587,6 +587,7 @@ fn unread(float_handed_on: bool) -> super::return_uses::UnreadResult {
         calls: vec![ENTRY + 0x4000],
         jumps: Vec::new(),
         float_handed_on,
+        reached_calls: Default::default(),
         vector: None,
         handed_on: Vec::new(),
     }

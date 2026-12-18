@@ -1109,8 +1109,10 @@ pub fn check(ir: &FunctionIr, output: &Output, seeds: std::ops::Range<u64>) -> T
         .iter()
         .map(|line| line.text.as_str())
         .collect();
-    // The structures the struct-types layer defines above the function.
+    // The structures the struct-types layer defines above the function, and
+    // the library types the named-objects layer defines in it.
     printed.drain(..emit_text::type_definition_lines(&printed));
+    printed.drain(emit_text::library_definition_lines(&printed));
     let reprinted: Vec<&str> = recorded
         .lines
         .iter()

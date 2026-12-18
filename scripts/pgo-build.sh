@@ -17,7 +17,10 @@
 #     (ELF on Linux, PE on Windows, Mach-O on macOS), built from this checkout, so the profile is
 #     trained on code that is ours to redistribute. Its sweep is bounded by PGO_CANDIDATES;
 #   - the committed fixtures under tests/fixtures/relocatable and tests/fixtures/macho_fixups,
-#     built from the C sources next to them: ELF, Mach-O and COFF objects for x86-64 and AArch64.
+#     built from the C sources next to them: ELF, Mach-O and COFF objects for x86-64 and AArch64;
+#   - where the build orders its functions (PGO_ORDER_CODE), every other executable fixture too.
+#     They are small, so they hardly move the profile, but they run the code for PE, Mach-O,
+#     32-bit x86 and ARM images that a sweep of an ELF x86-64 binary does not reach.
 # No corpus binary (system DLLs, distribution executables, firmware) is used, and no profile is
 # committed: the profile is regenerated from the code it optimises on every build.
 #
@@ -48,7 +51,8 @@
 #                   (benchmarks/results/speed-batch11-floor). Needs binutils 2.38 or lld 15 to link
 #                   and glibc 2.36 to run; 0 leaves it out. Other targets are not affected
 #   PGO_ORDER_CODE  native Linux x86-64 GNU dist builds group the functions used in training with
-#                   the pinned toolchain's lld. Set to 0 when using a different linker.
+#                   the pinned toolchain's lld: first what sweep-run uses, last what only the
+#                   commands around it use. Set to 0 when using a different linker.
 #   PGO_INSTALL_DIR when set, zword and zword-mcp are copied there with build-info.json (profile,
 #                   PGO, features, commit, training set), the layout the benchmark harnesses read
 #                   through ZWORD_BIN_DIR (peer and mainstream comparisons) or ZWORD_BIN and
@@ -125,8 +129,14 @@ if [ -z "$profdata" ]; then
 fi
 
 case "$work" in /*|[A-Za-z]:*) ;; *) work="$root/$work" ;; esac
-rm -rf "$work/raw" "$work/train" "$work/check"
+rm -rf "$work/raw" "$work/raw-run" "$work/train" "$work/check"
 mkdir -p "$work/raw" "$work/train"
+
+order=0
+if [ "$profile" = dist ] && [ "$host" = x86_64-unknown-linux-gnu ] &&
+  [ "$target" = "$host" ] && [ "${PGO_ORDER_CODE:-1}" = 1 ]; then
+  order=1
+fi
 
 stores=${PGO_STORE_DIR:-}
 if [ -n "$stores" ]; then
@@ -183,6 +193,16 @@ inputs=("$gen")
 for f in tests/fixtures/relocatable/*.o tests/fixtures/relocatable/*.obj tests/fixtures/macho_fixups/*.dylib; do
   [ -f "$f" ] && inputs+=("$root/$f")
 done
+if [ "$order" = 1 ]; then
+  while IFS= read -r f; do
+    case "$f" in tests/fixtures/fuzz/*|tests/fixtures/relocatable/*|tests/fixtures/macho_fixups/*) continue ;; esac
+    # ELF, PE and Mach-O files by their first bytes. A universal file is swept
+    # as one of its slices, under another id, which `sweep` does not follow.
+    case "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" in
+      7f454c46|4d5a*|cffaedfe|cefaedfe) inputs+=("$root/$f") ;;
+    esac
+  done < <(find tests/fixtures -type f | LC_ALL=C sort)
+fi
 
 sweep() { # zword, input, store, extra prepare args...
   local z=$1 input=$2 store=$3; shift 3
@@ -201,7 +221,13 @@ sweep() { # zword, input, store, extra prepare args...
     echo "  $(basename "$input"): no sweep"
     return 0
   fi
-  zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
+  if [ "$order" = 1 ]; then
+    # What the sweep itself runs is kept apart, for the function order.
+    LLVM_PROFILE_FILE="$work/raw-run/%m-%p.profraw" \
+      zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
+  else
+    zword_reply --sweep "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
+  fi
   zword_reply "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > /dev/null
   echo "  $(basename "$input"): $(sed -n 's/.*"complete": *\([0-9]*\).*/complete \1/p' "$run" | head -n1)"
 }
@@ -222,24 +248,38 @@ for input in "${inputs[@]}"; do
 done
 
 echo "== merge"
-"$profdata" merge -o "$work/zword.profdata" "$work/raw"
+if [ "$order" = 1 ]; then
+  "$profdata" merge -o "$work/run.profdata" "$work/raw-run"
+  "$profdata" merge -o "$work/zword.profdata" "$work/raw" "$work/run.profdata"
+else
+  "$profdata" merge -o "$work/zword.profdata" "$work/raw"
+fi
 ls -l "$work/zword.profdata"
 
-if [ "$profile" = dist ] && [ "$host" = x86_64-unknown-linux-gnu ] &&
-  [ "$target" = "$host" ] && [ "${PGO_ORDER_CODE:-1}" = 1 ]; then
-  # Cluster the sweep's code on fewer executable pages. Order by symbol
-  # within the group so small variations in counts do not reshuffle it.
-  # The self-sweep here is ELF x86-64. Keep the arm64 and Mach-O paths
-  # missed by the small cross-target fixtures together in a second group.
-  # LLVM prefixes local names with the compilation unit and a semicolon.
-  "$profdata" show --all-functions --value-cutoff=1 "$work/zword.profdata" |
-    sed -nE 's/^  ([^;]*;)?([^ :]+):$/\2/p' | LC_ALL=C sort -u > "$work/trained.txt"
-  test -s "$work/trained.txt"
+if [ "$order" = 1 ]; then
+  # A page of code that is touched brings its neighbours into memory, so
+  # the functions that run together are placed together:
+  #   1. what sweep-run uses on the training set;
+  #   2. never run in training, but part of analysis and decompilation or
+  #      of the arm64 and Mach-O paths: a real binary uses some of them;
+  #   3. what only the other commands use (import, planning, the parser).
+  # Each group is ordered by symbol, so small variations in counts do not
+  # reshuffle it. LLVM prefixes local names with the compilation unit and
+  # a semicolon.
+  used() {
+    "$profdata" show --all-functions --value-cutoff=1 "$1" |
+      sed -nE 's/^  ([^;]*;)?([^ :]+):$/\2/p' | LC_ALL=C sort -u
+  }
+  used "$work/run.profdata" > "$work/sweep-run.txt"
+  used "$work/zword.profdata" > "$work/trained.txt"
+  test -s "$work/sweep-run.txt"
   "$profdata" show --list-below-cutoff --value-cutoff=1 "$work/zword.profdata" |
     sed -nE 's/^  ([^;]*;)?([^ :]+): \(Max = 0 .*$/\2/p' |
-    LC_ALL=C awk 'tolower($0) ~ /aarch64|arm64|yaxpeax|macho|darwin/' |
-    LC_ALL=C sort -u > "$work/cross-target.txt"
-  LC_ALL=C awk '!seen[$0]++' "$work/trained.txt" "$work/cross-target.txt" > "$work/symbols.txt"
+    LC_ALL=C awk 'tolower($0) ~ /aarch64|arm64|yaxpeax|macho|darwin|pe_eh|go_recovery|iced_x86/ ||
+      /decompile|8analysis|5image|2ir|3ssa|decomp_store|5sweep|callee/' |
+    LC_ALL=C sort -u > "$work/untrained.txt"
+  LC_ALL=C awk '!seen[$0]++' "$work/sweep-run.txt" "$work/untrained.txt" "$work/trained.txt" \
+    > "$work/symbols.txt"
   order_digest=$(sha256sum < "$work/symbols.txt" | cut -d' ' -f1)
   order_file="$work/$order_digest.order"
   cp "$work/symbols.txt" "$order_file"

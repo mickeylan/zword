@@ -734,6 +734,12 @@ enum ScanMode {
     DexBundles,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Result directories this thread listed into a [`ResultIndex`].
+    pub(crate) static INDEX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn scan_from(
     root: Option<&Path>,
     results: &Path,
@@ -741,6 +747,8 @@ fn scan_from(
     first_body: usize,
     mode: ScanMode,
 ) -> Result<ResultIndex> {
+    #[cfg(test)]
+    INDEX_SCANS.with(|scans| scans.set(scans.get() + 1));
     #[cfg(windows)]
     let local_root = root.map(Path::to_path_buf);
     #[cfg(not(windows))]
@@ -1775,17 +1783,57 @@ impl StagedBatch {
 
     /// Install a synced batch name. The caller holds its claims through the
     /// shared directory barrier that makes the name durable.
+    ///
+    /// The name holds the members and the SHA-256 of the body, so a file
+    /// that already has it is this batch: a retry finds its own link when
+    /// the directory sync after it failed. A file with the same bytes is
+    /// kept. One with other bytes is damaged and is replaced by the staged
+    /// file, as a damaged batch container is.
     pub(crate) fn link(mut self) -> Result<()> {
         ensure!(
             self.synced.load(Ordering::Relaxed),
             "sweep result batch must be synced before publication"
         );
         drop(self.file.take());
-        io_stats::timed(Op::Link, || {
+        match io_stats::timed(Op::Link, || {
             fs::hard_link(&self.temporary, &self.destination)
-        })?;
-        Ok(())
+        }) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => self.keep_or_replace(),
+            linked => Ok(linked?),
+        }
     }
+
+    fn keep_or_replace(&self) -> Result<()> {
+        let body = fs::read(&self.temporary)?;
+        let intact = || holds_exactly(&self.destination, &body).unwrap_or(false);
+        if intact() {
+            return Ok(());
+        }
+        crate::batch_pack::replace_busy(
+            || {
+                io_stats::timed(Op::Rename, || {
+                    fs::rename(&self.temporary, &self.destination)
+                })
+            },
+            intact,
+            crate::batch_pack::REPLACE_BUSY_ATTEMPTS,
+            crate::batch_pack::REPLACE_BUSY_PAUSE,
+        )
+        .with_context(|| {
+            format!(
+                "replacing damaged sweep result batch {}",
+                self.destination.display()
+            )
+        })
+    }
+}
+
+/// Whether `path` is a regular file that holds exactly `body`.
+fn holds_exactly(path: &Path, body: &[u8]) -> std::io::Result<bool> {
+    let file = crate::source_index::open_checked(path, false)?;
+    let mut held = Vec::new();
+    file.take(body.len() as u64 + 1).read_to_end(&mut held)?;
+    Ok(held == body)
 }
 
 impl Drop for StagedBatch {
@@ -2364,8 +2412,12 @@ mod tests {
         let first_group = [vec![(0, complete(7))], vec![(1, complete(9))]];
         let second_group = [vec![(2, complete(11))]];
         publish_batch(results, &first_group[1])?;
+        // The second batch was never synced, so its link is refused.
         let groups = [
-            stage_batch_group(results, &first_group)?,
+            vec![
+                stage_batch_group(results, &first_group[..1])?.remove(0),
+                stage_batch(results, &first_group[1], false)?,
+            ],
             stage_batch_group(results, &second_group)?,
         ];
 
@@ -2382,6 +2434,110 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(addresses, [7, 9, 11]);
+        Ok(())
+    }
+
+    fn stored_batches(results: &Path) -> Result<Vec<PathBuf>> {
+        fs::read_dir(results)?
+            .map(|entry| Ok(entry?.path()))
+            .collect()
+    }
+
+    #[test]
+    fn linking_an_identical_published_batch_again_keeps_the_published_file() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = staging.directory();
+        let rows = [(0, complete(7)), (1, complete(9))];
+        // Both are staged before either is linked.
+        let first = stage_compressed_batch(results, &rows)?;
+        let second = stage_compressed_batch(results, &rows)?;
+        first.sync()?;
+        second.sync()?;
+        first.publish()?;
+        let published = results.join(second.name());
+        let inode = || -> Result<u64> {
+            Ok(crate::store::trust::object_identity(&File::open(&published)?)?.inode)
+        };
+        let kept = inode()?;
+        second.publish()?;
+        // No second file, no staging file left, and not a replaced one.
+        assert_eq!(stored_batches(results)?, [published.as_path()]);
+        assert_eq!(inode()?, kept);
+
+        // A group that meets it publishes the rest of its batches.
+        let group = [rows.to_vec(), vec![(2, complete(11))]];
+        let staged = stage_compressed_batches(results, group.iter().map(Vec::as_slice))?;
+        for batch in &staged {
+            batch.sync()?;
+        }
+        publish_staged_groups(results, [staged])?;
+        assert_eq!(stored_batches(results)?.len(), 2);
+        let index = scan_batches(results, 3, 0)?;
+        let mut addresses = Vec::new();
+        index.visit_records(results, 0..3, |_, row: SweepResult| {
+            addresses.push(row.address);
+            Ok(())
+        })?;
+        assert_eq!(addresses, [7, 9, 11]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_batch_under_the_same_name_is_replaced_and_never_accepted() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = staging.directory();
+        let rows = [(0, complete(7)), (1, complete(9))];
+        publish_compressed_batch(results, &rows)?;
+        let published = stored_batches(results)?.remove(0);
+        let body = fs::read(&published)?;
+
+        let mut changed = body.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let longer = [body.as_slice(), b"x"].concat();
+        for damage in [&changed[..], &longer, &body[..body.len() - 1], b""] {
+            // The staged file was hard-linked under the name, so write a new
+            // file instead of changing the linked one in place.
+            fs::remove_file(&published)?;
+            fs::write(&published, damage)?;
+            publish_compressed_batch(results, &rows)?;
+            assert_eq!(fs::read(&published)?, body);
+            assert_eq!(stored_batches(results)?, [published.as_path()]);
+            let index = scan_batches(results, 2, 0)?;
+            index.visit_records(results, 0..2, |_, _: SweepResult| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_name_that_cannot_be_replaced_fails_the_link() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = staging.directory();
+        let rows = [(0, complete(7))];
+        let name = encode_batch(results, &rows, true)?.destination;
+        fs::create_dir(&name)?;
+        let error = publish_compressed_batch(results, &rows).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("replacing damaged sweep result batch"),
+            "{error:#}"
+        );
+        assert!(name.is_dir());
+        assert_eq!(stored_batches(results)?, [name]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_under_a_batch_name_is_replaced_by_the_batch() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = staging.directory();
+        let rows = [(0, complete(7))];
+        let encoded = encode_batch(results, &rows, true)?;
+        let elsewhere = results.join("elsewhere.tmp");
+        fs::write(&elsewhere, &encoded.body)?;
+        std::os::unix::fs::symlink(&elsewhere, &encoded.destination)?;
+        publish_compressed_batch(results, &rows)?;
+        assert!(fs::symlink_metadata(&encoded.destination)?.is_file());
+        assert_eq!(fs::read(&encoded.destination)?, encoded.body);
         Ok(())
     }
 

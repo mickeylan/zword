@@ -570,3 +570,160 @@ fn signatures_read_under_a_plans_analyzer_are_kept_apart() {
     }
     assert_eq!(signature_partition(latest), None);
 }
+
+/// A Thumb callee whose body holds a coprocessor word, and its caller.
+///
+/// `distance` of the Cortex-M fixture (0x08000040, called by the reset
+/// handler as `distance(sink, 5)`) is replaced by
+///
+/// ```text
+/// nop
+/// mcr p0, #0, r0, c5, c6, #0    @ ee05 0016
+/// bx  lr
+/// ```
+///
+/// which reads R0 and writes no core register. The lift before the Thumb
+/// coprocessor layer (bit 85) reads the word as a shifted-register
+/// operation that writes R0 from registers that are no arguments (the
+/// function prints `return 0;`), so the summary says, exactly, that the
+/// body reads no argument register, and the caller passes none. Under the layer the word
+/// is a coprocessor transfer the summary does not model: there is no exact
+/// answer and the caller keeps the registers it sets.
+#[test]
+fn a_thumb_coprocessor_callee_is_summarized_under_the_layer_its_caller_has() {
+    use crate::decompile::calls::CalleeSource;
+    use crate::decompile::pipeline::{GraphSideInfo, build_options, native};
+    use crate::decompile::profile;
+    use sha2::{Digest, Sha256};
+
+    struct Stored(StoredReads);
+    impl CalleeSource for Stored {
+        fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            self.0.argument_reads(address, convention)
+        }
+        fn closed_argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+            self.0.closed_argument_reads(address, convention, |_| None)
+        }
+    }
+
+    let mut bytes = include_bytes!("../../tests/fixtures/arm32_modes/cortex-m.elf").to_vec();
+    assert_eq!(
+        bytes[0x140..0x148],
+        [0x40, 0x1a, 0x48, 0xbf, 0x40, 0x42, 0x70, 0x47]
+    );
+    bytes[0x140..0x148].copy_from_slice(&[0x00, 0xbf, 0x05, 0xee, 0x16, 0x00, 0x70, 0x47]);
+    let scratch = crate::strings::fixtures::Scratch::new("thumb-coprocessor-callee");
+    let path = scratch.0.join("callee.elf");
+    std::fs::write(&path, &bytes).unwrap();
+    let pages = crate::image::input::PagedSnapshot::capture(
+        std::fs::File::open(&path).unwrap(),
+        bytes.len() as u64,
+        &format!("{:x}", Sha256::digest(&bytes)),
+        16,
+    )
+    .unwrap();
+    let image = Image::open_paged_snapshot(&path, pages).unwrap();
+    const CALLER: u64 = 0x0800_0010;
+    const CALLEE: u64 = 0x0800_0040;
+    let convention = CallConvention::Aapcs32;
+
+    // The shared summary keeps both lifts: the earlier one's answer, which
+    // is wrong, and the one under the layer.
+    let summary = analyze(&image, CALLEE, convention).unwrap();
+    assert_eq!((summary.direct, summary.exact), (0, true));
+    let layered = summary.thumb_coprocessors.as_deref().unwrap();
+    assert_eq!((layered.direct, layered.exact), (0, false));
+    assert_eq!(layered.thumb_coprocessors, None);
+    // A body without such a word has one answer.
+    let scale = analyze(&image, 0x0800_0038, convention).unwrap();
+    assert_eq!((scale.direct, scale.exact), (1, true));
+    assert_eq!(scale.thumb_coprocessors, None);
+
+    let mut reads = StoredReads::new(scratch.0.clone(), "unused".to_owned());
+    reads.use_owned_snapshot(image.owned_snapshot().expect("a verified capture"));
+    let callees = Stored(reads);
+    let text = |entry: u64, dispatcher: &'static profile::SemanticProfile| {
+        let graph = crate::analysis::analyze_function_with_profile(
+            &image,
+            entry,
+            LIMITS,
+            crate::analysis::AnalysisProfile::Current,
+            None,
+        )
+        .unwrap();
+        let profile = profile::for_graph(dispatcher, &graph);
+        assert_eq!(
+            profile.has_thumb_coprocessors(),
+            dispatcher.has_thumb_coprocessors()
+        );
+        let ir = crate::ir::lift_function_for_profile(&graph, profile);
+        let side = GraphSideInfo::for_semantics(&graph, profile, &callees);
+        let output = native(ir, side, profile, &build_options(profile), &callees);
+        assert_eq!(
+            output.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete
+        );
+        output.decompilation.text()
+    };
+    let before = profile::before_thumb_coprocessors();
+    let now = profile::current();
+
+    // Before the layer, both from the one shared cache and in either order:
+    // the caller drops the argument the callee reads.
+    for _ in 0..2 {
+        let old = text(CALLER, before);
+        assert!(old.contains("g_20000000 = sub_8000040();"), "{old}");
+        let new = text(CALLER, now);
+        assert!(
+            new.contains("g_20000000 = sub_8000040(g_20000000, 5) /* arguments inferred */;"),
+            "{new}"
+        );
+        // The other callee, which has no such word, is answered alike.
+        for text in [&old, &new] {
+            assert!(
+                text.contains("g_20000000 = sub_8000038(g_20000000) /* arguments inferred */;"),
+                "{text}"
+            );
+        }
+    }
+    // The scope ends with the decompilation that opened it.
+    assert_eq!(callees.0.argument_reads(CALLEE, convention), Some(0));
+    {
+        let _layer = thumb_coprocessor_reads(true);
+        assert_eq!(callees.0.argument_reads(CALLEE, convention), None);
+        assert_eq!(callees.0.argument_reads(0x0800_0038, convention), Some(1));
+        assert_eq!(
+            callees
+                .0
+                .closed_argument_reads(CALLEE, convention, |_| None),
+            None
+        );
+        {
+            let _earlier = thumb_coprocessor_reads(false);
+            assert_eq!(callees.0.argument_reads(CALLEE, convention), Some(0));
+        }
+        assert_eq!(callees.0.argument_reads(CALLEE, convention), None);
+    }
+    assert_eq!(callees.0.argument_reads(CALLEE, convention), Some(0));
+    assert_eq!(
+        callees
+            .0
+            .closed_argument_reads(CALLEE, convention, |_| None),
+        Some(0)
+    );
+
+    // What the callee prints on its own, under each.
+    let old = text(CALLEE, before);
+    assert!(
+        old.contains("uint32_t sub_8000040() {\n    return 0;"),
+        "{old}"
+    );
+    let new = text(CALLEE, now);
+    assert!(new.contains("__arm_mcr(0, 0, arm_r0, 5, 6, 0);"), "{new}");
+
+    // The callee evidence a plan records is named apart under the layer.
+    assert_ne!(
+        crate::decompile::callees::source_digest_for_profile(now.id),
+        crate::decompile::callees::source_digest_for_profile(before.id)
+    );
+}

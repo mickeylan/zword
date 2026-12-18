@@ -137,11 +137,13 @@ For both releases, the DecBench scorer used only the stored `.c` files. The 0.2.
 
 | Set | Union 0.2.1 | Union 0.2.2 | GED 0.2.2 | Type 0.2.2 | Byte 0.2.2 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Sample | 39.6% | 40.8% | 38.2% | 6.4% | 4.4% |
-| Unoptimized | 58.0% | 60.9% | 60.6% | 8.8% | 3.5% |
-| Optimized without inlining | 39.6% | 41.8% | 40.1% | 5.4% | 5.4% |
+| Sample | 36.0% | 37.2% | 35.4% | 5.1% | 4.4% |
+| Unoptimized | 55.5% | 58.2% | 58.1% | 7.6% | 3.5% |
+| Optimized without inlining | 38.0% | 40.0% | 38.7% | 4.7% | 5.4% |
 
 Union credits a perfect match in any of control flow (GED), variable types or recompiled bytes. The [score tables](../benchmarks/results/decbench-0.2.2/README.md) give the eligible counts for each metric in the local run.
+
+*Corrected 14 December 2026: the Union, GED and Type columns were scored with newer rules than the other tools' published results (0.2.2 Union 40.8%, 60.9% and 41.8%). [What changed](../benchmarks/results/decbench-0.2.2/README.md#correction-14-december-2026).*
 
 ## ARM32 and AArch64 ELF
 

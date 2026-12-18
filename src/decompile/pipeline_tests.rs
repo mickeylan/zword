@@ -1030,3 +1030,24 @@ fn only_a_bare_assumed_call_leaves_the_function_exact() {
         Some(&side)
     ));
 }
+
+#[test]
+fn a_pointer_converted_to_an_integer_leaves_the_mask() {
+    let registers = ["rdi", "rsi", "rdx"];
+    let kept = |text: &str| super::without_cast_pointers(text.lines(), &registers, 0x0307);
+    for (text, mask) in [
+        ("return (uint64_t)rdi;", 0x0206),
+        ("f((uint32_t)rsi, (int64_t)rdx);", 0x0101),
+        ("x = (a + 1) * (uint64_t)(uint32_t)rsi", 0x0105),
+        ("(uint64_t)rdi", 0x0206),
+        // No conversion of the value itself.
+        ("f(rdi, (uint8_t *)rsi, *(uint64_t*)(rdx));", 0x0307),
+        (
+            "(uint32_t)rdi[1] + (int32_t)rsi->field_1c + (int8_t)rdx.x",
+            0x0307,
+        ),
+        ("(uint64_t)rdi_1 + (uint64_t)\nrsi", 0x0307),
+    ] {
+        assert_eq!(kept(text), mask, "{text}");
+    }
+}

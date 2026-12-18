@@ -17,7 +17,11 @@ use crate::ssa::{
     Variable,
 };
 pub mod abi;
+#[cfg(test)]
+mod argument_slots_tests;
 pub mod arm32_calls;
+#[cfg(test)]
+mod arm_semantics_tests;
 #[cfg(test)]
 mod array_types_tests;
 pub mod ast;
@@ -26,7 +30,11 @@ pub mod atomic;
 mod bit_count_text_tests;
 pub(crate) mod by_value;
 #[cfg(test)]
+mod byte_run_tests;
+#[cfg(test)]
 mod call_contracts_tests;
+#[cfg(test)]
+mod call_pointer_render_tests;
 pub mod call_results;
 pub mod callee_reads;
 pub mod callees;
@@ -52,6 +60,9 @@ pub mod dce;
 mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
+mod divide_facts;
+#[cfg(test)]
+mod divide_tests;
 pub mod dom;
 pub(crate) mod elf_plt_exports;
 pub mod emit;
@@ -65,10 +76,17 @@ pub(crate) mod float_calls;
 #[cfg(test)]
 mod float_calls_tests;
 #[cfg(test)]
+mod forwarded_floats_tests;
+#[cfg(test)]
+mod frame_cursor_tests;
+#[cfg(test)]
+mod frame_local_tests;
+#[cfg(test)]
 mod frame_stack_tests;
 #[cfg(test)]
 mod globals_protos_tests;
 pub mod go_recovery;
+pub(crate) mod graph_facts;
 pub mod hir;
 pub mod id_hash;
 pub mod inferred_types;
@@ -79,7 +97,10 @@ pub mod literals;
 pub mod liveness;
 #[cfg(test)]
 mod load_reuse_tests;
+pub(crate) mod m68k_results;
 pub mod macho_cleanup;
+#[cfg(test)]
+mod named_objects_tests;
 pub mod names;
 pub mod narrow_args;
 pub mod objc_messages;
@@ -98,10 +119,13 @@ mod pe_stack_probe_tests;
 pub mod pipeline;
 pub mod profile;
 pub mod protos;
+#[cfg(test)]
+mod prototype_width_tests;
 pub mod provenance;
 pub(crate) mod readable_declarations;
 pub mod readable_text;
 pub(crate) mod resource_calls;
+mod return_targets;
 pub mod return_uses;
 pub mod rules;
 #[cfg(test)]
@@ -111,9 +135,13 @@ pub mod sccp;
 mod shared_void_exit_tests;
 pub mod simplify;
 #[cfg(test)]
+mod slot_types_tests;
+#[cfg(test)]
 mod source_conditions_tests;
 #[cfg(test)]
 mod source_expressions_tests;
+#[cfg(test)]
+mod spill_width_tests;
 pub mod ssa_build;
 mod stack;
 pub mod stack_arguments;
@@ -129,6 +157,13 @@ pub mod summary;
 pub mod switch;
 #[cfg(test)]
 mod system_float_values_tests;
+pub(crate) mod tail_entry;
+#[cfg(test)]
+mod tail_mixed_tests;
+#[cfg(test)]
+mod tail_paths_tests;
+#[cfg(test)]
+mod tail_register_tests;
 pub mod tailcall;
 pub mod tokens;
 pub mod unwind_parts;
@@ -1765,6 +1800,19 @@ fn import_annotation(target: &PeImportTarget) -> String {
     let table = match target.table {
         PeImportTable::Ordinary => "PE import",
         PeImportTable::DelayLoad => "PE delay import",
+        PeImportTable::NeRelocation => {
+            let symbol = match (&target.name, target.ordinal) {
+                (Some(name), _) => name.text.clone(),
+                (None, Some(ordinal)) => ordinal.to_string(),
+                (None, None) => "?".to_owned(),
+            };
+            let separator = if target.name.is_some() { "!" } else { "." };
+            let label = format!("{}{separator}{symbol}", target.library.text).replace("*/", "* /");
+            return format!(
+                " /* NE import {label:?} via relocated far pointer 0x{:x} */",
+                target.slot_address
+            );
+        }
     };
     let symbol = match (&target.name, target.ordinal) {
         (Some(name), _) => name.text.clone(),
@@ -4237,6 +4285,7 @@ mod tests {
                     calls: vec![0x1000],
                     jumps: Vec::new(),
                     float_handed_on: false,
+                    reached_calls: Default::default(),
                     vector: None,
                     handed_on: Vec::new(),
                 }))

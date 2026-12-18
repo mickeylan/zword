@@ -288,10 +288,15 @@ mod avr_ir;
 // More processors: Xtensa (batch 10b, sparcetc track).
 mod xtensa;
 mod xtensa_ir;
+// More processors: Motorola 68000 family (raw images, Mega Drive ROMs).
+mod m68k;
+mod m68k_ir;
 // More processors: big-endian MIPS, 32 and 64 bit (batch 10b, mipsbe track).
 mod mips64;
 mod mips64_ir;
 // Library function signatures (batch 10b, libsig track).
 pub mod libsig;
+// 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
+pub mod ne;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;

@@ -560,8 +560,14 @@ ZW_HEADER = re.compile(r"^((?:(?:const|struct|union|enum|unsigned|signed)\s+)*[A
 # name there from callee-names-v7 on, `sub_<entry>` otherwise): a C
 # identifier that cannot collide with the harness's or a callee's names.
 ZW_SELF_NAME = "zw_self_function"
+# `store_memory_lanes` is the AArch64 store of several registers' lanes (ST1 to ST4), an
+# effect zword prints under no architecture prefix. The runtime does not implement it, so
+# the replay stops there like at `load_lanes`. Its operands are never arguments of a call:
+# `reg=value` before semantic bit 84 (dropped as registers set for a call, which left a
+# call to a function that does not exist), by role from it on (`src1=v1, address=x1`,
+# which are no registers and did not compile).
 ZW_VALUE_OPS = re.compile(r"__(byte_swap|count_leading_zeros|multiply_high|repeat_lane|packed_shift_left|"
-                          r"arm32_add8_ge|arm32_select8|packed_binary|load_lanes)\w*$")
+                          r"arm32_add8_ge|arm32_select8|packed_binary|load_lanes|store_memory_lanes)\w*$")
 
 
 def zword_is_effect(name):
@@ -838,6 +844,41 @@ def zword_struct_asserts(body):
     return ZW_STRUCT.sub(asserts, body)
 
 
+ZW_LIBRARY_TYPE = re.compile(r"^(    )?(?:typedef )?((?:struct|union) (?!s_[0-9a-f]+_\d+ )(\w+)) \{\n"
+                             r"(.*?)^(?(1)    )\}(?: (\w+)(?:\[1\])?)?;", re.M | re.S)
+ZW_PAD = re.compile(r"^ +uint8_t pad_([0-9a-f]+)\[(0x[0-9a-f]+|\d+)\];$", re.M)
+
+
+def zword_library_types(body):
+    """The library types zword's named-objects layer defines (`struct stat64
+    {` ... `};`, `typedef struct __sigset_t {` ... `} sigset_t;`), each
+    followed by static assertions: each padding array sits at the offset its
+    name states, and padding at the end gives the size. The definitions at
+    the start of the function's body have its scope, so they are the ones
+    compiled, whatever zword_types.h says of the same names. One the header
+    needs stands above the function: it gets a name of the unit's own
+    (`zt_tm`)."""
+    above = [mo for mo in ZW_LIBRARY_TYPE.finditer(body) if not mo.group(1)]
+
+    def asserts(mo):
+        indent, name, tag = mo.group(1) or "", mo.group(2), mo.group(3)
+        pads = ZW_PAD.findall(mo.group(4))
+        out = mo.group(0) + "".join(
+            f"\n{indent}_Static_assert(__builtin_offsetof({name}, pad_{at}) == 0x{at}, \"{tag} pad_{at}\");"
+            for at, _ in pads)
+        if pads and mo.group(4).rstrip().endswith(f"pad_{pads[-1][0]}[{pads[-1][1]}];"):
+            size = int(pads[-1][0], 16) + int(pads[-1][1], 0)
+            out += f"\n{indent}_Static_assert(sizeof({name}) == {size:#x}, \"{tag} size\");"
+        return out
+
+    body, found = ZW_LIBRARY_TYPE.subn(asserts, body)
+    for mo in above:
+        body = sub_code(rf"\b(struct|union) {mo.group(3)}\b", rf"\1 zt_{mo.group(3)}", body)
+        if mo.group(5):
+            body = sub_code(rf"\b{mo.group(5)}\b", f"zt_{mo.group(5)}", body)
+    return body, found
+
+
 def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, keeps_rax=lambda name: False):
     """lines: zword's text; resolve(name) -> canonical callee; exits:
     canonical callees that do not return; jumps_via_rax(name): the callee is
@@ -894,6 +935,9 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
     if ZW_STRUCT.search(body):
         body = zword_struct_asserts(body)
         notes.append("structures the text defines checked field by field with static assertions")
+    body, library = zword_library_types(body)
+    if library:
+        notes.append("library types the text defines compiled from its own definitions")
     if abi == L.ABI_MS:
         # Windows is LLP64: a C `long` zword prints from a prototype is 32
         # bits there; the harness compiles for x86-64 Linux, where it is 64.
@@ -1006,8 +1050,9 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
             if not m:
                 raise TranslationError(f"effect argument without a register: {a.strip()[:40]}")
             (outs if m.group(1) else reads).append((m.group(2), m.group(3).strip()))
-        # A vector register's field holds all 128 bits.
-        fields = ", ".join(f".{r} = ({'zw_u128' if re.match(r'(xmm|v)[0-9]+$', r) else 'zr_u64'})({v})"
+        # A vector register's field holds all 128 bits, as does an ARM
+        # effect's operand by role (`src1=v1`), which may be one.
+        fields = ", ".join(f".{r} = ({'zw_u128' if re.match(r'((xmm|v)[0-9]+|src[1-4])$', r) else 'zr_u64'})({v})"
                            for r, v in reads)
         mask = " | ".join(f"ZW_HAS({r})" for r, _ in reads) or "0"
         state = f"zw_effect(\"{name[2:]}\", (zw_state){{{fields}{', ' if fields else ''}.set = {mask}}})"

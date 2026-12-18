@@ -762,6 +762,7 @@ fn admit_capsule_directory(file: &File) -> io::Result<()> {
         crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
     )?;
     let metadata = file.metadata()?;
+    // SAFETY: geteuid takes no arguments and always succeeds.
     if (metadata.uid() != unsafe { libc::geteuid() } && metadata.uid() != 0)
         || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
     {
@@ -782,6 +783,7 @@ fn admit_capsule_file(file: &File) -> Result<()> {
     .context("capsule file failed the macOS path trust check")?;
     let metadata = file.metadata()?;
     ensure!(
+        // SAFETY: geteuid takes no arguments and always succeeds.
         metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
         "capsule file is not owner-only"
     );
@@ -2888,8 +2890,10 @@ fn rename_native_tree_as(staged: &Path, target: &Destination, bootstrap_mode: bo
     // statically (1.2.5) has none, so a static musl build could not link.
     // The call exists since Linux 3.15; an older kernel answers ENOSYS,
     // which std maps to Unsupported, as the wrapper's failure did.
-    // Both buffers are live C strings. The pinned directory descriptor
-    // supplies both relative names, and the kernel rejects any incumbent.
+    // The pinned directory descriptor supplies both relative names, and the
+    // kernel rejects any incumbent.
+    // SAFETY: these are the five arguments of renameat2. `target` keeps the
+    // directory open, and `old` and `new` are C strings that outlive the call.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,

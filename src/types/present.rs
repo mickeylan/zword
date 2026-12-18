@@ -504,6 +504,17 @@ fn struct_pointees<'a>(
     pointees
 }
 
+/// Convert a displayed frame displacement back to the entry stack
+/// coordinate used by saved variable placements, including split slots.
+fn frame_slot_offset(name: &str) -> Option<i64> {
+    let (suffix, base) = match name.strip_prefix("var_") {
+        Some(hex) => (hex, -8i64),
+        None => (name.strip_prefix("local_")?, 0),
+    };
+    let hex = suffix.split_once('_').map_or(suffix, |(hex, _)| hex);
+    base.checked_sub(i64::from_str_radix(hex, 16).ok()?)
+}
+
 /// The bytes of each frame slot and global the inferred-types layer names
 /// (`local_<hex>`, `local_<hex>_<bits>`, `g_<hex>`), read from their
 /// declarations: `uint32_t local_24, local_c;`, `extern uint64_t g_6b4f0;`,
@@ -517,7 +528,10 @@ fn named_widths<'l>(
     let named = |name: &str| {
         let hex =
             |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
-        match name.strip_prefix("local_") {
+        match name
+            .strip_prefix("local_")
+            .or_else(|| name.strip_prefix("var_"))
+        {
             Some(rest) => match rest.split_once('_') {
                 Some((offset, bits)) => {
                     hex(offset) && !bits.is_empty() && bits.bytes().all(|b| b.is_ascii_digit())
@@ -2409,9 +2423,7 @@ impl Context<'_> {
         let mut typed = None;
         let (text, kind) = match kind {
             TokenKind::Local => {
-                let hex = name.strip_prefix("local_")?;
-                let hex = hex.split_once('_').map_or(hex, |(hex, _)| hex);
-                let offset = i64::from_str_radix(hex, 16).ok()?.checked_neg()?;
+                let offset = frame_slot_offset(name)?;
                 let var = self.slots.get(&offset)?.clone();
                 if self.size_of(&var.ty) != Some(size) {
                     return None;
@@ -4145,6 +4157,20 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_pointer_names_retain_entry_stack_placements() {
+        let widths = named_widths(
+            ["uint32_t var_c, local_c;", "uint64_t var_8_64;"].into_iter(),
+            8,
+        );
+        assert_eq!(widths["var_c"], 4);
+        assert_eq!(widths["var_8_64"], 8);
+        assert_eq!(frame_slot_offset("var_c"), Some(-20));
+        assert_eq!(frame_slot_offset("local_c"), Some(-12));
+        assert_eq!(frame_slot_offset("var_8_64"), Some(-16));
+        assert_eq!(frame_slot_offset("var_7fffffffffffffff"), None);
+    }
     use crate::{
         annotations::{Entry, Source},
         decompile::{origin::Basis, tokens::Token},

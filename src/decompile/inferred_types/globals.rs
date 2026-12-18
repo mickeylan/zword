@@ -10,7 +10,7 @@ use super::{Inferred, Owner, Pass, Place, User};
 use crate::ir::BinaryOp;
 
 /// Globals are named from this address up: lower constants are no data.
-const MIN_GLOBAL: u128 = 0x1000;
+pub(super) const MIN_GLOBAL: u128 = 0x1000;
 
 impl Pass<'_> {
     /// The array-types layer: arrays at fixed addresses. An address
@@ -78,7 +78,7 @@ impl Pass<'_> {
                 continue;
             }
             let readers = self.printed.of(id);
-            let mut widths: Vec<u16> = Vec::new();
+            let mut widths = 0u16;
             let mut plain = !readers.is_empty();
             for &reader in readers {
                 match reader {
@@ -93,18 +93,19 @@ impl Pass<'_> {
                                 _ => true,
                             };
                             plain &= stored;
-                            widths.push(bits);
+                            widths |= bits;
                         }
                         _ => plain = false,
                     },
                     _ => plain = false,
                 }
             }
-            widths.sort_unstable();
-            widths.dedup();
-            let [bits] = widths[..] else {
+            // Each permitted width is one distinct bit. No width, or
+            // several different widths, does not establish an element.
+            if !widths.is_power_of_two() {
                 continue;
-            };
+            }
+            let bits = widths;
             if !plain {
                 refused.push(base);
                 continue;
@@ -178,7 +179,12 @@ impl Pass<'_> {
         let pointer = |decl: Option<super::Decl>| {
             matches!(
                 decl,
-                Some(super::Decl::Pointer(_) | super::Decl::Struct(_) | super::Decl::String)
+                Some(
+                    super::Decl::Pointer(_)
+                        | super::Decl::VoidPointer
+                        | super::Decl::Struct(_)
+                        | super::Decl::String
+                )
             )
         };
         match (self.tree.var(id), &value.op) {

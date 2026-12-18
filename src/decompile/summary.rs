@@ -322,6 +322,171 @@ pub(super) fn real_uses(
     used
 }
 
+/// Semantic bit 114: the stack arguments of a 32-bit x86 (PE) or AAPCS32
+/// function, beyond what [`summarize`] lists. [`summarize`] takes a slot
+/// for an argument only when the body never stores to it, so an argument
+/// the body also changes (`while (n--)`) was read but not declared.
+///
+/// - A slot is an argument when some path from the entry reads it before a
+///   store covers it: the value read is then the caller's.
+/// - A 32-bit x86 function that returns with `ret N` removes N bytes of
+///   arguments: N / 4 slots, read or not.
+/// - The slots before the last one are arguments too.
+///
+/// Each slot is one word. Nothing in the lifted code of either target reads
+/// two stack words as one value, so an argument of 64 bits is not told from
+/// two of 32.
+pub(crate) fn argument_slots(
+    summary: &mut FunctionSummary,
+    function: &Function,
+    calls: &CallTable,
+    call_boundaries: bool,
+) {
+    let Some(convention) = summary.convention else {
+        return;
+    };
+    let popped = match convention {
+        CallConvention::I386(call) if call.callee_pops % 4 == 0 => {
+            usize::from(call.callee_pops / 4)
+        }
+        CallConvention::I386(_) | CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => 0,
+        _ => return,
+    };
+    let Some(base) = incoming_stack_base(convention) else {
+        return;
+    };
+    let word = super::calls::stack_argument_slot_bytes(convention);
+    let listed = summary
+        .params
+        .iter()
+        .filter(|param| matches!(param.place, ParamPlace::Stack { .. }))
+        .count();
+    // A count past the slots listed here would be cut short: such a
+    // function keeps the slots its body reads.
+    let mut count = listed.max(if popped <= MAX_STACK_PARAMETERS {
+        popped
+    } else {
+        0
+    });
+    let sp = stack_pointer(convention).and_then(|root| register(function, root));
+    if let Some(sp) = sp {
+        let slots = |address: ValueId, bits: u16| {
+            let start = entry_stack_offset(function, address, sp)?.checked_sub(base)?;
+            let end = start.checked_add(i64::from(bits.div_ceil(8)))?;
+            (start >= 0 && end > start && end <= word * MAX_STACK_PARAMETERS as i64)
+                .then_some((start, end))
+        };
+        // Which accesses reach an argument slot, in block order: the bytes,
+        // and whether the access stores.
+        let mut accesses: Vec<Vec<(i64, i64, bool)>> = vec![Vec::new(); function.blocks.len()];
+        let mut any = false;
+        let mut used: Option<Vec<bool>> = None;
+        for (block, found) in function.blocks.iter().zip(&mut accesses) {
+            for &id in &block.body {
+                let value = function.value(id);
+                let (access, store) = match value.op {
+                    Op::Load { addr, .. } => (slots(addr, value.bits), false),
+                    Op::Store { addr, v, .. } => (slots(addr, function.value(v).bits), true),
+                    _ => continue,
+                };
+                let Some((start, end)) = access else {
+                    continue;
+                };
+                // A load nothing printed reads, such as a restore, reads no
+                // argument.
+                if !store
+                    && !used.get_or_insert_with(|| real_uses(function, calls, call_boundaries))
+                        [id as usize]
+                {
+                    continue;
+                }
+                any = true;
+                found.push((start, end, store));
+            }
+        }
+        if any {
+            let whole = (1u32 << MAX_STACK_PARAMETERS) - 1;
+            // The slots some path reaches each block with that nothing has
+            // stored to: the caller's values.
+            let mut entering = vec![0u32; function.blocks.len()];
+            if let Some(first) = entering.first_mut() {
+                *first = whole;
+            }
+            let mut read = 0u32;
+            let mut changed = true;
+            let mut rounds = 0;
+            while changed && rounds <= function.blocks.len() + 1 {
+                changed = false;
+                rounds += 1;
+                for (index, block) in function.blocks.iter().enumerate() {
+                    let mut live = entering[index];
+                    for &pred in &block.preds {
+                        live |= entering.get(pred as usize).copied().map_or(0, |state| {
+                            state & !stored_slots(&accesses[pred as usize], word)
+                        });
+                    }
+                    if live != entering[index] {
+                        entering[index] = live;
+                        changed = true;
+                    }
+                }
+            }
+            for (index, found) in accesses.iter().enumerate() {
+                let mut live = entering[index];
+                for &(start, end, store) in found {
+                    if store {
+                        live &= !stored_slots(&[(start, end, true)], word);
+                    } else {
+                        for slot in start / word..=(end - 1) / word {
+                            read |= live & (1 << slot);
+                        }
+                    }
+                }
+            }
+            count = count.max((u32::BITS - read.leading_zeros()) as usize);
+        }
+    }
+    if count == listed {
+        return;
+    }
+    summary
+        .params
+        .retain(|param| !matches!(param.place, ParamPlace::Stack { .. }));
+    // The register positions come before the first stack argument.
+    for root in argument_registers(convention) {
+        if !summary.params.iter().any(|param| param.name == *root) {
+            summary.params.push(Param {
+                place: ParamPlace::Register(register(function, root).unwrap_or(VarId::MAX)),
+                name: (*root).to_owned(),
+                confidence: Confidence::Low,
+            });
+        }
+    }
+    for slot in 0..count {
+        let offset = (base + word * slot as i64) as u32;
+        summary.params.push(Param {
+            place: ParamPlace::Stack { offset },
+            name: format!("stack_{offset:x}"),
+            confidence: Confidence::Low,
+        });
+    }
+}
+
+/// The argument slots (bit `i` for slot `i`) that stores among `accesses`
+/// write whole.
+fn stored_slots(accesses: &[(i64, i64, bool)], word: i64) -> u32 {
+    let mut stored = 0;
+    for &(start, end, store) in accesses {
+        if store {
+            let (first, last) = ((start + word - 1) / word, end / word);
+            for slot in first..last {
+                stored |= 1 << slot;
+            }
+        }
+    }
+    stored
+}
+
 /// Summarise a simplified function under the convention of its image.
 ///
 /// With `float_parameters` (semantic rows 74 and 83) the parameters the

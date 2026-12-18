@@ -79,8 +79,10 @@ pub(super) fn publish(
             .as_bytes(),
     )?;
     let parent = target.directory.as_raw_fd();
-    // The relative dot resolves from the pinned parent. O_TMPFILE needs a
-    // mode argument and remains linkable when opened without O_EXCL.
+    // The relative dot resolves from the pinned parent. O_TMPFILE remains
+    // linkable when opened without O_EXCL.
+    // SAFETY: `target` keeps the directory open, and the name is a C string
+    // literal. O_TMPFILE makes openat read a mode, which is passed.
     let fd = unsafe {
         openat(
             parent,
@@ -100,7 +102,8 @@ pub(super) fn publish(
         }
         return Err(error).context("creating the unnamed packed store writer");
     }
-    // A successful openat gives this process sole ownership of a new fd.
+    // SAFETY: a successful openat gives this process sole ownership of a new
+    // descriptor.
     let mut writer = unsafe { File::from_raw_fd(fd) };
     writer.write_all(bytes)?;
     writer.write_all(seal.as_bytes())?;
@@ -125,8 +128,10 @@ pub(super) fn publish(
         same_file_version(&expected, &writer.metadata()?),
         "unnamed packed store writer changed"
     );
-    // Both descriptors stay live. AT_EMPTY_PATH attaches the writer's own
-    // inode at a name relative to the pinned parent, preserving incumbents.
+    // AT_EMPTY_PATH attaches the writer's own inode at a name relative to the
+    // pinned parent, preserving incumbents.
+    // SAFETY: `writer` and `target` keep both descriptors open, and both names
+    // are C strings that outlive the call.
     let linked = unsafe {
         linkat(
             writer.as_raw_fd(),

@@ -43,6 +43,17 @@
 //!   it, and nothing else can reach the entry ([`SecondResult::Overwritten`]:
 //!   no other branch to it, no `adr` or `adrp` of its page, no pointer of the
 //!   image to it, no export, not the entry point): no.
+//!   Under semantic profile bit 92 (`PassSet::PAIR_RESULT_CALLS`) an x86-64
+//!   call that a caller reaches with RDX untouched is no overwrite: RDX is
+//!   the callee's third argument register
+//!   ([`SecondResult::RdxReachesCalls`]). The straight code reaching a
+//!   callee whose prototype takes three or more integer arguments says
+//!   yes. Each reached callee proven not to read it (a prototype of fewer,
+//!   not variadic; a body of the image that writes RDX or returns before
+//!   reading it) leaves the answer the callers gave without the call.
+//!   Anything else (a variadic callee, a call through a pointer, a body
+//!   that reads RDX, which a variadic function's register save does too)
+//!   says nothing either way.
 //!
 //! Where the evidence says no, nothing is observed and the text is the
 //! text of the layer below. Where it says yes, every return shows the pair
@@ -151,6 +162,7 @@ pub(crate) fn plan(
     x1_past_branches: bool,
     a64_gaps: bool,
     call_reads: bool,
+    unread_view: super::return_uses::UnreadView,
 ) -> Option<Plan> {
     let convention = PairConvention::of(convention)?;
     let (written, returns) = written_returns(ir, convention);
@@ -167,8 +179,9 @@ pub(crate) fn plan(
         past_branches,
         extensions: a64_gaps,
         call_reads: call_reads && convention == PairConvention::Aapcs64,
+        rdx_calls: unread_view.second_calls && convention == PairConvention::SysVAmd64,
     };
-    let evidence = evidence(ir, callees, call_boundaries, view)?;
+    let evidence = evidence(ir, callees, call_boundaries, view, unread_view)?;
     if evidence == Evidence::Returned {
         return Some(Plan {
             convention,
@@ -777,12 +790,17 @@ fn writes_root(effect: &Effect, schema: u32, root: &str) -> bool {
 /// function wrote, under semantic profile bit 67. `view.extensions`: a read
 /// by an instruction only the extension decoder classifies
 /// ([`SecondResult::ReadThroughExtension`]) counts as the read it is, under
-/// semantic profile bit 69.
+/// semantic profile bit 69. `view.rdx_calls`: an x86-64 call reached with
+/// RDX untouched ([`SecondResult::RdxReachesCalls`]) is judged by what its
+/// callee does with its third argument, under semantic profile bit 92;
+/// `unread_view` is what the profile reads of the callers' unread-result
+/// evidence.
 fn evidence(
     ir: &FunctionIr,
     callees: &dyn CalleeSource,
     call_boundaries: bool,
     view: SecondResultView,
+    unread_view: super::return_uses::UnreadView,
 ) -> Option<Evidence> {
     let entry = ir.entry;
     if let Some(prototype) = callees.prototype(&Callee::Address(entry))
@@ -812,8 +830,13 @@ fn evidence(
     // The call-boundaries layer: callers outside the image may read what
     // an exported function leaves in either register.
     let outside = || call_boundaries && callees.exported_entry(entry);
-    if callees.unread_result(entry).is_some_and(|unread| {
+    // Only `ReachedCalls::second` is read here.
+    let unread_view = unread_view.without_float_calls();
+    if super::return_uses::unread_result_for(callees, entry, unread_view).is_some_and(|unread| {
         own_jumps(&unread.jumps)
+            // RDX that reaches a call is not known to be unread: the
+            // second-register evidence below says what the callee does.
+            && !(view.rdx_calls && unread.reached_calls.visible(unread_view).second)
             && !(call_boundaries
                 && (super::return_uses::called_outside(callees, entry, &unread.handed_on)
                     || super::return_uses::rdx_forwarded_outside(callees, entry)))
@@ -829,6 +852,30 @@ fn evidence(
             Some(Evidence::Returned)
         }
         Some(SecondResult::Unread { jumps, .. }) if own_jumps(jumps) && !outside() => None,
+        Some(SecondResult::RdxReachesCalls {
+            reached,
+            unresolved,
+            otherwise,
+        }) if view.rdx_calls => {
+            let mut unknown = *unresolved;
+            for call in reached {
+                match reads_third_argument(callees, call) {
+                    // The compiler set every argument of the call, and it
+                    // left RDX to the function's result.
+                    Some(true) if call.straight => return Some(Evidence::Returned),
+                    Some(true) | None => unknown = true,
+                    Some(false) => {}
+                }
+            }
+            match otherwise.as_deref() {
+                Some(SecondResult::Unread { jumps, .. })
+                    if !unknown && own_jumps(jumps) && !outside() =>
+                {
+                    None
+                }
+                _ => Some(Evidence::Unknown),
+            }
+        }
         Some(SecondResult::CallReaches { calls }) if view.call_reads => {
             if calls
                 .iter()
@@ -903,6 +950,62 @@ pub(crate) fn reads_second_argument(callees: &dyn CalleeSource, callee: u64) -> 
         .is_some_and(|mask| mask & 0b10 != 0)
 }
 
+/// Whether the call `reached` reads RDX as its third integer argument
+/// under the System V AMD64 convention: `Some(true)` when the callee's
+/// prototype takes three or more integer register arguments before any it
+/// cannot place; `Some(false)` when the prototype takes fewer and is not
+/// variadic, or, with no prototype, the callee is code of the image whose
+/// body writes RDX, returns or traps before reading it
+/// (`ReachedCall::reads`); `None` otherwise. A body that reads RDX is not
+/// taken for a callee with a third argument: a variadic function saves
+/// every argument register on entry.
+pub(crate) fn reads_third_argument(
+    callees: &dyn CalleeSource,
+    reached: &ReachedCall,
+) -> Option<bool> {
+    let callee = if reached.slot {
+        Callee::Slot(reached.callee)
+    } else {
+        Callee::Address(reached.callee)
+    };
+    if let Some(prototype) = callees.prototype(&callee) {
+        if matches!(prototype.row, RESERVED_ARC_ROW | RESERVED_DARWIN_ROW) {
+            return (prototype.parameters >= 3).then_some(true);
+        }
+        let row =
+            protos::by_row_id(protos::RowId(prototype.row)).filter(|row| !row.is_unprototyped())?;
+        let mut integers = 0u32;
+        for param in row.params() {
+            match param.ty.resolved().kind() {
+                TypeKind::Int(kind) => {
+                    integers += if kind.bytes(DataModel::Lp64) == 16 {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                TypeKind::Bool
+                | TypeKind::Pointer { .. }
+                | TypeKind::Enum(_)
+                | TypeKind::Handle
+                | TypeKind::VaList
+                | TypeKind::Function(_) => integers += 1,
+                TypeKind::Float(_) => {}
+                // An aggregate may take registers or none.
+                _ => return None,
+            }
+            if integers >= 3 {
+                return Some(true);
+            }
+        }
+        return (!row.is_variadic()).then_some(false);
+    }
+    match reached.reads {
+        Some(false) => Some(false),
+        _ => None,
+    }
+}
+
 /// Which [`SecondResult`] answers a profile reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecondResultView {
@@ -916,6 +1019,10 @@ pub struct SecondResultView {
     /// [`SecondResult::CallReaches`] and [`SecondResult::Overwritten`]
     /// (semantic profile bit 72).
     pub call_reads: bool,
+    /// [`SecondResult::RdxReachesCalls`] (semantic profile bit 92); a
+    /// profile without it is given the answer that takes each reached call
+    /// for an overwrite, as before.
+    pub rdx_calls: bool,
 }
 
 /// What a callee source answers for `second_result`: `answer`, but no
@@ -925,11 +1032,19 @@ pub struct SecondResultView {
 /// `view.extensions` (bit 69), and no [`SecondResult::CallReaches`] or
 /// [`SecondResult::Overwritten`] without `view.call_reads` (bit 72), so a
 /// profile before the bit reads, and records, what it read before the
-/// answer existed.
+/// answer existed. A [`SecondResult::RdxReachesCalls`] without
+/// `view.rdx_calls` (bit 92) is the answer it wraps, seen by the same
+/// rules.
 pub(crate) fn visible_second_result(
     answer: Option<std::sync::Arc<SecondResult>>,
     view: SecondResultView,
 ) -> Option<std::sync::Arc<SecondResult>> {
+    let answer = match answer.as_deref() {
+        Some(SecondResult::RdxReachesCalls { otherwise, .. }) if !view.rdx_calls => otherwise
+            .as_deref()
+            .map(|inner| std::sync::Arc::new(inner.clone())),
+        _ => answer,
+    };
     answer.filter(|answer| match **answer {
         SecondResult::Forwarded { .. } => view.call_boundaries,
         SecondResult::ReadPastBranch { .. } => view.past_branches,
@@ -1204,6 +1319,43 @@ pub enum SecondResult {
     /// reading it, and nothing else may reach the entry (x86-64 only, from
     /// the same address evidence as `return_uses::UnreadResult`).
     Unread { calls: Vec<u64>, jumps: Vec<u64> },
+    /// No caller's code reads RDX as [`SecondResult::Read`] says, but the
+    /// code after some call of the function reaches the calls `reached`
+    /// (at most [`MAX_REACHED_CALLS`]) before anything writes RDX: each is
+    /// handed what the function left there as its third integer argument
+    /// (x86-64 only). `unresolved`: so is a call through a register or a
+    /// computed address, or more calls than are listed. `otherwise` is the
+    /// answer that takes each of those calls for an overwrite of RDX
+    /// ([`SecondResult::Unread`], [`SecondResult::Forwarded`] or none),
+    /// which is what a profile before semantic bit 92 is given.
+    RdxReachesCalls {
+        reached: Vec<ReachedCall>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unresolved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        otherwise: Option<Box<SecondResult>>,
+    },
+}
+
+/// A call that the code after a call of a function reaches while RDX is
+/// as that function left it ([`SecondResult::RdxReachesCalls`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachedCall {
+    /// The call of the function.
+    pub call: u64,
+    /// The reached call's target, or the slot `call [rip + slot]` loads it
+    /// from when `slot` is set.
+    pub callee: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slot: bool,
+    /// Every path from `call` runs the same instructions up to the reached
+    /// call: no transfer of control lies between.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub straight: bool,
+    /// For a callee that is code of the image: whether its body reads RDX
+    /// as it found it (`return_uses::CallerIndex::callee_reads_rdx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<bool>,
 }
 
 /// The direct calls (`bl`) of one AArch64 image, read once from its bytes,

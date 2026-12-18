@@ -118,8 +118,37 @@ pub struct StackBuffer {
 impl StackBuffer {
     /// `buf_<offset>`, the offset below the entry stack pointer in hex.
     pub fn name(&self) -> String {
-        format!("buf_{:x}", self.offset.unsigned_abs())
+        self.name_as(BufferNames::Buffer)
     }
+
+    /// The buffer's name under `names`. Semantic bit 125 names a buffer
+    /// as the function's other frame locals are named: `var_<hex>` below
+    /// an established x86-64 frame pointer, otherwise `local_<hex>` below
+    /// the entry stack pointer. The declaration's comment still says it is
+    /// a buffer and which call sized it.
+    pub fn name_as(&self, names: BufferNames) -> String {
+        match names {
+            BufferNames::FramePointer if self.offset < -8 => {
+                format!("var_{:x}", (self.offset + 8).unsigned_abs())
+            }
+            BufferNames::FramePointer | BufferNames::Entry => {
+                format!("local_{:x}", self.offset.unsigned_abs())
+            }
+            BufferNames::Buffer => format!("buf_{:x}", self.offset.unsigned_abs()),
+        }
+    }
+}
+
+/// How the text names its stack buffers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BufferNames {
+    /// `buf_<hex>` below the entry stack pointer (before bit 125).
+    #[default]
+    Buffer,
+    /// `local_<hex>` below the entry stack pointer, as the frame locals.
+    Entry,
+    /// `var_<hex>` below the saved frame pointer, as the frame locals.
+    FramePointer,
 }
 
 /// What the layer adds to one function's typing.
@@ -135,6 +164,9 @@ pub struct Readable {
     /// structure pointer parameter, by entry offset, with the bytes of
     /// the structure (`library_types::stack_aggregates`).
     pub aggregates: Vec<(i64, u64)>,
+    /// The named-objects layer: the frame objects declared with a library
+    /// type (`library_types::named_objects`).
+    pub objects: Vec<super::library_types::named_objects::NamedObject>,
 }
 
 /// The value whose low `from` bits an exact sign-extension idiom of `id`

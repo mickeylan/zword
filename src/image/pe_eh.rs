@@ -323,7 +323,9 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
     let mut previous_end = 0;
     let mut unwind_rvas = Vec::new();
     let mut runtimes = BTreeMap::new();
-    let mut declared_ranges = BTreeMap::new();
+    // Ascending, as the rows are taken: the map kept for the image is made
+    // from them at once, with full nodes.
+    let mut declared_ranges = Vec::new();
     // The Windows loader sorts the exception directory by BeginAddress
     // when it maps an image, so a table Go's linker wrote out of order is
     // still what the process runs. Row order in the file carries no per-row
@@ -346,7 +348,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
             let owner_end = base
                 .checked_add(end)
                 .ok_or("PE exception owner address overflow")?;
-            declared_ranges.insert(owner_start, owner_end);
+            declared_ranges.push((owner_start, owner_end));
         }
         if unwind != 0 && unwind.is_multiple_of(4) {
             unwind_rvas.push(unwind);
@@ -480,7 +482,7 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
         let _ = image
             .function_evidence
             .pe_x64_declared_unwind_ranges
-            .set(declared_ranges);
+            .set(declared_ranges.into_iter().collect());
     }
     let mut handler_slots = BTreeMap::new();
     let mut results = BTreeMap::new();

@@ -49,7 +49,11 @@ pub(crate) fn facts(
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> UnwindFacts {
     let mut cies: BTreeMap<u64, Option<Cie>> = BTreeMap::new();
-    let mut found = UnwindFacts::default();
+    // The rows found, in turn. The sets are made from them at once, with
+    // full nodes: inserting them one by one leaves many nodes about half
+    // full.
+    // A later row for a start replaces an earlier one, as an insert would.
+    let (mut fragments, mut without_handlers, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
     for &(start, fde) in rows {
         let Some(bytes) = read(fde, ENTRY_BYTES) else {
             continue;
@@ -71,20 +75,20 @@ pub(crate) fn facts(
             continue;
         }
         if !entry.lsda {
-            found.without_handlers.insert(start);
+            without_handlers.push(start);
         }
         if entry.range > 0 {
-            found
-                .ranges
-                .insert(start, start.saturating_add(entry.range));
+            ranges.push((start, start.saturating_add(entry.range)));
         }
         if entry.legacy_fragment && cie.standard_entry && entry.range > 0 {
-            found
-                .fragments
-                .insert(start, start.saturating_add(entry.range));
+            fragments.push((start, start.saturating_add(entry.range)));
         }
     }
-    found
+    UnwindFacts {
+        fragments: fragments.into_iter().collect(),
+        without_handlers: without_handlers.into_iter().collect(),
+        ranges: ranges.into_iter().collect(),
+    }
 }
 
 /// The parts of an FDE this module reads.

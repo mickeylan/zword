@@ -1,0 +1,549 @@
+//! NE modules built from bytes: the parser, the relocation pass, hostile
+//! headers and tables, and the analysis path from the image to pseudocode.
+
+use super::*;
+use crate::analysis::{InstructionDecoder, InstructionSet, Limits};
+use crate::image::Image;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+
+const NE: usize = 0x40;
+const SHIFT: u16 = 4;
+
+/// One segment of a built module.
+struct Seg {
+    flags: u16,
+    data: Vec<u8>,
+    relocations: Vec<[u8; 8]>,
+    memory_size: u16,
+}
+
+fn code(data: &[u8], relocations: Vec<[u8; 8]>) -> Seg {
+    Seg {
+        flags: if relocations.is_empty() { 0 } else { 0x0100 },
+        data: data.to_vec(),
+        relocations,
+        memory_size: 0,
+    }
+}
+
+fn put16(bytes: &mut [u8], at: usize, value: u16) {
+    bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn align(bytes: &mut Vec<u8>) {
+    while bytes.len() % (1 << SHIFT) != 0 {
+        bytes.push(0);
+    }
+}
+
+/// An MZ stub, the NE header, the segment table, the module reference and
+/// imported names tables, the entry table, then each segment's data and
+/// relocation records.
+fn module(segments: &[Seg], entry: (u16, u16), modules: &[&str], entry_table: &[u8]) -> Vec<u8> {
+    let mut file = vec![0_u8; NE + 0x40];
+    file[..2].copy_from_slice(b"MZ");
+    file[0x3c..0x40].copy_from_slice(&(NE as u32).to_le_bytes());
+    file[NE..NE + 2].copy_from_slice(b"NE");
+    file[NE + 2] = 5;
+    let segment_table = 0x40;
+    file.resize(NE + segment_table + 8 * segments.len(), 0);
+    let modref = file.len() - NE;
+    file.resize(file.len() + 2 * modules.len(), 0);
+    let names = file.len() - NE;
+    file.push(0);
+    for (index, name) in modules.iter().enumerate() {
+        let offset = (file.len() - NE - names) as u16;
+        put16(&mut file, NE + modref + index * 2, offset);
+        file.push(name.len() as u8);
+        file.extend_from_slice(name.as_bytes());
+    }
+    // A name imported by name, at offset `file.len() - names` of the table.
+    let entry_at = file.len() - NE;
+    file.extend_from_slice(entry_table);
+    put16(&mut file, NE + 0x04, entry_at as u16);
+    put16(&mut file, NE + 0x06, entry_table.len() as u16);
+    put16(&mut file, NE + 0x14, entry.1);
+    put16(&mut file, NE + 0x16, entry.0);
+    put16(&mut file, NE + 0x1c, segments.len() as u16);
+    put16(&mut file, NE + 0x1e, modules.len() as u16);
+    put16(&mut file, NE + 0x22, segment_table as u16);
+    put16(&mut file, NE + 0x28, modref as u16);
+    put16(&mut file, NE + 0x2a, names as u16);
+    put16(&mut file, NE + 0x32, SHIFT);
+    file[NE + 0x36] = 2;
+    for (index, segment) in segments.iter().enumerate() {
+        align(&mut file);
+        let sector = (file.len() >> SHIFT) as u16;
+        let row = NE + segment_table + index * 8;
+        put16(&mut file, row, sector);
+        put16(&mut file, row + 2, segment.data.len() as u16);
+        put16(&mut file, row + 4, segment.flags);
+        put16(&mut file, row + 6, segment.memory_size);
+        file.extend_from_slice(&segment.data);
+        if segment.flags & 0x0100 != 0 {
+            file.extend_from_slice(&(segment.relocations.len() as u16).to_le_bytes());
+            for record in &segment.relocations {
+                file.extend_from_slice(record);
+            }
+        }
+    }
+    file
+}
+
+/// A far-pointer record (source type 3).
+fn far(kind: u8, place: u16, a: u16, b: u16) -> [u8; 8] {
+    let [p0, p1] = place.to_le_bytes();
+    let [a0, a1] = a.to_le_bytes();
+    let [b0, b1] = b.to_le_bytes();
+    [3, kind, p0, p1, a0, a1, b0, b1]
+}
+
+fn parsed(file: &[u8]) -> NeModule {
+    let mut cursor = Cursor::new(file);
+    let offset = probe(&mut cursor).unwrap().expect("an NE module");
+    parse_ne(&mut cursor, offset).unwrap()
+}
+
+fn open(file: &[u8]) -> Result<Image> {
+    Image::open_snapshot_bytes(Path::new("module.exe"), Arc::from(file.to_vec()))
+}
+
+/// Segment 1: `push bp; mov bp,sp; mov ax,[bp+6]; call far KERNEL.91;
+/// call far 2:0010; jmp short +0; inc ax; pop bp; retf 2` with the two far
+/// pointers patched by relocation records.
+fn entry_module() -> Vec<u8> {
+    let mut one = vec![
+        0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, // push bp; mov bp,sp; mov ax,[bp+6]
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far (KERNEL.91) at 0x06
+        0x9a, 0xff, 0xff, 0x00, 0x00, // call far (2:0010) at 0x0b
+        0xeb, 0x00, // jmp short next
+        0x40, // inc ax
+        0x5d, // pop bp
+        0xc3, // ret
+    ];
+    one.resize(0x20, 0x90);
+    let two = vec![0x31, 0xc0, 0xcb]; // xor ax,ax; retf
+    module(
+        &[
+            code(&one, vec![far(1, 0x07, 1, 91), far(0, 0x0c, 2, 0x0000)]),
+            code(&two, Vec::new()),
+        ],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    )
+}
+
+#[test]
+fn parses_the_header_segments_and_entry() {
+    let file = entry_module();
+    let module = parsed(&file);
+    assert_eq!(module.segments.len(), 2);
+    assert_eq!(module.entry_address(), Some(0x1_0000));
+    assert!(module.segments.iter().all(NeSegment::is_code));
+    assert_eq!(module.segments[1].address(), 0x2_0000);
+    assert!(module.segment_at(0x2_0002).is_some());
+    assert!(module.segment_at(0x3_0000).is_none());
+    assert!(module.segment_at(0).is_none());
+}
+
+#[test]
+fn a_missing_or_foreign_entry_segment_is_no_entry() {
+    for entry in [(0, 0), (3, 0), (0xffff, 0x10)] {
+        let file = module(&[code(&[0xc3], Vec::new())], entry, &[], &[]);
+        let module = parsed(&file);
+        assert_eq!(module.entry_address(), None, "{entry:?}");
+        let image = open(&file).unwrap();
+        assert_eq!(image.info.entry, None, "{entry:?}");
+    }
+}
+
+#[test]
+fn a_segment_is_never_smaller_in_memory_than_in_the_file() {
+    let mut segment = code(&[0x90; 0x40], Vec::new());
+    segment.memory_size = 0x10;
+    let file = module(&[segment], (1, 0), &[], &[]);
+    let image = open(&file).unwrap();
+    let mapped = &image.info.segments[0];
+    assert_eq!((mapped.memory_size, mapped.file_size), (0x40, 0x40));
+    assert_eq!(image.info.format, FORMAT);
+    assert_eq!(image.info.architecture, ARCHITECTURE);
+    assert!(mapped.executable && !mapped.writable);
+}
+
+#[test]
+fn relocations_resolve_imports_internal_targets_and_chains() {
+    let mut data = vec![0_u8; 0x40];
+    // A chain: 0x10 links to 0x20, which ends it.
+    put16(&mut data, 0x10, 0x20);
+    put16(&mut data, 0x20, 0xffff);
+    // A cycle: 0x30 links to itself.
+    put16(&mut data, 0x30, 0x30);
+    // Every other patched place ends its chain.
+    for place in [0x02, 0x06, 0x0a, 0x34, 0x38, 0x3c, 0x3e] {
+        put16(&mut data, place, 0xffff);
+    }
+    let records = vec![
+        far(1, 0x02, 1, 91),         // import by ordinal
+        far(0, 0x06, 2, 0x0004),     // fixed segment 2
+        far(0, 0x0a, 0xff, 1),       // movable entry ordinal 1
+        far(0, 0x10, 2, 0x0008),     // chained
+        far(0, 0x30, 2, 0x000c),     // cyclic chain
+        far(0, 0x34, 9, 0x0000),     // segment 9 does not exist
+        far(0, 0x38, 2, 0xfff0),     // past segment 2's size in memory
+        [2, 1, 0x3c, 0, 1, 0, 1, 0], // selector-only: not a far pointer
+        far(3, 0x3e, 1, 1),          // OS fixup
+    ];
+    let mut two = code(&[0xc3; 0x10], Vec::new());
+    two.memory_size = 0x20;
+    // Movable bundle of one entry: segment 2 offset 0x0010.
+    let entry_table = [1, 0xff, 0x03, 0xcd, 0x3f, 2, 0x10, 0x00, 0, 0];
+    let file = module(
+        &[code(&data, records), two],
+        (1, 0),
+        &["KERNEL"],
+        &entry_table,
+    );
+    let module = parsed(&file);
+    let map = read_ne_relocations_from_bytes(&file, &module).unwrap();
+    let import = NeRelocation::Import {
+        library: "KERNEL".to_owned(),
+        name: None,
+        ordinal: Some(91),
+    };
+    assert_eq!(map.get(&0x1_0002), Some(&import));
+    assert_eq!(
+        map.get(&0x1_0006),
+        Some(&NeRelocation::Internal { address: 0x2_0004 })
+    );
+    assert_eq!(
+        map.get(&0x1_000a),
+        Some(&NeRelocation::Internal { address: 0x2_0010 })
+    );
+    for place in [0x1_0010, 0x1_0020] {
+        assert_eq!(
+            map.get(&place),
+            Some(&NeRelocation::Internal { address: 0x2_0008 })
+        );
+    }
+    assert_eq!(
+        map.get(&0x1_0030),
+        Some(&NeRelocation::Internal { address: 0x2_000c })
+    );
+    for absent in [0x1_0034, 0x1_0038, 0x1_003c, 0x1_003e] {
+        assert!(!map.contains_key(&absent), "{absent:#x}: {map:?}");
+    }
+    assert_eq!(map.len(), 6);
+    // The seekable reader gives the same map.
+    let mut cursor = Cursor::new(&file[..]);
+    assert_eq!(read_ne_relocations(&mut cursor, &module).unwrap(), map);
+}
+
+#[test]
+fn an_import_by_name_reads_the_imported_names_table() {
+    // The imported names table holds "USER" at 1 and "Box" at 6.
+    let file = module(
+        &[code(&[0xff; 8], vec![far(2, 0x02, 1, 6)])],
+        (1, 0),
+        &["USER", "Box"],
+        &[],
+    );
+    let module_info = parsed(&file);
+    let map = read_ne_relocations_from_bytes(&file, &module_info).unwrap();
+    assert_eq!(
+        map.get(&0x1_0002),
+        Some(&NeRelocation::Import {
+            library: "USER".to_owned(),
+            name: Some("Box".to_owned()),
+            ordinal: None,
+        })
+    );
+    // A name offset past the file is not invented.
+    let file = module(
+        &[code(&[0xff; 8], vec![far(2, 0x02, 1, 0xfff0)])],
+        (1, 0),
+        &["USER"],
+        &[],
+    );
+    let map = read_ne_relocations_from_bytes(&file, &parsed(&file)).unwrap();
+    assert!(matches!(
+        map.get(&0x1_0002),
+        Some(NeRelocation::Import {
+            name: None,
+            ordinal: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn truncated_modules_never_panic() {
+    let file = entry_module();
+    for length in 0..file.len() {
+        let bytes = &file[..length];
+        let mut cursor = Cursor::new(bytes);
+        if let Ok(Some(offset)) = probe(&mut cursor)
+            && let Ok(module) = parse_ne(&mut cursor, offset)
+        {
+            let _ = read_ne_relocations_from_bytes(bytes, &module);
+        }
+        let _ = open(bytes);
+    }
+}
+
+#[test]
+fn hostile_headers_are_refused() {
+    let base = entry_module();
+    // A segment count whose table does not fit.
+    let mut file = base.clone();
+    put16(&mut file, NE + 0x1c, 0xffff);
+    assert_eq!(probe(&mut Cursor::new(&file[..])).unwrap(), None);
+    assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
+    // No segments.
+    let mut file = base.clone();
+    put16(&mut file, NE + 0x1c, 0);
+    assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
+    // An alignment shift past 24.
+    let mut file = base.clone();
+    put16(&mut file, NE + 0x32, 25);
+    assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
+    // A segment table offset past the file.
+    let mut file = base.clone();
+    put16(&mut file, NE + 0x22, 0xfff0);
+    assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
+    // A segment whose data is past the end of the file.
+    let mut file = base.clone();
+    put16(&mut file, NE + 0x40, 0xfff0);
+    assert!(parse_ne(&mut Cursor::new(&file[..]), NE as u64).is_err());
+    // e_lfanew past the file, or inside the DOS header.
+    for lfanew in [0xffff_fff0_u32, 0x10] {
+        let mut file = base.clone();
+        file[0x3c..0x40].copy_from_slice(&lfanew.to_le_bytes());
+        assert_eq!(probe(&mut Cursor::new(&file[..])).unwrap(), None);
+    }
+    // The sweep refuses an NE module whose tables do not map.
+    let scratch = std::env::temp_dir().join(format!("zword-ne-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut file = base.clone();
+    put16(&mut file, NE + 0x40, 0xfff0);
+    let bad = scratch.join("bad.exe");
+    std::fs::write(&bad, &file).unwrap();
+    assert!(
+        crate::sweep::unsupported_input(&bad).is_some_and(|reason| reason.contains("16-bit NE")),
+    );
+    let good = scratch.join("good.exe");
+    std::fs::write(&good, &base).unwrap();
+    assert_eq!(crate::sweep::unsupported_input(&good), None);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn segments_that_share_their_records_hit_the_record_bound() {
+    // 40 segments whose rows all name one sector holding 65,535 records:
+    // 2.6 million records to read, past the bound.
+    let records = vec![far(0, 0, 1, 0); 0xffff];
+    let file = module(&[code(&[0x90; 0x10], records)], (1, 0), &[], &[]);
+    let mut module = parsed(&file);
+    let first = module.segments[0].clone();
+    module.segments = (1..=40)
+        .map(|number| NeSegment {
+            number,
+            ..first.clone()
+        })
+        .collect();
+    let error = read_ne_relocations_from_bytes(&file, &module).unwrap_err();
+    assert!(
+        error.to_string().contains("relocation records"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn an_entry_table_of_empty_bundles_is_bounded() {
+    let mut table = Vec::new();
+    while table.len() + 2 <= 0xfffe {
+        table.extend_from_slice(&[0xff, 0x00]);
+    }
+    let mut file = module(&[code(&[0xc3], Vec::new())], (1, 0), &[], &[]);
+    let at = file.len();
+    file.extend_from_slice(&table);
+    let mut header = parsed(&file).header;
+    header.entry_table_offset = (at - NE) as u16;
+    header.entry_table_size = table.len() as u16;
+    let points = entry_table_points(&file, NE, &header);
+    assert_eq!(points.len(), MAX_ENTRY_ORDINALS);
+}
+
+#[test]
+fn near_branches_wrap_in_sixteen_bit_code_only() {
+    // jmp rel16 back past the segment start, at 0x10002: 0x10005 - 15 wraps
+    // to 0x1fff6.
+    let bytes = [0xe9, 0xf1, 0xff];
+    let target = InstructionDecoder::new(InstructionSet::X86_16, &bytes, 0x1_0002)
+        .decode()
+        .direct_target(0x1_0002);
+    assert_eq!(target, Some(0x1_fff6));
+    // A 0x66 jmp rel32 that leaves the window has no target.
+    let bytes = [0x66, 0xe9, 0x00, 0x00, 0x01, 0x00];
+    let target = InstructionDecoder::new(InstructionSet::X86_16, &bytes, 0x1_0000)
+        .decode()
+        .direct_target(0x1_0000);
+    assert_eq!(target, None);
+    // In 32-bit code a 0x66 jmp rel16 keeps iced's truncated target, as
+    // before NE support.
+    let bytes = [0x66, 0xe9, 0x10, 0x00];
+    let target = InstructionDecoder::new(InstructionSet::X86_32, &bytes, 0x40_1000)
+        .decode()
+        .direct_target(0x40_1000);
+    assert_eq!(target, Some(0x1014));
+}
+
+fn decompiled(graph: &crate::analysis::FunctionGraph) -> String {
+    crate::decompile::pipeline::run(graph, &crate::decompile::pipeline::Context::current())
+        .decompilation
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_entry_decompiles_with_its_relocated_far_calls() {
+    let file = entry_module();
+    let image = open(&file).unwrap();
+    let entry = image.info.entry.unwrap();
+    let graph = crate::analysis::analyze_function(
+        &image,
+        entry,
+        Limits {
+            max_instructions: 1000,
+            max_blocks: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(graph.architecture, ARCHITECTURE);
+    let records: Vec<_> = graph.blocks.iter().flat_map(|b| &b.instructions).collect();
+    let import = records.iter().find(|r| r.address == 0x1_0006).unwrap();
+    let transfer = import.pe_import.as_deref().expect("relocated import");
+    assert_eq!(transfer.target.library.text, "KERNEL");
+    assert_eq!(transfer.target.ordinal, Some(91));
+    assert_eq!(
+        transfer.target.table,
+        crate::pe_metadata::PeImportTable::NeRelocation
+    );
+    let internal = records.iter().find(|r| r.address == 0x1_000b).unwrap();
+    assert!(internal.pe_import.is_some());
+
+    let ir = crate::ir::lift_function(&graph);
+    let lifted: Vec<_> = ir.blocks.iter().flat_map(|b| &b.instructions).collect();
+    let call = lifted.iter().find(|i| i.address == 0x1_0006).unwrap();
+    assert!(
+        matches!(
+            call.effects.first(),
+            Some(crate::ir::Effect::Call {
+                target: crate::ir::ControlTarget::Indirect { .. }
+            })
+        ),
+        "{:?}",
+        call.effects
+    );
+    assert!(call.pe_import.is_some());
+    let call = lifted.iter().find(|i| i.address == 0x1_000b).unwrap();
+    assert!(
+        matches!(
+            call.effects.first(),
+            Some(crate::ir::Effect::Call {
+                target: crate::ir::ControlTarget::Direct { address: 0x2_0000 }
+            })
+        ),
+        "{:?}",
+        call.effects
+    );
+    // An internal target is no import.
+    assert!(call.pe_import.is_none());
+
+    let text = decompiled(&graph);
+    assert!(text.contains("KERNEL_ordinal_91"), "{text}");
+    assert!(text.contains("sub_20000"), "{text}");
+    // The instruction-level rendering names the relocation, not a PE table.
+    let ssa = crate::ssa::build_ssa(&ir);
+    let listing = crate::decompile::render(&ir, &ssa)
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(listing.contains("NE import \"KERNEL.91\""), "{listing}");
+    assert!(!listing.contains("PE import"), "{listing}");
+}
+
+/// A small deterministic generator for the mutation loop.
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+#[test]
+fn mutated_modules_never_panic_from_parse_to_pseudocode() {
+    let base = entry_module();
+    let mut random = XorShift(0x5eed_0083);
+    let limits = Limits {
+        max_instructions: 200,
+        max_blocks: 40,
+    };
+    let mut opened = 0;
+    let mut decompiled_count = 0;
+    for round in 0..3000 {
+        let mut file = base.clone();
+        let flips = 1 + random.next() % 8;
+        for _ in 0..flips {
+            let at = (random.next() as usize) % file.len();
+            // Header and tables most of the time, anywhere otherwise.
+            let at = if random.next() % 4 == 0 {
+                at
+            } else {
+                at % 0x100
+            };
+            file[at] = random.next() as u8;
+        }
+        if round % 7 == 0 {
+            let length = (random.next() as usize) % file.len();
+            file.truncate(length);
+        }
+        let mut cursor = Cursor::new(&file[..]);
+        if let Ok(Some(offset)) = probe(&mut cursor)
+            && let Ok(module) = parse_ne(&mut cursor, offset)
+        {
+            let _ = read_ne_relocations_from_bytes(&file, &module);
+            let _ = module.entry_address();
+        }
+        let Ok(image) = open(&file) else {
+            continue;
+        };
+        opened += 1;
+        let _ = image.ne_relocation_index();
+        let starts = image
+            .info
+            .entry
+            .into_iter()
+            .chain(image.info.segments.iter().map(|segment| segment.address));
+        for start in starts.take(3) {
+            if let Ok(graph) = crate::analysis::analyze_function(&image, start, limits) {
+                let _ = crate::ir::lift_function(&graph);
+                let _ = decompiled(&graph);
+                decompiled_count += 1;
+            }
+        }
+    }
+    assert!(opened > 500, "{opened}");
+    assert!(decompiled_count > 500, "{decompiled_count}");
+}

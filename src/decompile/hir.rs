@@ -136,6 +136,9 @@ pub enum IssueKind {
     /// An effect that violates the IR schema's own invariants.
     MalformedEffect,
     InferredCallAbi,
+    /// An i386 call uses the callee's ret immediate without a proof of
+    /// its stack depth. Keep the call site partial even with all arguments.
+    UnprovenI386Stack,
     UnresolvedCallAbi,
     /// The block's continuation could not be derived from its last instruction.
     UnresolvedContinuation,
@@ -157,6 +160,14 @@ pub enum IssueKind {
     SecondResultInX1,
     /// The same for RDX under System V AMD64 (`pair_results`).
     SecondResultInRdx,
+    /// The 68000-family return at the address leaves a value the function
+    /// wrote in a register other than D0, and nothing says whether a
+    /// caller reads it (`m68k_results`).
+    M68kValueLeftInRegister,
+    /// The condition codes of a compare or test reach the 68000-family
+    /// return at the address with nothing in the function reading them
+    /// (`m68k_results`).
+    M68kConditionCodesLeft,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -541,6 +552,10 @@ pub enum RetLoc {
     /// function that leaves a value it wrote there (the pair-results
     /// layer, `pair_results`): the high half of a pair result.
     Second(VarId),
+    /// A 68000-family register or condition code that reaches a return
+    /// holding a value the function wrote, outside the shown result
+    /// (`m68k_results`): it may be a result, and the text names it.
+    Left(VarId),
 }
 
 impl RetLoc {
@@ -551,7 +566,8 @@ impl RetLoc {
             | Self::Memory(var)
             | Self::Preserved(var)
             | Self::Live(var)
-            | Self::Second(var) => var,
+            | Self::Second(var)
+            | Self::Left(var) => var,
         }
     }
 }
@@ -1046,6 +1062,26 @@ fn is_zero(value: &usize) -> bool {
 impl Function {
     pub fn value(&self, id: ValueId) -> &Value {
         &self.values[id as usize]
+    }
+
+    /// The address and byte count of the memory the value itself reads: a
+    /// load, or with `lanes` a vector lane load (`ValueOp::LoadLanes`), the
+    /// one value intrinsic that reads memory. Without `lanes` the lane load
+    /// is taken for a pure value, as every profile before the lane-loads
+    /// layer takes it.
+    pub fn memory_read(&self, id: ValueId, lanes: bool) -> Option<(ValueId, i64)> {
+        let value = self.value(id);
+        let bytes = i64::from(value.bits.div_ceil(8));
+        match &value.op {
+            Op::Load { addr, .. } => Some((*addr, bytes)),
+            Op::Intrinsic { name, args } if lanes => match self.intrinsics.get(*name as usize) {
+                Some(IntrinsicDef::Value {
+                    op: ValueOp::LoadLanes { .. },
+                }) => args.get(1).map(|&addr| (addr, bytes)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Drop the instructions, blocks, values and tables. The entry, the

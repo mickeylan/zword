@@ -202,8 +202,9 @@ fn embedded_dwarf_is_loaded_by_the_first_decompile() {
     );
     assert_eq!(skipped["debug_info"]["state"], "disabled", "{skipped}");
     let skipped_text = skipped["pseudocode"].as_str().unwrap();
+    // The type here is the one `strlen` gives, not the debug information's.
     assert!(
-        skipped_text.contains("check_serial(uint64_t rdi"),
+        skipped_text.contains("check_serial(const char *rdi, uint64_t rsi"),
         "{skipped_text}"
     );
     assert_eq!(skipped_text, after_text);

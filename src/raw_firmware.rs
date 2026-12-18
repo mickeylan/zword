@@ -33,6 +33,7 @@ use crate::{
 const MAGIC: &[u8; 8] = b"ZWRFV001";
 const MAX_VIEW_BYTES: u64 = 64 * 1024;
 const MAX_VIEW_SEGMENTS: usize = 64;
+const MAX_VIEW_ENTRIES: usize = 256;
 /// Largest firmware input read into memory.
 pub const MAX_FIRMWARE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -64,6 +65,28 @@ pub struct RawFirmwareView {
     /// `inferred_layout` or `declared`.
     pub layout_state: String,
     pub segments: Vec<ViewSegment>,
+    /// Entry points besides `entry`: exception vectors and addresses the
+    /// user named (68000-family images). Absent from every other view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ViewEntry>,
+    /// The calling convention the user chose for a 68000-family view
+    /// (`gcc`); absent when none is assumed and from every other view. The
+    /// architecture name carries it too (`m68k_gcc`), which is what keys
+    /// graphs and plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi: Option<String>,
+}
+
+/// An entry point of a view besides its `entry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewEntry {
+    pub address: u64,
+    /// The vector's name (`autovector_level_6`), or `user_entry`.
+    pub name: String,
+    /// File offset of the four vector bytes that hold the address; absent
+    /// for an address the user gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u64>,
 }
 
 pub fn has_view_magic(bytes: &[u8]) -> bool {
@@ -94,9 +117,29 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
             .all(|byte| !byte.is_ascii_uppercase()),
         "noncanonical raw firmware view digest"
     );
+    let m68k = crate::m68k::is_m68k(&view.architecture);
     ensure!(
-        matches!(view.architecture.as_str(), "aarch64" | "arm"),
-        "raw firmware view architecture must be aarch64 or arm"
+        matches!(view.architecture.as_str(), "aarch64" | "arm") || m68k,
+        "raw firmware view architecture must be aarch64, arm, m68k or m68020"
+    );
+    ensure!(
+        view.entries.is_empty() || m68k,
+        "raw firmware view entries need a 68000-family architecture"
+    );
+    ensure!(
+        view.abi.as_deref()
+            == crate::m68k::Abi::for_architecture(&view.architecture)
+                .filter(|abi| *abi != crate::m68k::Abi::None)
+                .map(crate::m68k::Abi::name),
+        "raw firmware view calling convention does not match its architecture"
+    );
+    ensure!(
+        view.entries.len() <= MAX_VIEW_ENTRIES
+            && view
+                .entries
+                .iter()
+                .all(|entry| entry.address.is_multiple_of(2) && entry.name.len() <= 64),
+        "raw firmware view has too many entries or an invalid one"
     );
     ensure!(
         view.entry_mode.is_none() || view.architecture == "arm",
@@ -118,6 +161,12 @@ fn validate_view(view: &RawFirmwareView) -> Result<()> {
             ensure!(
                 segment.address.saturating_add(segment.memory_size) <= 1 << 32,
                 "ARM32 raw firmware segment exceeds the 32-bit address space"
+            );
+        }
+        if m68k {
+            ensure!(
+                segment.address.saturating_add(segment.memory_size) <= 1 << 32,
+                "68000-family raw image segment exceeds the 32-bit address space"
             );
         }
     }
@@ -696,6 +745,8 @@ pub fn select(
                     entry: child.entry,
                     entry_mode: None,
                     base: child.vm_address,
+                    entries: Vec::new(),
+                    abi: None,
                     base_state: if declared { "declared" } else { "app_table" }.to_owned(),
                     base_confidence: if declared { "declared" } else { "table" }.to_owned(),
                     layout_state: "declared".to_owned(),
@@ -777,6 +828,8 @@ fn raw_view(
         entry: Some(base),
         entry_mode: None,
         base: Some(base),
+        entries: Vec::new(),
+        abi: None,
         base_state: inspection.base.state.to_owned(),
         base_confidence: inspection.base.confidence.to_owned(),
         layout_state: layout.state.to_owned(),
@@ -858,6 +911,247 @@ pub(crate) fn cortex_m(bytes: &[u8], base: u64, selection: Option<(&Path, &str)>
         base_confidence: "user".to_owned(),
         layout_state: "flat_flash".to_owned(),
         segments,
+        entries: Vec::new(),
+        abi: None,
+    };
+    Ok(publish_view(root, view, report)?.2)
+}
+
+/// How a raw 68000-family image is mapped.
+pub(crate) struct M68kOptions<'a> {
+    pub cpu: crate::m68k::Cpu,
+    /// The address of the first byte of the file.
+    pub base: u64,
+    /// Addresses of code the user named.
+    pub entries: &'a [u64],
+    /// The image starts with the exception vector table.
+    pub vectors: bool,
+}
+
+/// The first bytes of `path` hold a Sega Mega Drive / Genesis ROM header.
+pub(crate) fn file_is_mega_drive(path: &Path) -> bool {
+    let mut prefix = [0_u8; crate::m68k::MEGA_DRIVE_HEADER_END];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut prefix))
+        .is_ok()
+        && crate::m68k::is_mega_drive(&prefix)
+}
+
+/// Inspect a raw 68000-family image mapped at a user-given base, or a Sega
+/// Mega Drive / Genesis ROM (recognized by its header; `options` is then
+/// `None`, or names base 0). When selecting, pin the mapping for native
+/// analysis.
+///
+/// Observed: the vector table words and the ROM header fields. Chosen by
+/// the user: the base, the processor and the extra entries. That a vector
+/// names code is the processor's rule for the table, and holds only when
+/// the image really starts with it.
+pub(crate) fn m68k(
+    bytes: &[u8],
+    options: Option<&M68kOptions<'_>>,
+    abi: crate::m68k::Abi,
+    selection: Option<(&Path, &str)>,
+) -> Result<Value> {
+    use crate::m68k::{Cpu, MEGA_DRIVE_HEADER, MEGA_DRIVE_HEADER_END, VECTOR_TABLE_BYTES};
+    let size = bytes.len() as u64;
+    let mega_drive = crate::m68k::is_mega_drive(bytes)
+        && options.is_none_or(|options| options.base == 0 && options.cpu == Cpu::M68000);
+    let default = M68kOptions {
+        cpu: Cpu::M68000,
+        base: 0,
+        entries: &[],
+        vectors: true,
+    };
+    let options = match options {
+        Some(options) => options,
+        None => {
+            ensure!(
+                mega_drive,
+                "not a Sega Mega Drive ROM: pass --arch m68k (or m68020) and --base"
+            );
+            &default
+        }
+    };
+    let base = options.base;
+    let vectors = options.vectors || mega_drive;
+    ensure!(
+        size >= 2
+            && base.is_multiple_of(2)
+            && base.checked_add(size).is_some_and(|end| end <= 1 << 32),
+        "a 68000-family image needs an even base and must fit in the 32-bit address space"
+    );
+    // Non-executable prefix: the vector table, and the ROM header.
+    let code_start = match (mega_drive, vectors) {
+        (true, _) => MEGA_DRIVE_HEADER_END as u64,
+        (false, true) => VECTOR_TABLE_BYTES as u64,
+        (false, false) => 0,
+    };
+    ensure!(
+        size > code_start,
+        "the image ends within its exception vector table or ROM header"
+    );
+    let is_code = |address: u64| {
+        address.is_multiple_of(2) && address >= base + code_start && address + 2 <= base + size
+    };
+    let mut report = json!({
+        "status": "complete",
+        "payload_kind": if mega_drive { "sega_mega_drive" } else { "m68k_raw" },
+        "input_size": size, "payload_size": size,
+        "origin": {"container": "raw", "transform": "none"},
+    });
+    let mut details = json!({
+        "architecture": options.cpu.architecture(abi),
+        "abi": abi.name(),
+        "base": base,
+        "base_state": if mega_drive { "platform" } else { "user_supplied" },
+        "byte_order": "big_endian",
+    });
+    let mut entry = None;
+    let mut entries = Vec::<ViewEntry>::new();
+    if vectors {
+        let (ssp, table) =
+            crate::m68k::vector_table(bytes).context("truncated exception vector table")?;
+        details["initial_ssp"] = json!(ssp);
+        let mut rows = Vec::new();
+        for vector in table {
+            let slot = (vector.index * 4) as u64;
+            let code = is_code(vector.address);
+            let name = crate::m68k::vector_name(vector.index);
+            if vector.index == 1 {
+                details["reset_pc"] = json!(vector.address);
+                ensure!(
+                    code,
+                    "the reset vector 0x{:x} is odd or outside the image's code; check --base \
+                     and --vectors",
+                    vector.address
+                );
+                entry = Some(vector.address);
+            } else if code
+                && Some(vector.address) != entry
+                && !entries.iter().any(|known| known.address == vector.address)
+            {
+                entries.push(ViewEntry {
+                    address: vector.address,
+                    name: name.clone(),
+                    slot: Some(slot),
+                });
+            }
+            // Vectors that name no code of the image are counted, not listed.
+            if code {
+                rows.push(
+                    json!({"vector": vector.index, "name": name, "address": vector.address,
+                    "file_offset": slot}),
+                );
+            }
+        }
+        details["vectors_into_code"] = json!(rows);
+        details["vectors_read"] = json!(crate::m68k::VECTOR_COUNT);
+    }
+    for &address in options.entries {
+        ensure!(
+            is_code(address),
+            "entry 0x{address:x} is odd or outside the image's code"
+        );
+        if entry.is_none() {
+            entry = Some(address);
+        } else if Some(address) != entry && !entries.iter().any(|known| known.address == address) {
+            entries.push(ViewEntry {
+                address,
+                name: "user_entry".to_owned(),
+                slot: None,
+            });
+        }
+    }
+    details["entry"] = json!(entry);
+    details["entry_points"] = json!(usize::from(entry.is_some()) + entries.len());
+    if entry.is_none() {
+        details["note"] =
+            json!("no entry point: pass --entry or --vectors, or analyze addresses with --address");
+    }
+    if mega_drive {
+        let text = |offset: usize, length: usize| {
+            String::from_utf8_lossy(&bytes[offset..offset + length])
+                .trim_end()
+                .to_owned()
+        };
+        let mut header = json!({"file_offset": MEGA_DRIVE_HEADER});
+        for (name, offset, length) in crate::m68k::MEGA_DRIVE_TEXT_FIELDS {
+            header[name] = json!(text(offset, length));
+        }
+        for (name, offset) in crate::m68k::MEGA_DRIVE_ADDRESS_FIELDS {
+            header[name] = json!(u32::from_be_bytes(bytes[offset..offset + 4].try_into()?));
+        }
+        header["checksum"] = json!(u16::from_be_bytes(bytes[0x18e..0x190].try_into()?));
+        details["rom_header"] = header;
+    }
+    report["m68k"] = details;
+    let Some((root, parent_id)) = selection else {
+        return Ok(report);
+    };
+    let mut segments = Vec::new();
+    let mut segment = |name: &str, start: u64, end: u64, executable: bool| {
+        if end > start {
+            segments.push(ViewSegment {
+                name: name.to_owned(),
+                address: base + start,
+                file_offset: start,
+                file_size: end - start,
+                memory_size: end - start,
+                executable,
+                writable: false,
+            });
+        }
+    };
+    if vectors {
+        segment("vectors", 0, VECTOR_TABLE_BYTES as u64, false);
+    }
+    if mega_drive {
+        segment(
+            "rom_header",
+            MEGA_DRIVE_HEADER as u64,
+            MEGA_DRIVE_HEADER_END as u64,
+            false,
+        );
+    }
+    segment(
+        if mega_drive { "rom" } else { "image" },
+        code_start,
+        size,
+        true,
+    );
+    let view = RawFirmwareView {
+        version: 1,
+        parent_binary_id: parent_id.to_ascii_lowercase(),
+        label: if mega_drive {
+            "Sega Mega Drive ROM".to_owned()
+        } else {
+            format!(
+                "{} raw image",
+                options.cpu.architecture(crate::m68k::Abi::None)
+            )
+        },
+        architecture: options.cpu.architecture(abi).to_owned(),
+        entry,
+        entry_mode: None,
+        base: Some(base),
+        base_state: if mega_drive {
+            "platform"
+        } else {
+            "user_supplied"
+        }
+        .to_owned(),
+        base_confidence: if mega_drive { "platform" } else { "user" }.to_owned(),
+        layout_state: if mega_drive {
+            "mega_drive_rom"
+        } else if vectors {
+            "m68k_vector_image"
+        } else {
+            "m68k_flat"
+        }
+        .to_owned(),
+        segments,
+        entries,
+        abi: (abi != crate::m68k::Abi::None).then(|| abi.name().to_owned()),
     };
     Ok(publish_view(root, view, report)?.2)
 }
@@ -876,6 +1170,13 @@ pub(crate) fn view_warnings(view: &RawFirmwareView) -> Vec<String> {
     if view.layout_state == "flat_flash" {
         warnings.push(
             "raw Cortex-M flash: memory after the initial vectors may contain both code and data"
+                .to_owned(),
+        );
+    } else if crate::m68k::is_m68k(&view.architecture) {
+        warnings.push(
+            "raw 68000-family image: executable ranges hold data as well as code; functions \
+             start only at the entry, exception vectors, user-given addresses and direct call \
+             targets, and no calling convention is assumed"
                 .to_owned(),
         );
     } else if view.layout_state != "declared" {
@@ -901,6 +1202,8 @@ mod tests {
             entry: Some(0x1000),
             entry_mode: None,
             base: Some(0x1000),
+            entries: Vec::new(),
+            abi: None,
             base_state: "inferred".into(),
             base_confidence: "high".into(),
             layout_state: "inferred_layout".into(),

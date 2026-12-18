@@ -144,6 +144,10 @@ pub(super) fn discover_x64(
         arm32_after_call: BTreeSet::new(),
         // The x64 ranges of ARM64X images keep the padding rule of v121.
         strict_padding: false,
+        unwind_row_interiors: false,
+        interior_prologues: 0,
+        interior_rows: BTreeMap::new(),
+        plt_sections: Vec::new(),
     };
     if remaining > 0 && !x64_ranges.is_empty() {
         seed(&mut state, image, hybrid, limits.max_candidates);

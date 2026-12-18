@@ -110,6 +110,12 @@ fn api(name: &str) -> Option<Api> {
 /// Whether a graph is one row 82 is for: PE32+ x86-64 code that calls a
 /// resource loader through an import slot the graph names.
 pub(crate) fn graph_calls_resource_loader(graph: &crate::analysis::FunctionGraph) -> bool {
+    super::graph_facts::once(graph, super::graph_facts::Fact::PeResourceLoader, 0, || {
+        read_graph_calls_resource_loader(graph)
+    })
+}
+
+fn read_graph_calls_resource_loader(graph: &crate::analysis::FunctionGraph) -> bool {
     graph.format == "pe"
         && graph.architecture == "x86_64"
         && graph

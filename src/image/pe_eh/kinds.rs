@@ -162,8 +162,10 @@ enum OwnerState {
     /// declares a language handler.
     Fragment,
     /// The row's unwind information could not be read as expected, so
-    /// whether it declares a handler is not known.
-    Error(&'static str),
+    /// whether it declares a handler is not known: why, as an index into
+    /// `KindIndex::reasons`. A large image has tens of thousands of rows,
+    /// and a reason kept in each would make every owner 16 bytes longer.
+    Error(u32),
 }
 
 struct Owner {
@@ -206,6 +208,8 @@ pub(crate) struct KindIndex {
     runtime_is_read_only: bool,
     /// Sorted by start RVA.
     owners: Vec<Owner>,
+    /// Why rows could not be read (`OwnerState::Error`), each once.
+    reasons: Vec<&'static str>,
     handlers: Vec<(u64, Result<Proof, String>)>,
     /// Merged RVA ranges the loader writes. `None` if they are unreadable,
     /// in which case nothing counts as immutable.
@@ -486,6 +490,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         runtime_offset: 0,
         runtime_is_read_only: false,
         owners: Vec::new(),
+        reasons: Vec::new(),
         handlers: Vec::new(),
         writes: None,
         unwind_in_code,
@@ -561,7 +566,9 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
     let mut unwind_rvas = Vec::new();
     // Every row, for the extent of a handler routine.
     let mut rows = BTreeMap::new();
-    let mut declared = BTreeMap::new();
+    // Ascending, as the rows are taken: the map kept for the image is made
+    // from them at once, with full nodes.
+    let mut declared = Vec::new();
     // The Windows loader sorts the directory by BeginAddress when it maps an
     // image; the file's row order carries no meaning (see `pe_eh::read_index`).
     let mut ordered: Vec<&[u8]> = runtime.chunks_exact(12).collect();
@@ -592,12 +599,12 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         }
         previous_start = start;
         previous_end = end;
-        declared.insert(
+        declared.push((
             base.checked_add(start)
                 .ok_or("PE exception owner address overflow")?,
             base.checked_add(end)
                 .ok_or("PE exception owner address overflow")?,
-        );
+        ));
         rows.insert(start, end);
         if unwind != 0 && unwind.is_multiple_of(4) {
             unwind_rvas.push(unwind);
@@ -619,7 +626,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         } else {
             &image.function_evidence.pe_x64_declared_unwind_ranges
         };
-        let _ = ranges.set(declared);
+        let _ = ranges.set(declared.into_iter().collect());
     }
 
     let export_directory = pe
@@ -856,12 +863,21 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
     let mut handlers = Vec::new();
     let mut unexamined = None;
     let mut owners = Vec::new();
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut reason_of =
+        |reason: &'static str| match reasons.iter().position(|known| *known == reason) {
+            Some(index) => index as u32,
+            None => {
+                reasons.push(reason);
+                reasons.len() as u32 - 1
+            }
+        };
     for (ordinal, row) in runtime.chunks_exact(12).enumerate() {
         let (start, end, own_unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
         if rule.any_size && start >= end {
             continue;
         }
-        let error = |reason: &'static str| Owner {
+        let mut error = |reason: &'static str| Owner {
             start: start as u32,
             end: end as u32,
             unwind: own_unwind as u32,
@@ -870,7 +886,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
             row: ordinal as u32,
             of: start as u32,
             flags: 0,
-            state: OwnerState::Error(reason),
+            state: OwnerState::Error(reason_of(reason)),
         };
         // Two rows with one start: the search finds this row or, if the
         // empty one sorts first, nothing. Which is not known, so neither is
@@ -902,7 +918,9 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         } else if base.checked_add(start).is_none_or(|address| {
             mapped_file_offset(segments, address, end - start, true).is_none()
         }) {
-            OwnerState::Error("PE x64 exception owner is not file-backed executable code")
+            OwnerState::Error(reason_of(
+                "PE x64 exception owner is not file-backed executable code",
+            ))
         } else {
             let word = handler_word
                 .checked_add(4)
@@ -910,9 +928,9 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
                 .and_then(|_| reader.unwind_data(handler_word, 4))
                 .filter(|_| reader.immutable(handler_word, 4));
             match word {
-                None => OwnerState::Error(
+                None => OwnerState::Error(reason_of(
                     "PE language handler word is not immutable read-only data inside its unwind record",
-                ),
+                )),
                 Some((_, word)) => {
                     let rva = dword(word, 0);
                     let slot = match handler_slots.get(&rva) {
@@ -966,6 +984,7 @@ pub(super) fn build(image: &Image, rule: UnwindRule) -> Result<KindIndex, &'stat
         runtime_offset,
         runtime_is_read_only,
         owners,
+        reasons,
         handlers,
         writes,
         unwind_in_code,
@@ -1009,6 +1028,7 @@ pub(super) fn owner_table(
     };
     let base = index.base;
     if let OwnerState::Error(reason) = covering.state {
+        let reason = index.reasons[reason as usize];
         return Err(format!(
             "{reason}: the unwind row 0x{:x}..0x{:x} with unwind information at 0x{:x}, so the language handler of this code, if it has one, is not read",
             base + u64::from(covering.start),
@@ -1258,7 +1278,7 @@ fn decode_owner(
     prove_rethrows: bool,
 ) -> Result<OwnerEvidence, String> {
     let (language_rva, proof) = match owner.state {
-        OwnerState::Error(error) => return Err(error.to_owned()),
+        OwnerState::Error(reason) => return Err(index.reasons[reason as usize].to_owned()),
         OwnerState::Fragment => return Ok(OwnerEvidence::Absent),
         OwnerState::Handler(slot) => {
             let (rva, proof) = &index.handlers[slot as usize];

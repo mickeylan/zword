@@ -87,6 +87,28 @@ const PRESERVED_X86: [&str; 5] = ["ebx", "ebp", "esp", "esi", "edi"];
 /// Blocks followed back from the return through blocks that only jump on.
 const MAX_EPILOGUE_BLOCKS: usize = 8;
 
+/// The frame pointer set at entry. A saved RBP puts the base eight bytes
+/// below entry RSP. A push alone (including an alignment push) is insufficient.
+fn frame_pointer(entry: &IrBlock) -> Option<&str> {
+    let mut prologue = entry
+        .instructions
+        .iter()
+        .map(|insn| insn.bytes.as_str())
+        .skip_while(|bytes| END_BRANCH.contains(bytes));
+    if prologue.next() != Some(PUSH_FRAME_POINTER) {
+        return None;
+    }
+    prologue.next()
+}
+
+pub(crate) fn sets_rbp(ir: &FunctionIr) -> bool {
+    ir.blocks
+        .iter()
+        .find(|block| block.start == ir.entry)
+        .and_then(frame_pointer)
+        .is_some_and(|bytes| SET_RBP.contains(&bytes))
+}
+
 /// Whether the function's frame has the evidence of code built without
 /// optimization, on x86:
 /// - an entry that sets up the frame pointer (`push rbp; mov rbp, rsp`,
@@ -115,15 +137,7 @@ pub(crate) fn unoptimized_frame(
     let Some(entry) = ir.blocks.iter().find(|block| block.start == ir.entry) else {
         return false;
     };
-    let mut prologue = entry
-        .instructions
-        .iter()
-        .map(|insn| insn.bytes.as_str())
-        .skip_while(|bytes| END_BRANCH.contains(bytes));
-    if prologue.next() != Some(PUSH_FRAME_POINTER) {
-        return false;
-    }
-    let wide = match prologue.next() {
+    let wide = match frame_pointer(entry) {
         Some(bytes) if SET_RBP.contains(&bytes) => true,
         Some(bytes) if SET_EBP.contains(&bytes) => false,
         _ => return false,

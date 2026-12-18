@@ -82,7 +82,12 @@ fn a_t32_pop_of_the_pc_alone_returns() {
 /// GCC's Cortex-M4 multiplies and divides (`m4-hard-O2.elf.objdump.txt`):
 /// each function is one instruction and `bx lr`, so its result is the
 /// instruction's value with the operands in the listing's order. A
-/// division is the quotient intrinsic, signed for `sdiv` only.
+/// division is the quotient of the dividend register by the divisor
+/// register, by the helper of `include/zword.h` that has the instruction's
+/// results for a zero divisor and for the most negative dividend over minus
+/// one, which nothing here rules out (semantic bit 84; earlier profiles
+/// print the quotient intrinsic with both registers in name order, which
+/// `decompile::arm_semantics_tests` keeps).
 #[test]
 fn multiplies_and_divides_are_modeled() {
     for (address, expected) in [
@@ -97,14 +102,8 @@ fn multiplies_and_divides_are_modeled() {
         // smull r0, r1, r0, r1: the operands sign-extended
         ("0x8000054", "return (uint64_t)arm_r0 * (uint64_t)arm_r1;"),
         // udiv r0, r0, r1 / sdiv r0, r0, r1
-        (
-            "0x800006c",
-            "return __aarch64_divide_bits32__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1);",
-        ),
-        (
-            "0x8000074",
-            "return __aarch64_divide_bits32_signed__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1);",
-        ),
+        ("0x800006c", "return zw_arm_udiv32(arm_r0, arm_r1);"),
+        ("0x8000074", "return zw_arm_sdiv32(arm_r0, arm_r1);"),
     ] {
         let text = decompile("multiply", "m4-hard-O2", address);
         lacks(&text, "scalar effect is unsupported");

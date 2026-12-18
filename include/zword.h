@@ -18,6 +18,8 @@
  *    to its helper by a rule of its spelling; the replay translator emits one
  *    `#define` per name the text uses (benchmarks/replay/native-replay/
  *    translate.py, ZW_FAMILIES), so the header needs no list of widths;
+ *  - zw_arm_udiv32() and its siblings, the quotient of an ARM division whose
+ *    divisor may be zero, called by these names in the text;
  *  - zw_effect(), the IR effects zword prints as `__kind_fields(reg=value,
  *    ...)` with results read as `.reg` or written to `&reg=var`;
  *  - stops for what zword marks as not expressible: `__opaque`,
@@ -479,6 +481,13 @@ typedef struct {
     /* The value an operation reads that is no register of its own: the
      * source of an x86 bit count (`src=(uint32_t)v4`, `src=*(uint16_t*)(rcx + 8)`). */
     uint64_t src;
+    /* The operands of an ARM effect whose roles its registers do not show,
+     * in the instruction's order (`src1=v1, src2=v2, fpcr=fpcr` for
+     * `fdiv d0, d1, d2`; `src1=x0, src2=5` for `ccmp x0, #5, ...`), each the
+     * whole register or the constant, and the value and address of an
+     * exclusive store (`value=x0, address=x1`). */
+    zw_u128 src1, src2, src3, src4;
+    uint64_t value, address;
     /* x86 SSE registers and the MXCSR state an effect names: `mxcsr` holds
      * the control fields (bits 6-15), `mxcsr_status` the exception flags
      * (bits 0-5). */
@@ -493,7 +502,8 @@ enum { ZW_rax, ZW_rcx, ZW_rdx, ZW_rbx, ZW_rsp, ZW_rbp, ZW_rsi, ZW_rdi, ZW_r8, ZW
        ZW_x23, ZW_x24, ZW_x25, ZW_x26, ZW_x27, ZW_x28, ZW_x29, ZW_x30, ZW_sp, ZW_nzcv, ZW_fpcr, ZW_fpsr,
        ZW_v0, ZW_v1, ZW_v2, ZW_v3, ZW_v4, ZW_v5, ZW_v6, ZW_v7, ZW_v8, ZW_v9, ZW_v10, ZW_v11, ZW_v12, ZW_v13,
        ZW_v14, ZW_v15, ZW_v16, ZW_v17, ZW_v18, ZW_v19, ZW_v20, ZW_v21, ZW_v22, ZW_v23, ZW_v24, ZW_v25, ZW_v26,
-       ZW_v27, ZW_v28, ZW_v29, ZW_v30, ZW_v31, ZW_src, ZW_xmm0, ZW_xmm1, ZW_xmm2, ZW_xmm3, ZW_xmm4, ZW_xmm5,
+       ZW_v27, ZW_v28, ZW_v29, ZW_v30, ZW_v31, ZW_src, ZW_src1, ZW_src2, ZW_src3, ZW_src4, ZW_value, ZW_address,
+       ZW_xmm0, ZW_xmm1, ZW_xmm2, ZW_xmm3, ZW_xmm4, ZW_xmm5,
        ZW_xmm6, ZW_xmm7, ZW_xmm8, ZW_xmm9, ZW_xmm10, ZW_xmm11, ZW_xmm12, ZW_xmm13, ZW_xmm14, ZW_xmm15, ZW_mxcsr,
        ZW_mxcsr_status };
 #define ZW_HAS(reg) ((zw_u128)1 << ZW_##reg)
@@ -913,6 +923,27 @@ static zw_state zw_effect(const char *name, zw_state s) {
  * both halves where the original code does. */
 #define zw_pair(low, high) \
     ((uint128_t)(uint64_t)(low) | (uint128_t)(uint64_t)(high) << 64)
+
+/* --------------------------------------------------- ARM integer division */
+/* The quotient of UDIV and SDIV (Arm ARM "UDIV", "SDIV"; AArch64 and ARM32,
+ * with the divide-by-zero trap of the M profile off), printed by these names
+ * where the function does not show that C's `/` computes it: the dividend,
+ * then the divisor, each the register's bits. A zero divisor gives 0. SDIV
+ * truncates toward zero and keeps the low bits of its result, so the most
+ * negative value over -1 is that value again. */
+static inline uint32_t zw_arm_udiv32(uint32_t n, uint32_t d) { return d == 0 ? 0 : n / d; }
+static inline uint64_t zw_arm_udiv64(uint64_t n, uint64_t d) { return d == 0 ? 0 : n / d; }
+static inline uint32_t zw_arm_sdiv32(uint32_t n, uint32_t d) {
+    if (d == 0) return 0;
+    /* By -1 is a negation, which never overflows on the bits. */
+    if (d == 0xffffffffU) return 0U - n;
+    return (uint32_t)((int32_t)n / (int32_t)d);
+}
+static inline uint64_t zw_arm_sdiv64(uint64_t n, uint64_t d) {
+    if (d == 0) return 0;
+    if (d == 0xffffffffffffffffULL) return 0ULL - n;
+    return (uint64_t)((int64_t)n / (int64_t)d);
+}
 
 /* ------------------------------------------ arm64e pointer authentication */
 /* The modifier an arm64e signed pointer from a Mach-O chained fixup is

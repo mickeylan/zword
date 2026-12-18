@@ -14,6 +14,9 @@
 //!   its own calls, and the registers ECX and EDX it reads before writing
 //!   them (`__thiscall`, `__fastcall`). [`annotate`] records it in the
 //!   caller's graph as `i386 callee stack:` warnings;
+//! - matching near returns after an unresolved call (inferred, PE i386
+//!   sweep v187). [`infer_return_pops`] checks a possible stack balance.
+//!   A call relying on that balance keeps the decompilation partial;
 //! - an `@N` decoration of an import name (observed, [`I386Basis::Decoration`]);
 //! - the declared prototype of an import (`WINAPI` is `__stdcall`; inferred
 //!   from the prototype database, [`I386Basis::ImportPrototype`]);
@@ -119,6 +122,9 @@ impl I386Kind {
 pub enum I386Basis {
     /// The callee's returns, read from its code (observed).
     CalleeCode,
+    /// The return immediate is observed. The position of the return
+    /// address after an inner call is inferred.
+    CalleeReturns,
     /// The `@N` of the import's decorated name (observed).
     Decoration,
     /// The import's declared prototype (inferred from the database).
@@ -141,6 +147,7 @@ impl I386Basis {
     pub const fn name(self) -> &'static str {
         match self {
             Self::CalleeCode => "callee ret",
+            Self::CalleeReturns => "callee ret, depth unproven",
             Self::Decoration => "decorated name",
             Self::ImportPrototype => "import prototype",
             Self::CallerCleanup => "caller cleanup",
@@ -173,6 +180,16 @@ pub(crate) struct CalleeStack {
     /// The `N` of every return, when all agree and each finds the stack
     /// pointer at the return address; otherwise why not.
     pub pops: Result<u16, String>,
+    /// A conditional cleanup when `pops` is still `depth-unknown`.
+    /// Keep it separate so a nested walk cannot use it as a proven depth
+    /// for stack reads, frame restoration or a tail transfer.
+    pub inferred_pops: Option<u16>,
+    /// v188 can use independently witnessed caller cleanup for a
+    /// conditional plain return. Older graph pins lack this word.
+    caller_cleanup_first: bool,
+    /// A nested walk saw a nonreturning import (possibly via a thunk).
+    /// Only used to veto inference in enclosing walks, never serialized.
+    noreturn_import: bool,
     /// ECX or EDX read before the callee writes it.
     pub ecx: bool,
     pub edx: bool,
@@ -205,6 +222,9 @@ impl Default for CalleeStack {
     fn default() -> Self {
         Self {
             pops: Err("not analyzed".to_owned()),
+            inferred_pops: None,
+            caller_cleanup_first: false,
+            noreturn_import: false,
             ecx: false,
             edx: false,
             other: None,
@@ -235,53 +255,28 @@ const MAX_CACHED: usize = 1 << 16;
 /// Most stack argument words a call is shown with.
 const MAX_STACK_WORDS: u16 = 64;
 
+/// The callee summaries one thread keeps for the image it is analysing.
+///
+/// `image` is that image's [`Image::pe32_evidence_id`], which no other
+/// binary has: a thread that goes on to another binary starts over, also
+/// when the two have the same layout and entry bytes.
+#[derive(Default)]
+struct SummaryCache {
+    image: u64,
+    summaries: HashMap<(u64, u32, AnalysisProfile), CalleeStack>,
+    noreturn_slots: HashMap<u64, bool>,
+}
+
 thread_local! {
-    static CACHE: RefCell<(u64, HashMap<(u64, u32), CalleeStack>)> =
-        RefCell::new((0, HashMap::new()));
-    static IMPORTS: RefCell<Option<(u64, Option<std::sync::Arc<PeImportIndex>>)>> =
-        const { RefCell::new(None) };
+    static CACHE: RefCell<SummaryCache> = RefCell::new(SummaryCache::default());
 }
 
 use crate::pe_metadata::PeImportIndex;
 
-thread_local! {
-    static GUARD: RefCell<Option<(u64, Option<u64>)>> = const { RefCell::new(None) };
-}
-
-/// The guard check slot of a PE32 image's load configuration, read once
-/// per image and thread.
-fn pe32_guard_slot(image: &Image, key: u64) -> Option<u64> {
-    if let Some(known) = GUARD.with(|cache| {
-        cache
-            .borrow()
-            .filter(|(image, _)| *image == key)
-            .map(|(_, slot)| slot)
-    }) {
-        return known;
-    }
-    let slot = image.read_pe32_guard_check_slot().ok().flatten();
-    GUARD.with(|cache| *cache.borrow_mut() = Some((key, slot)));
-    slot
-}
-
-/// The import slots of a PE32 image, read once per image and thread.
-pub(crate) fn pe32_imports(image: &Image, key: u64) -> Option<std::sync::Arc<PeImportIndex>> {
-    if let Some(known) = IMPORTS.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .filter(|(image, _)| *image == key)
-            .map(|(_, index)| index.clone())
-    }) {
-        return known;
-    }
-    let index = image
-        .read_pe32_import_index()
-        .ok()
-        .flatten()
-        .map(std::sync::Arc::new);
-    IMPORTS.with(|cache| *cache.borrow_mut() = Some((key, index.clone())));
-    index
+/// The import slots of a PE32 image, read once per image
+/// ([`Image::pe32_import_index`]).
+pub(crate) fn pe32_imports(image: &Image) -> Option<&PeImportIndex> {
+    image.pe32_import_index().map(|index| &**index)
 }
 
 impl CalleeStack {
@@ -298,6 +293,12 @@ impl CalleeStack {
         match &self.pops {
             Ok(pops) => words.push(format!("ret={pops}")),
             Err(reason) => words.push(format!("unknown={reason}")),
+        }
+        if let Some(bytes) = self.inferred_pops {
+            words.push(format!("unproven={bytes}"));
+            if self.caller_cleanup_first {
+                words.push("caller-cleanup-first".to_owned());
+            }
         }
         if self.ecx {
             words.push("ecx".to_owned());
@@ -334,11 +335,18 @@ impl CalleeStack {
                 "ecx" => summary.ecx = true,
                 "edx" => summary.edx = true,
                 "escapes" => summary.escapes = true,
+                "caller-cleanup-first" => summary.caller_cleanup_first = true,
                 word => {
                     if let Some(pops) = word.strip_prefix("ret=") {
                         summary.pops = Ok(pops.parse().ok()?);
                     } else if let Some(reason) = word.strip_prefix("unknown=") {
                         summary.pops = Err(reason.to_owned());
+                    } else if let Some(bytes) = word.strip_prefix("unproven=") {
+                        let bytes = bytes.parse::<u16>().ok()?;
+                        if bytes % 4 != 0 || bytes > MAX_STACK_WORDS * 4 {
+                            return None;
+                        }
+                        summary.inferred_pops = Some(bytes);
                     } else if let Some(register) = word.strip_prefix("in=") {
                         summary.other = Some(register_name(register)?);
                     } else if let Some(bytes) = word.strip_prefix("args=") {
@@ -354,6 +362,14 @@ impl CalleeStack {
                     }
                 }
             }
+        }
+        if summary.caller_cleanup_first && summary.inferred_pops != Some(0) {
+            return None;
+        }
+        if summary.inferred_pops.is_some()
+            && !matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
+        {
+            return None;
         }
         Some(summary)
     }
@@ -417,15 +433,14 @@ fn index_of(register: Register) -> Option<usize> {
 /// Attribute the import slots of a PE i386 graph's calls and jumps, and
 /// record what the code of each direct callee shows about its interface.
 /// The warnings are evidence, not gaps: they mark nothing partial.
-pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph) {
+pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: AnalysisProfile) {
     if graph.format != "pe" || graph.architecture != "i386" {
         return;
     }
-    let key = crate::callee_effects::image_key(image);
-    if let Some(imports) = pe32_imports(image, key) {
-        attribute_import_slots(graph, &imports);
+    if let Some(imports) = pe32_imports(image) {
+        attribute_import_slots(graph, imports);
     }
-    let guard = pe32_guard_slot(image, key);
+    let guard = image.pe32_guard_check_slot();
     let mut targets = BTreeSet::new();
     let mut guarded = false;
     for record in graph.blocks.iter().flat_map(|block| &block.instructions) {
@@ -449,7 +464,12 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph) {
     let mut summaries: BTreeMap<u64, Vec<String>> = targets
         .into_iter()
         .take(MAX_SUMMARIZED_CALLEES)
-        .map(|target| (target, summarize(image, key, target, NESTED_DEPTH).words()))
+        .map(|target| {
+            (
+                target,
+                summarize(image, target, NESTED_DEPTH, profile).words(),
+            )
+        })
         .collect();
     if let Some(slot) = guard.filter(|_| guarded) {
         summaries.insert(
@@ -617,40 +637,49 @@ fn decode(record: &InstructionRecord) -> Option<Instruction> {
 
 /// The summary of the callee at `target`, `depth` levels into its own
 /// direct callees.
-pub(crate) fn summarize(image: &Image, key: u64, target: u64, depth: u32) -> CalleeStack {
+fn summarize(image: &Image, target: u64, depth: u32, profile: AnalysisProfile) -> CalleeStack {
+    let key = image.pe32_evidence_id();
+    // A thread can alternate between saved v128 and v187 plans and a new sweep.
+    let cache_key = (target, depth, profile);
     let cached = CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.0 != key {
-            cache.0 = key;
-            cache.1.clear();
+        if cache.image != key {
+            cache.image = key;
+            cache.summaries.clear();
+            cache.noreturn_slots.clear();
         }
-        cache.1.get(&(target, depth)).cloned()
+        cache.summaries.get(&cache_key).cloned()
     });
     if let Some(summary) = cached {
         return summary;
     }
     // A summary in progress answers as unknown to a recursive call.
     CACHE.with(|cache| {
-        cache.borrow_mut().1.insert(
-            (target, depth),
+        cache.borrow_mut().summaries.insert(
+            cache_key,
             CalleeStack {
                 pops: Err("recursive".to_owned()),
                 ..CalleeStack::default()
             },
         );
     });
-    let summary = summarize_uncached(image, key, target, depth);
+    let summary = summarize_uncached(image, target, depth, profile);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.1.len() >= MAX_CACHED {
-            cache.1.clear();
+        if cache.summaries.len() >= MAX_CACHED {
+            cache.summaries.clear();
         }
-        cache.1.insert((target, depth), summary.clone());
+        cache.summaries.insert(cache_key, summary.clone());
     });
     summary
 }
 
-fn summarize_uncached(image: &Image, key: u64, target: u64, depth: u32) -> CalleeStack {
+fn summarize_uncached(
+    image: &Image,
+    target: u64,
+    depth: u32,
+    profile: AnalysisProfile,
+) -> CalleeStack {
     let unknown = |reason: &str| CalleeStack {
         pops: Err(reason.to_owned()),
         ..CalleeStack::default()
@@ -686,10 +715,9 @@ fn summarize_uncached(image: &Image, key: u64, target: u64, depth: u32) -> Calle
     ) else {
         return unknown("unanalyzed");
     };
-    let imports = pe32_imports(image, key);
-    let imports = imports.as_deref();
+    let imports = pe32_imports(image);
     let is_slot = |address: u64| imports.is_some_and(|imports| imports.contains_key(&address));
-    let guard = pe32_guard_slot(image, key);
+    let guard = image.pe32_guard_check_slot();
     let import_pops = |slot: u64| {
         if guard == Some(slot) {
             return Some(0);
@@ -708,12 +736,39 @@ fn summarize_uncached(image: &Image, key: u64, target: u64, depth: u32) -> Calle
                         ..CalleeStack::default()
                     }
                 } else {
-                    summarize(image, key, address, depth - 1)
+                    summarize(image, address, depth - 1, profile)
                 }
             })
             .clone()
     };
-    let mut summary = summarize_graph(&graph, &is_slot, &import_pops, &mut nested_of);
+    let mut summary = if profile == AnalysisProfile::I386Abi {
+        summarize_graph(&graph, &is_slot, &import_pops, &mut nested_of)
+    } else {
+        summarize_with_returns(
+            profile,
+            &graph,
+            &is_slot,
+            &import_pops,
+            &mut nested_of,
+            &|slot| {
+                let Some(import) = imports.and_then(|index| index.get(&slot)) else {
+                    return false;
+                };
+                // An import's no-return contract is shared by all callers and
+                // profiles of this image. Avoid repeating prototype lookups.
+                CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.noreturn_slots.len() >= MAX_CACHED {
+                        cache.noreturn_slots.clear();
+                    }
+                    *cache
+                        .noreturn_slots
+                        .entry(slot)
+                        .or_insert_with(|| noreturn_import(import))
+                })
+            },
+        )
+    };
     if summary.pops.is_err() || summary.other.is_some() {
         summary.straight = straight_code(&graph);
     }
@@ -745,6 +800,14 @@ fn straight_code(graph: &FunctionGraph) -> Option<Vec<u8>> {
     (code.len() <= inline::MAX_HELPER_BYTES).then_some(code)
 }
 
+fn call_slot(instruction: &Instruction, state: &State) -> Option<u64> {
+    if instruction.op0_kind() == OpKind::Register {
+        let index = index_of(instruction.op0_register())?;
+        return state.slots[index].map(|(slot, _)| slot);
+    }
+    absolute_slot(instruction)
+}
+
 /// The summary of one traversed callee. `import_pops` gives the bytes an
 /// import slot's callee pops, `nested_of` the summary of a direct callee.
 pub(crate) fn summarize_graph(
@@ -761,14 +824,7 @@ pub(crate) fn summarize_graph(
     let report = walk(
         graph,
         &mut |_record, instruction, state| {
-            if let Some(slot) = absolute_slot(instruction)
-                && let Some(pops) = import_pops(slot)
-            {
-                return CallStep::Pops(i64::from(pops));
-            }
-            if instruction.op0_kind() == OpKind::Register
-                && let Some(index) = index_of(instruction.op0_register())
-                && let Some((slot, _)) = state.slots[index]
+            if let Some(slot) = call_slot(instruction, state)
                 && let Some(pops) = import_pops(slot)
             {
                 return CallStep::Pops(i64::from(pops));
@@ -859,6 +915,163 @@ pub(crate) fn summarize_graph(
         (None, None) => Err("no-return".to_owned()),
     };
     summary
+}
+
+/// Keep the first walk's evidence intact. In particular, replacing a
+/// nonreturning import's conventional pop with an unknown value could
+/// hide a conflicting join. Veto the retry instead, also through thunks.
+fn summarize_with_returns(
+    profile: AnalysisProfile,
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+    noreturn_slot: &dyn Fn(u64) -> bool,
+) -> CalleeStack {
+    let blocked = std::cell::Cell::new(false);
+    let mut summary = summarize_graph(
+        graph,
+        is_slot,
+        &|slot| {
+            if noreturn_slot(slot) {
+                blocked.set(true);
+            }
+            import_pops(slot)
+        },
+        &mut |target| {
+            let nested = nested_of(target);
+            if nested.noreturn_import {
+                blocked.set(true);
+            }
+            nested
+        },
+    );
+    summary.noreturn_import = blocked.get();
+    if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
+    {
+        summary.inferred_pops = infer_return_pops(profile, graph, is_slot, import_pops, nested_of);
+        summary.caller_cleanup_first = profile == AnalysisProfile::I386CallerCleanup
+            && summary.inferred_pops == Some(0)
+            && !summary.ecx
+            && !summary.edx;
+    }
+    summary
+}
+
+/// Retry only a depth-unknown summary, without collecting argument reads
+/// at guessed offsets. A normal near return from the original address slot
+/// removes its immediate from the caller's arguments. Check that *one*
+/// conventional interpretation balances every path: unresolved indirect
+/// calls return with no cleanup, and nested conditional summaries remove their
+/// stated bytes. Never invent a pop to rescue an unmatched push.
+///
+/// This is a consistency check. We cannot prove an indirect call returns,
+/// preserves the return slot or even follows a standard convention.
+fn infer_return_pops(
+    profile: AnalysisProfile,
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+) -> Option<u16> {
+    // The analyzer marks ordinary indirect calls partial. Any further
+    // gap could hide a different exit or a nonreturning call.
+    if (graph.status != crate::analysis::AnalysisStatus::Complete && graph.warnings.is_empty())
+        || graph
+            .warnings
+            .iter()
+            .any(|warning| !warning.starts_with("unresolved indirect call at "))
+    {
+        return None;
+    }
+    let mut valid = true;
+    let mut factory = InstructionInfoFactory::new();
+    let report = walk(
+        graph,
+        &mut |_, instruction, state| {
+            match instruction.code() {
+                Code::Call_rm32 => {
+                    if let Some(slot) = call_slot(instruction, state) {
+                        if let Some(bytes) = import_pops(slot) {
+                            return CallStep::Pops(i64::from(bytes));
+                        }
+                        if is_slot(slot) {
+                            return CallStep::Unknown;
+                        }
+                    }
+                    CallStep::Pops(0)
+                }
+                Code::Call_rel32_32 => {
+                    let target = instruction.near_branch_target();
+                    if target == instruction.next_ip() {
+                        return CallStep::Pops(-4);
+                    }
+                    let nested = nested_of(target);
+                    if nested.probe {
+                        return CallStep::Unknown;
+                    }
+                    match (nested.pops, nested.inferred_pops) {
+                        (Ok(bytes), _) | (_, Some(bytes)) => CallStep::Pops(i64::from(bytes)),
+                        // Only v187 assumed a zero pop at the nesting
+                        // limit. This direct target was never checked for
+                        // probes or noreturn thunks. Enclosing retries
+                        // must not inherit a result based on that guess.
+                        (Err(reason), _)
+                            if reason == "depth" && profile == AnalysisProfile::I386Returns =>
+                        {
+                            CallStep::Pops(0)
+                        }
+                        _ => CallStep::Unknown,
+                    }
+                }
+                _ => CallStep::Unknown,
+            }
+        },
+        &mut |_, instruction, state| {
+            // Leaving the tracked frame, even transiently, can move the
+            // return address. Reject visible writes overlapping its slot.
+            // The ordinary frame transfer models only 32-bit ENTER/LEAVE.
+            if state.esp.is_none_or(|esp| esp > 0 || esp % 4 != 0)
+                || matches!(instruction.code(), Code::Enterw_imm16_imm8 | Code::Leavew)
+                // POPAD restores registers from memory, including a
+                // possible frame pointer whose value the walk has lost.
+                || (profile == AnalysisProfile::I386CallerCleanup
+                    && matches!(instruction.code(), Code::Pushad | Code::Popad))
+            {
+                valid = false;
+            }
+            for memory in factory.info(instruction).used_memory() {
+                if matches!(
+                    memory.access(),
+                    OpAccess::Write
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                ) && let Some(offset) =
+                    frame_offset(state, memory.base(), memory.index(), memory.displacement())
+                    && offset < 4
+                    && offset + memory.memory_size().size() as i64 > 0
+                {
+                    valid = false;
+                }
+            }
+        },
+        is_slot,
+    );
+    if !valid || report.conflict {
+        return None;
+    }
+    let mut pops = None;
+    for exit in report.exits {
+        let (ExitKind::Return(bytes), Some(0)) = (exit.kind, exit.esp) else {
+            return None;
+        };
+        if bytes % 4 != 0 || bytes > MAX_STACK_WORDS * 4 || pops.is_some_and(|n| n != bytes) {
+            return None;
+        }
+        pops = Some(bytes);
+    }
+    pops
 }
 
 /// What one instruction of a summarized body reads.
@@ -1431,6 +1644,16 @@ fn transfer(
 // Imports
 // ---------------------------------------------------------------------------
 
+fn noreturn_import(import: &PeImportTarget) -> bool {
+    use crate::decompile::protos::{self, Family, NoReturn};
+
+    import.name.as_ref().is_some_and(|name| {
+        crate::analysis::is_noreturn_name(&name.text, false)
+            || protos::lookup(Family::Windows, Some(&import.library.text), &name.text)
+                .is_some_and(|found| found.prototype.noreturn() == NoReturn::Never)
+    })
+}
+
 /// What an import's name or prototype says about calls to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImportEvidence {
@@ -1968,10 +2191,35 @@ fn decide(
                 });
             }
             Err(reason) => {
-                if let Some(bytes) = cleanup
-                    && !callee.ecx
-                    && !callee.edx
+                // A plain return and independently observed caller cleanup
+                // describe the same stack effect. The caller's evidence
+                // suffices unless the convention needs register arguments.
+                let caller_cleanup = cleanup.filter(|_| !callee.ecx && !callee.edx);
+                let use_cleanup = callee.caller_cleanup_first && caller_cleanup.is_some();
+                if let Some(bytes) = callee.inferred_pops
+                    && !use_cleanup
                 {
+                    // As for a decorated import, do not count the same
+                    // cleanup twice, even if a frame reset would hide it.
+                    if bytes > 0 && cleanup == Some(bytes) {
+                        return Err(format!(
+                            "the callee 0x{address:x}'s ret {bytes} (depth unproven) conflicts with caller cleanup"
+                        ));
+                    }
+                    // Reads after an unknown call can be missing. For
+                    // caller-clean returns only use the caller's evidence.
+                    return Ok(I386Call {
+                        kind: kind_for(bytes),
+                        callee_pops: bytes,
+                        stack_words: if bytes == 0 {
+                            cleanup.and_then(words)
+                        } else {
+                            words(bytes)
+                        },
+                        basis: I386Basis::CalleeReturns,
+                    });
+                }
+                if let Some(bytes) = caller_cleanup {
                     return Ok(I386Call {
                         kind: I386Kind::Cdecl,
                         callee_pops: 0,
@@ -2192,3 +2440,7 @@ fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
 #[cfg(test)]
 #[path = "x86_32_abi_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "x86_32_abi_cache_tests.rs"]
+mod cache_tests;

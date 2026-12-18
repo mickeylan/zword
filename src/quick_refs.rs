@@ -1167,37 +1167,46 @@ fn scan_x86(
                 instruction.op0_kind(),
                 OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
             );
+            // 16-bit code (an NE segment) is linearized one segment per
+            // 64 KiB window: a near branch stays in its instruction's window
+            // (see `DecodedInstruction::direct_target`). Its memory operands
+            // and immediates are segment offsets, not linearized addresses,
+            // so they are not matched to mapped addresses.
+            let near_target = || {
+                let target = instruction.near_branch_target();
+                if bits == 16 {
+                    (source & !0xffff) | (target & 0xffff)
+                } else {
+                    target
+                }
+            };
+            let static_memory = |instruction: &Instruction| {
+                (bits != 16)
+                    .then(|| x86_static_memory(instruction))
+                    .flatten()
+            };
             match instruction.flow_control() {
-                FlowControl::Call if near => scan.transfer(
-                    RefKind::Call,
-                    source,
-                    instruction.near_branch_target(),
-                    size,
-                ),
-                FlowControl::UnconditionalBranch if near => scan.transfer(
-                    RefKind::Jump,
-                    source,
-                    instruction.near_branch_target(),
-                    size,
-                ),
-                FlowControl::ConditionalBranch if near => scan.transfer(
-                    RefKind::ConditionalBranch,
-                    source,
-                    instruction.near_branch_target(),
-                    size,
-                ),
+                FlowControl::Call if near => {
+                    scan.transfer(RefKind::Call, source, near_target(), size)
+                }
+                FlowControl::UnconditionalBranch if near => {
+                    scan.transfer(RefKind::Jump, source, near_target(), size)
+                }
+                FlowControl::ConditionalBranch if near => {
+                    scan.transfer(RefKind::ConditionalBranch, source, near_target(), size)
+                }
                 FlowControl::IndirectCall => {
-                    if let Some(slot) = x86_static_memory(&instruction) {
+                    if let Some(slot) = static_memory(&instruction) {
                         scan.data(RefKind::IndirectCallSlot, source, slot, size);
                     }
                 }
                 FlowControl::IndirectBranch => {
-                    if let Some(slot) = x86_static_memory(&instruction) {
+                    if let Some(slot) = static_memory(&instruction) {
                         scan.data(RefKind::IndirectJumpSlot, source, slot, size);
                     }
                 }
                 _ => {
-                    if let Some(address) = x86_static_memory(&instruction) {
+                    if let Some(address) = static_memory(&instruction) {
                         let kind = if instruction.mnemonic() == Mnemonic::Lea {
                             RefKind::DataAddress
                         } else {
@@ -1217,7 +1226,7 @@ fn scan_x86(
                         };
                         scan.data(kind, source, address, size);
                     }
-                    if scan.layout.immediates {
+                    if scan.layout.immediates && bits != 16 {
                         for op in 0..instruction.op_count() {
                             let value = match instruction.op_kind(op) {
                                 OpKind::Immediate32 => u64::from(instruction.immediate32()),
@@ -2009,6 +2018,93 @@ fn scan_xtensa(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>) -> bool {
     true
 }
 
+/// A linear decode of one 68000-family function: direct transfers (`bra`,
+/// `bsr`, `bcc`, `dbcc`, and `jmp`/`jsr` to absolute and PC-relative
+/// addresses) and the addresses operands name outright: absolute and
+/// PC-relative operands (read, written, or taken by `lea`/`pea`) and the
+/// long immediate of `movea.l #address,An`. An undecodable word is skipped
+/// (interleaved data is common in this code).
+fn scan_m68k(scan: &mut Scan<'_>, window: &mut CodeWindow<'_>, cpu: crate::m68k::Cpu) -> bool {
+    use crate::m68k::{Ea, Flow, Op};
+    let mut cursor = scan.start & !1;
+    while cursor < scan.end {
+        let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
+        let chunk = window.get(cursor, want).to_vec();
+        if chunk.len() < 2 {
+            return cursor != scan.start;
+        }
+        let last = chunk.len() as u64 >= scan.end - cursor;
+        let before = cursor;
+        let mut at = 0_usize;
+        while at + 2 <= chunk.len() {
+            let rest = &chunk[at..];
+            if !last && rest.len() < crate::m68k::MAX_INSTRUCTION_BYTES {
+                break;
+            }
+            let pc = cursor;
+            scan.coverage.instructions_decoded += 1;
+            let Some(instruction) = crate::m68k::decode(pc, rest, cpu) else {
+                scan.coverage.invalid_instructions += 1;
+                at += 2;
+                cursor += 2;
+                continue;
+            };
+            let size = usize::from(instruction.len);
+            at += size;
+            cursor += size as u64;
+            if let Some(target) = instruction.target {
+                let target = u64::from(target);
+                match instruction.flow {
+                    Flow::Call => scan.transfer(RefKind::Call, pc, target, size),
+                    Flow::Branch => scan.transfer(RefKind::Jump, pc, target, size),
+                    Flow::Conditional => {
+                        scan.transfer(RefKind::ConditionalBranch, pc, target, size)
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if matches!(instruction.flow, Flow::IndirectBranch | Flow::IndirectCall) {
+                continue;
+            }
+            let mnemonic = instruction.mnemonic;
+            let operands = instruction.operands();
+            let takes_address = matches!(mnemonic, "lea" | "pea");
+            let reads_only = takes_address
+                || mnemonic.starts_with("cmp")
+                || mnemonic.starts_with("mul")
+                || mnemonic.starts_with("div")
+                || matches!(mnemonic, "tst" | "btst" | "chk" | "chk2" | "bftst");
+            for (index, op) in operands.iter().enumerate() {
+                let Op::Ea(ea) = op else { continue };
+                let address = match *ea {
+                    Ea::AbsW(address) | Ea::AbsL(address) | Ea::PcDisp(address) => address,
+                    Ea::PcIndex(address, _) => address,
+                    Ea::Imm(address) if mnemonic == "movea" && size == 6 => {
+                        scan.data(RefKind::DataAddress, pc, u64::from(address), size);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let written = !reads_only && index + 1 == operands.len();
+                let kind = if takes_address {
+                    RefKind::DataAddress
+                } else if written {
+                    RefKind::DataWrite
+                } else {
+                    RefKind::DataRead
+                };
+                scan.data(kind, pc, u64::from(address), size);
+            }
+        }
+        scan.coverage.bytes_decoded += cursor - before;
+        if cursor == before {
+            break;
+        }
+    }
+    true
+}
+
 /// The pointer a MIPS GOT slot at `address` initially holds in the image (a
 /// local page entry of a low image may be zero).
 fn mips_pointer(image: &Image, variant: crate::mips64::Variant, address: u64) -> Option<u64> {
@@ -2371,11 +2467,14 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
             | InstructionSet::Power(crate::power::Variant::Ppc32)
             | InstructionSet::Sparc(crate::sparc::Variant::Sparc32),
         ) => (4, false),
+        // NE data holds 16-bit offsets; far pointers carry a selector.
+        Some(InstructionSet::X86_16) => (2, false),
         // AVR data holds 16-bit pointers (to data, or to code words).
         Some(InstructionSet::Avr) => (2, false),
         // `x86-16.cspec` sets `pointer_size` to 2: a near pointer.
         Some(InstructionSet::X86_16) => (2, false),
         Some(InstructionSet::Xtensa) => (4, false),
+        Some(InstructionSet::M68k(_)) => (4, false),
         Some(InstructionSet::Mips(variant)) => (if variant.wide() { 8 } else { 4 }, false),
         Some(InstructionSet::Arm32(_)) => (4, true),
         None => (
@@ -2667,6 +2766,7 @@ pub fn build(
             let readable = match isa {
                 Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info),
                 Some(InstructionSet::X86_32) => scan_x86(&mut scan, &mut window, 32, &mut info),
+                Some(InstructionSet::X86_16) => scan_x86(&mut scan, &mut window, 16, &mut info),
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) => scan_arm32(
                     &mut scan,
@@ -2684,6 +2784,7 @@ pub fn build(
                 Some(InstructionSet::Sparc(variant)) => scan_sparc(&mut scan, &mut window, variant),
                 Some(InstructionSet::Avr) => scan_avr(&mut scan, &mut window),
                 Some(InstructionSet::Xtensa) => scan_xtensa(&mut scan, &mut window),
+                Some(InstructionSet::M68k(cpu)) => scan_m68k(&mut scan, &mut window, cpu),
                 Some(InstructionSet::Mips(variant)) => scan_mips(
                     &mut scan,
                     &mut window,
@@ -2718,6 +2819,28 @@ pub fn build(
         &mut rows,
         &mut coverage,
     );
+
+    // A 16-bit NE module's relocation records patch far pointers; the
+    // internal ones are data references at the places they patch.
+    if isa == Some(InstructionSet::X86_16) {
+        if let Ok(Some(relocations)) = image.ne_relocation_index() {
+            let ne_layout = Layout::new(image);
+            let mut ne_scan = Scan {
+                layout: &ne_layout,
+                rows: &mut rows,
+                lengths: &mut Vec::new(),
+                coverage: &mut coverage,
+                function: NO_FUNCTION,
+                start: 0,
+                end: 0,
+            };
+            for (source, target) in relocations.iter() {
+                if let crate::ne::NeRelocation::Internal { address } = target {
+                    ne_scan.data(RefKind::DataAddress, *source, *address, 4);
+                }
+            }
+        }
+    }
 
     let mut decoded: Vec<Row> = (0..rows.len() / ROW_BYTES)
         .map(|ordinal| Row::decode(&rows, ordinal * ROW_BYTES))
@@ -2778,6 +2901,11 @@ pub fn build(
             Some(InstructionSet::X86_32) => {
                 "i386: absolute memory operands and immediates equal to a mapped address"
             }
+            Some(InstructionSet::X86_16) => {
+                "16-bit NE: near calls and jumps within their segment's 64 KiB window, and internal \
+                 far pointers that relocation records patch; 16-bit memory operands and \
+                 immediates are segment offsets and are not matched to addresses"
+            }
             Some(InstructionSet::Aarch64) => {
                 "AArch64: adr, literal loads, and adrp paired with add or a scaled load within \
                  16 instructions"
@@ -2806,6 +2934,10 @@ pub fn build(
             }
             Some(InstructionSet::Xtensa) => {
                 "Xtensa: l32r literal reads, and the literal word as an address when it is one"
+            }
+            Some(InstructionSet::M68k(_)) => {
+                "68000 family: absolute and PC-relative operands, lea and pea addresses, and \
+                 the immediate of movea.l #address"
             }
             Some(InstructionSet::Avr) => {
                 "AVR: lds and sts data addresses (reported at the ELF data VMA 0x800000 + the \

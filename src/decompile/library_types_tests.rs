@@ -1123,6 +1123,64 @@ fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
 }
 
 #[test]
+fn frame_local_names_name_a_stack_buffer_as_a_frame_local() {
+    // Semantic bit 125: the ReadFile buffer of the fixture above, in a
+    // frame without a frame pointer, is `local_18`, as a slot there
+    // would be. The comment keeps that it is a buffer and which call
+    // sized it.
+    let mut program = Program::new();
+    program
+        .adjust("rsp", -0x58)
+        .set("rdx", 0x8000_0000)
+        .set("r8", 1)
+        .set("r9", 0)
+        .store("rsp", 0x20, constant(3), 64)
+        .store("rsp", 0x28, constant(0x80), 64)
+        .store("rsp", 0x30, constant(0), 64)
+        .import_call(0x0001_4000_3000, "KERNEL32.dll", "CreateFileW")
+        .copy("rbx", "rax")
+        .copy("rcx", "rbx")
+        .address("rdx", "rsp", 0x40)
+        .set("r8", 0x10)
+        .address("r9", "rsp", 0x38)
+        .store("rsp", 0x20, constant(0), 64)
+        .import_call(0x0001_4000_3008, "KERNEL32.dll", "ReadFile")
+        .push(Effect::Write {
+            destination: location("rdi", 0, 32),
+            value: Value::Read {
+                location: Box::new(memory(based("rsp", 0x40), 16)),
+            },
+            zero_extend_upper: true,
+        })
+        .copy("rcx", "rbx")
+        .import_call(0x0001_4000_3010, "KERNEL32.dll", "CloseHandle")
+        .copy("rax", "rdi")
+        .adjust("rsp", 0x58)
+        .ret();
+    let ir = program.ir();
+    let source = Library::new("pe", "x86_64");
+    let before = decompile(&ir, &source, readable_profile());
+    let named = profile::with_frame_local_names(readable_profile());
+    let after = decompile(&ir, &source, named);
+    assert!(!readable_profile().has_frame_local_names() && named.has_frame_local_names());
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    let old = before.decompilation.text();
+    let text = after.decompilation.text();
+    assert!(old.contains("uint8_t buf_18[0x10];"), "{old}");
+    assert!(
+        text.contains("uint8_t local_18[0x10]; /* rsp - 0x18, inferred: ReadFile argument 1"),
+        "{text}"
+    );
+    assert!(text.contains("*(uint16_t*)local_18"), "{text}");
+    assert!(!text.contains("buf_"), "{text}");
+    assert_eq!(old.replace("buf_18", "local_18"), text);
+    let report = report(&after);
+    let buffer = typed_name(report, "local_18").expect("the buffer");
+    assert_eq!(buffer.kind, "stack_buffer");
+    assert!(buffer.role.contains("rsp - 0x18"), "{buffer:?}");
+}
+
+#[test]
 fn readable_text_declares_no_buffer_whose_address_is_kept_as_a_value() {
     // The buffer's address is also stored: an array would be assigned to
     // an integer, so it keeps its frame address.
@@ -1668,11 +1726,18 @@ fn a_frame_buffer_given_to_stat_reads_no_field_through_its_address() {
     let mut source = Library::new("elf", "x86_64");
     source.symbols = vec![(0x9000, "stat", true)];
     let before = decompile(&ir, &source, profile::before_array_types());
-    let after = decompile(&ir, &source, profile::current());
+    let after = decompile(&ir, &source, profile::before_named_objects());
     assert_eq!(after.decompilation.status, before.decompilation.status);
     let text = after.decompilation.text();
     assert!(!text.contains(")->st_"), "{text}");
     assert!(text.contains("*(uint64_t*)(rsp - 0x98)"), "{text}");
+    // The named-objects layer declares the buffer as the structure.
+    let named = decompile(&ir, &source, profile::current());
+    assert_eq!(named.decompilation.status, before.decompilation.status);
+    check_citations("named object", &named);
+    let text = named.decompilation.text();
+    assert!(text.contains("stat(rdi, &local_98)"), "{text}");
+    assert!(text.contains("return local_98.st_dev;"), "{text}");
 }
 
 /// The dropped-return evidence a flat-listing fallback stores is the same
@@ -1684,6 +1749,7 @@ fn the_unread_return_evidence_matches_the_emitted_form() {
         calls: vec![0x1000, 0x1010],
         jumps: vec![0x1004],
         float_handed_on: false,
+        reached_calls: Default::default(),
         vector: None,
         handed_on: Vec::new(),
     }));

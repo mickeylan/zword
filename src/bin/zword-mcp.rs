@@ -817,7 +817,7 @@ mod security;
     version = VERSION,
     args_conflicts_with_subcommands = true,
     about = "Serve a shared zword analysis store over MCP (stdio by default, Streamable HTTP with --listen)",
-    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop, Cursor, Pi and OpenCode (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
+    after_help = "Examples:\n  zword-mcp setup\n      add zword-mcp to Claude Code, Claude Desktop, Cursor, Pi, OpenCode and Antigravity\n      (zword-mcp setup --help)\n  zword-mcp --store /abs/zword-store --import-root /abs/samples\n      stdio, launched by one MCP client\n  zword-mcp --listen 127.0.0.1:8765 --store /abs/zword-store --import-root /abs/samples\n      shared server; clients connect to http://127.0.0.1:8765/mcp with the bearer token\n      printed at start-up (or ZWORD_MCP_HTTP_TOKEN; --http-token-file on Unix only)\n\nSafe by default:\n  Without --import-root no tool opens a file by path. Clients can only import files under\n  --import-root; give it a directory that holds only the files to analyse, never a home or\n  project directory. The store is never readable through it.\n  The debugger tools need --enable-debugger and patch_write needs --patch-output-dir.\n  HTTP listens on loopback only and needs the bearer token on every request.\n\nTrust: one store is one trust domain. Every client of a store (and every holder of the HTTP\ntoken) can read and change everything in it; there is no isolation between clients, and the\nby and author of an annotation are labels the caller chooses, not authentication. Text from\nanalysed files reaches the agent: treat it as data.\n\nStart with the tools find_function, decompile, callers, xrefs and find_string: each takes a\npath and answers in one call. See docs/quickstart-agents.md and SECURITY.md."
 )]
 struct Cli {
     /// Streamable HTTP socket on a loopback address (never another one).
@@ -981,7 +981,7 @@ struct Cli {
 #[derive(clap::Subcommand)]
 enum CliCommand {
     /// Add this server to the MCP configuration of Claude Code, Claude
-    /// Desktop, Cursor, Pi and OpenCode: an entry with absolute paths to this
+    /// Desktop, Cursor, Pi, OpenCode and Antigravity: an entry with absolute paths to this
     /// executable, a store and an import root, which setup creates. Detects
     /// installed clients; never replaces an existing entry without --force;
     /// --print shows every action and writes nothing. Uses no network.
@@ -2598,9 +2598,22 @@ struct AppleFirmwareRequest {
     /// Load base (0x...) overriding inference for raw images.
     #[serde(default)]
     base: Option<String>,
-    /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select.
+    /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select;
+    /// m68k or m68020 with base for a raw 68000-family image (a Sega Mega
+    /// Drive ROM is recognized without arch or base).
     #[serde(default)]
     arch: Option<String>,
+    /// m68k/m68020: addresses of code (0x...), each a function entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    entry: Vec<String>,
+    /// m68k/m68020: the image starts with the exception vector table.
+    #[serde(default)]
+    vectors: bool,
+    /// m68k/m68020: the calling convention calls and returns are read
+    /// under: none (default) or gcc (stack arguments, result in D0, D2-D7
+    /// and A2-A6 preserved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    abi: Option<String>,
     /// Unwrapped AES IV followed by the key, hex. Never searched for.
     /// Prefer iv_key_file, which keeps the key out of the request.
     #[serde(default, skip_serializing)]
@@ -5313,35 +5326,52 @@ impl Zword {
                 {
                     state.mark_decompiled(&binary_id, key);
                 }
-                if let Some(target) = &target {
-                    value["input"] = serde_json::to_value(target)?;
-                }
-                if let Some(selection) = selection {
-                    value["image_selection"] = selection;
-                }
+                let input = target.as_ref().map(serde_json::to_value).transpose()?;
                 let by_path = path.is_some();
-                let shape_answer = |value: Value| match shape {
-                    Some((tool, detail)) => {
-                        zword::classes::present::finish(&session, tool, classes, value, |value| {
-                            onecall::shaped(tool, detail, value, by_path)
-                        })
+                // The task's answer with the input records and the read-time
+                // layers in the requested detail.
+                let layered = |session: &onecall::Session<'_>, mut value: Value| {
+                    if let Some(input) = &input {
+                        value["input"] = input.clone();
                     }
-                    None => value,
+                    if let Some(selection) = &selection {
+                        value["image_selection"] = selection.clone();
+                    }
+                    let shape_answer = |value: Value| match shape {
+                        Some((tool, detail)) => zword::classes::present::finish(
+                            session,
+                            tool,
+                            classes,
+                            value,
+                            |value| onecall::shaped(tool, detail, value, by_path),
+                        ),
+                        None => value,
+                    };
+                    let mut value = if present {
+                        zword::annotations::present::finish_in(
+                            session,
+                            value,
+                            max_bytes,
+                            typed,
+                            shape_answer,
+                        )
+                    } else {
+                        shape_answer(value)
+                    };
+                    if value.is_object() {
+                        onecall::explain_partial(session, &mut value);
+                    }
+                    value
                 };
-                value = if present {
-                    zword::annotations::present::finish_in(
-                        &session,
-                        value,
-                        max_bytes,
-                        typed,
-                        shape_answer,
-                    )
-                } else {
-                    shape_answer(value)
-                };
-                if value.is_object() {
-                    onecall::explain_partial(&session, &mut value);
-                }
+                value = layered(&session, value);
+                // A decompile answered from a declared start whose layers
+                // built the function index is answered again, as every
+                // later call answers, within this call's budget.
+                value = session.answer_again(
+                    value,
+                    |again| decompile::cancel::with_ambient(Some(cancel_id), || task(again)),
+                    &layered,
+                );
                 if let Some(prepared) = prepared
                     && value.is_object()
                 {
@@ -5913,7 +5943,6 @@ impl Zword {
             let status = match info.kind {
                 artifact::ArtifactKind::Unknown
                 | artifact::ArtifactKind::EncryptedDmg
-                | artifact::ArtifactKind::Ne
                 | artifact::ArtifactKind::Le
                 | artifact::ArtifactKind::Lx => "unsupported",
                 artifact::ArtifactKind::DosMz => {
@@ -5926,6 +5955,16 @@ impl Zword {
                 // A COM image has no header to report: the block layout is
                 // complete as soon as the image opens.
                 artifact::ArtifactKind::DosCom => "complete",
+                // A 16-bit NE module whose image opens has a segment-
+                // linearized layout, but inspection does not list its entry,
+                // import and resource tables: partial.
+                artifact::ArtifactKind::Ne => {
+                    if info.image.is_some() {
+                        "partial"
+                    } else {
+                        "unsupported"
+                    }
+                }
                 artifact::ArtifactKind::Pe => match info.clr.as_ref().map(|clr| clr.status) {
                     Some(status) => status,
                     None if pe_header
@@ -14523,6 +14562,14 @@ impl ServerHandler for Zword {
             if let Some(provenance) = &self.state.store_provenance {
                 label_store_provenance(provenance, result);
             }
+            // A worker's reply is labelled: the worker ran this call_tool.
+            if !handled_in_worker {
+                label_cached_text(
+                    &answering_tool,
+                    self.state.store_provenance.as_ref(),
+                    result,
+                );
+            }
         }
         if !self.state.structured_content
             && let rmcp::model::CallToolResponse::Complete(result) = &mut response
@@ -15223,20 +15270,72 @@ fn control_only_tool(name: &str) -> bool {
     ) || name.ends_with("sweep_progress")
 }
 
+/// Whether `label_untrusted_text` marks an answer of `tool` with this
+/// status: not a control answer, and not one without records.
+fn untrusted_label_applies(tool: &str, status: Option<&str>) -> bool {
+    !control_only_tool(tool)
+        && !matches!(
+            status,
+            Some("busy" | "preparing" | "failed" | "unsupported")
+        )
+}
+
+/// The labels of `label_untrusted_text` and `label_store_provenance`, for
+/// an answer served again from the result cache of a server without
+/// --structured-content: it has only its text block, which those two skip.
+/// The text is the JSON object the first answer's structured content was.
+/// Its members are kept as raw JSON and the labels put among them in the
+/// object's key order, so a repeat is the first answer byte for byte (a
+/// parse into `Value` would round some floating-point numbers).
+fn label_cached_text(tool: &str, provenance: Option<&Value>, result: &mut CallToolResult) {
+    use serde_json::value::{RawValue, to_raw_value};
+    if result.structured_content.is_some() || result.is_error != Some(false) {
+        return;
+    }
+    let [content] = result.content.as_slice() else {
+        return;
+    };
+    let Some(text) = content.as_text().filter(|text| text.text.starts_with('{')) else {
+        return;
+    };
+    // Ordered as serde_json orders the members of a Value object.
+    let Ok(mut reply) =
+        serde_json::from_str::<std::collections::BTreeMap<String, Box<RawValue>>>(&text.text)
+    else {
+        return;
+    };
+    let status = reply
+        .get("status")
+        .and_then(|status| serde_json::from_str::<String>(status.get()).ok());
+    let mut labelled = false;
+    if untrusted_label_applies(tool, status.as_deref())
+        && let Ok(label) = to_raw_value(security::UNTRUSTED_TEXT)
+    {
+        reply.insert("untrusted_text".to_owned(), label);
+        labelled = true;
+    }
+    if let Some(provenance) = provenance
+        && let Ok(label) = to_raw_value(provenance)
+    {
+        reply.insert("store_provenance".to_owned(), label);
+        labelled = true;
+    }
+    if labelled && let Ok(text) = serde_json::to_string(&reply) {
+        result.content = vec![rmcp::model::ContentBlock::text(text)];
+    }
+}
+
 /// Mark a reply that may carry text of the analysed file or of an import:
 /// one fixed sentence under `untrusted_text`, beside (never inside) the
 /// fields zword itself writes such as `next`, `message` and `retry`.
 fn label_untrusted_text(tool: &str, result: &mut CallToolResult) {
-    if control_only_tool(tool) || result.is_error == Some(true) {
+    if result.is_error == Some(true) {
         return;
     }
     let Some(Value::Object(reply)) = &mut result.structured_content else {
         return;
     };
-    if matches!(
-        reply.get("status").and_then(Value::as_str),
-        Some("busy" | "preparing" | "failed" | "unsupported")
-    ) {
+    if !untrusted_label_applies(tool, reply.get("status").and_then(Value::as_str)) {
         return;
     }
     reply.insert("untrusted_text".to_owned(), json!(security::UNTRUSTED_TEXT));
@@ -23283,6 +23382,93 @@ mod tests {
             "0x1002"
         );
         assert_eq!(retried["pseudocode"], reply["pseudocode"]);
+        Ok(())
+    }
+
+    /// A repeat served from the result cache is the first answer, byte for
+    /// byte: the labels `call_tool` adds (`untrusted_text` and, for a store
+    /// this installation did not write, `store_provenance`) are in it too,
+    /// although a server without --structured-content caches only the text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_answer_keeps_the_labels_of_the_first() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let scratch = native_fixtures::Scratch::new("mcp-cached-labels");
+        let store = scratch.0.join("store");
+        let inputs = scratch.0.join("inputs");
+        create_private_test_store(&store)?;
+        fs::create_dir_all(&inputs)?;
+        fs::write(
+            inputs.join("fixture.bin"),
+            native_fixtures::elf64_code(&[0xb8, 0x34, 0x12, 0, 0, 0xc3]),
+        )?;
+        let mut state = State::new(
+            store.canonicalize()?,
+            inputs.canonicalize()?,
+            1 << 20,
+            WorkerLimits::new(4, None, None)?,
+        );
+        state.pin_import_root()?;
+        let provenance = json!({"origin": "external", "authenticated": false});
+        state.store_provenance = Some(provenance.clone());
+        let service = Zword::new(Arc::new(state));
+        // A peer for the request contexts, as an analysis worker has one.
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let running = rmcp::service::serve_directly(service.clone(), tokio::io::split(ours), None);
+        let peer = running.peer().clone();
+        tokio::spawn(async move {
+            let _running = running;
+            let mut theirs = theirs;
+            let mut sink = vec![0_u8; 16 * 1024];
+            while theirs.read(&mut sink).await.is_ok_and(|read| read > 0) {}
+        });
+        let mut next_id = 0;
+        let mut call = async |arguments: Value| -> Result<String> {
+            next_id += 1;
+            let context = rmcp::service::RequestContext::new(
+                rmcp::model::NumberOrString::Number(next_id),
+                peer.clone(),
+            );
+            let request = CallToolRequestParams::new("decompile")
+                .with_arguments(arguments.as_object().context("arguments")?.clone());
+            let rmcp::model::CallToolResponse::Complete(result) =
+                ServerHandler::call_tool(&service, request, context)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?
+            else {
+                bail!("not a complete answer");
+            };
+            ensure!(result.is_error == Some(false), "{result:?}");
+            ensure!(result.structured_content.is_none());
+            Ok(result.content[0]
+                .as_text()
+                .context("a text block")?
+                .text
+                .clone())
+        };
+        let imported: Value = serde_json::from_str(
+            &call(json!({"path": "fixture.bin", "address": "0x1000", "assume_entry": true}))
+                .await?,
+        )?;
+        let binary_id = imported["binary_id"]
+            .as_str()
+            .context("binary_id")?
+            .to_owned();
+        let request = json!({"binary_id": binary_id, "address": "0x1000", "assume_entry": true});
+        let mut answers = Vec::new();
+        for _ in 0..4 {
+            answers.push(call(request.clone()).await?);
+        }
+        assert!(
+            !service.state.results.lock().unwrap().results.is_empty(),
+            "the repeats were not served from the cache"
+        );
+        let first: Value = serde_json::from_str(&answers[0])?;
+        assert_eq!(first["untrusted_text"], security::UNTRUSTED_TEXT);
+        assert_eq!(first["store_provenance"], provenance);
+        for repeat in &answers[1..] {
+            assert_eq!(*repeat, answers[0]);
+        }
         Ok(())
     }
 

@@ -432,6 +432,121 @@ fn structure_check_of_real_binaries() {
     assert!(failures.is_empty(), "{} failures", failures.len());
 }
 
+/// What the semantic bits from 90 on change on real binaries
+/// (`ZWORD_BITS_PATHS`, `;`-separated): every discovered function is
+/// decompiled with the image's callee source under the profile before
+/// each bit and under the profile with it, and the functions whose text or
+/// status differ are counted. Each binary is imported into a scratch store
+/// first, so the callee source has the callers' evidence a stored binary
+/// has (the caller index of `return_uses`). Writes a JSON report with up to
+/// `ZWORD_BITS_EXAMPLES` (default 12) changed functions per bit, each with
+/// the lines that differ, to `ZWORD_BITS_OUT`, or prints it. Nothing of
+/// the binaries is executed.
+///
+/// `cargo test --release --lib semantic_bits_on_real_binaries -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement over real binaries named in ZWORD_BITS_PATHS"]
+fn semantic_bits_on_real_binaries() {
+    use crate::analysis::{Limits, analyze_function};
+    use crate::decompile::pipeline::{self, Context};
+    use crate::decompile::profile;
+    use crate::discovery::{DiscoveryLimits, discover};
+    use crate::image::Image;
+    use std::collections::BTreeMap;
+
+    let Ok(paths) = std::env::var("ZWORD_BITS_PATHS") else {
+        return;
+    };
+    let examples: usize = std::env::var("ZWORD_BITS_EXAMPLES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12);
+    let limits = Limits {
+        max_instructions: 8192,
+        max_blocks: 2048,
+    };
+    let steps = profile::bits_from_90();
+    let mut reports = Vec::new();
+    for path in paths.split(';').filter(|path| !path.is_empty()) {
+        let root = crate::strings::fixtures::Scratch::new("semantic-bits");
+        let binary = crate::store::snapshot_input(std::path::Path::new(path), &root.0, 1 << 30)
+            .expect("import")
+            .binary_id;
+        let snapshot = crate::store::open_snapshot(&root.0, &binary).expect("snapshot");
+        let image = Image::open(&snapshot).expect("open image");
+        let callees = crate::decompile::callees::for_binary(&root.0, &binary, Some(&image));
+        let callees: &dyn crate::decompile::calls::CalleeSource = &*callees;
+        let discovery = discover(&image, DiscoveryLimits::default());
+        let mut functions = 0u64;
+        let mut per_bit: Vec<serde_json::Value> = Vec::new();
+        let mut changed: Vec<u64> = vec![0; steps.len()];
+        let mut lines: Vec<(u64, u64)> = vec![(0, 0); steps.len()];
+        let mut statuses: Vec<BTreeMap<String, u64>> = vec![BTreeMap::new(); steps.len()];
+        let mut shown: Vec<Vec<serde_json::Value>> = vec![Vec::new(); steps.len()];
+        for candidate in &discovery.candidates {
+            let Ok(graph) = analyze_function(&image, candidate.address, limits) else {
+                continue;
+            };
+            functions += 1;
+            let run = |semantic| {
+                let output = pipeline::run_with(&graph, &Context::for_profile(semantic), callees);
+                (output.decompilation.status, output.decompilation.text())
+            };
+            let mut before = run(steps[0].1);
+            for (index, &(_, _, with)) in steps.iter().enumerate() {
+                let after = run(with);
+                if after != before {
+                    changed[index] += 1;
+                    lines[index].0 += before.1.lines().count() as u64;
+                    lines[index].1 += after.1.lines().count() as u64;
+                    if after.0 != before.0 {
+                        *statuses[index]
+                            .entry(format!("{:?} -> {:?}", before.0, after.0))
+                            .or_default() += 1;
+                    }
+                    if shown[index].len() < examples {
+                        let old: Vec<&str> = before.1.lines().collect();
+                        let new: Vec<&str> = after.1.lines().collect();
+                        let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+                        let tail = old[head..]
+                            .iter()
+                            .rev()
+                            .zip(new[head..].iter().rev())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        shown[index].push(serde_json::json!({
+                            "entry": format!("0x{:x}", candidate.address),
+                            "status": [format!("{:?}", before.0), format!("{:?}", after.0)],
+                            "before": old[head..old.len() - tail],
+                            "after": new[head..new.len() - tail],
+                        }));
+                    }
+                }
+                before = after;
+            }
+        }
+        for (index, &(bit, _, _)) in steps.iter().enumerate() {
+            per_bit.push(serde_json::json!({
+                "bit": bit,
+                "functions_changed": changed[index],
+                "status_changes": statuses[index],
+                "lines_of_changed_functions": [lines[index].0, lines[index].1],
+                "examples": shown[index],
+            }));
+        }
+        reports.push(serde_json::json!({
+            "path": path,
+            "functions": functions,
+            "bits": per_bit,
+        }));
+    }
+    let text = serde_json::to_string_pretty(&serde_json::json!({ "reports": reports })).unwrap();
+    match std::env::var("ZWORD_BITS_OUT") {
+        Ok(out) => std::fs::write(out, &text).unwrap(),
+        Err(_) => println!("{text}"),
+    }
+}
+
 #[test]
 fn case_lines_list_their_values() {
     assert_eq!(case_values("case 0: case 2:"), Some(vec![0, 2]));

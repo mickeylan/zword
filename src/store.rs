@@ -124,6 +124,8 @@ const SPARC_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembl
 const AVR_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v41");
 /// Xtensa ELF graphs (sweep profile v109).
 const XTENSA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v42");
+/// Raw 68000-family graphs (sweep profile v189).
+const M68K_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v50");
 const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-v30");
 /// PE x64 with language handlers identified by kind (sweep profile v92).
@@ -134,11 +136,17 @@ const PE_FH4_RETHROW_ANALYZER: &str = concat!(identity_version!(), "+reachable-d
 /// code map's instruction set per range (sweep profile v121). The x64
 /// functions of an ARM64X image are saved as PE x86-64 graphs.
 const PE_AARCH64_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v49");
-/// PE i386 with 32-bit import slots and callee stack evidence (sweep
-/// profile v120, `AnalysisProfile::I386Abi`, and one-function commands
-/// under `AnalysisProfile::Current`).
+/// PE i386 with 32-bit import slots and callee stack evidence (sweeps
+/// v120 and v128, `AnalysisProfile::I386Abi`).
 const PE_I386_ABI_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-i386-abi-v1");
+/// PE i386 with return cleanup inferred across opaque calls (sweep v187).
+const PE_I386_RET_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-i386-abi-v2");
+/// PE i386 with caller cleanup and bounded return inference (sweep v188
+/// and one-function commands). The evidence is saved in graph warnings.
+const PE_I386_CALLER_CLEANUP_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-i386-abi-v3");
 /// PE x64 under `AnalysisProfile::PrePeAnySizeDirectory` (sweep profile
 /// v124; one-function commands before v138): v112's rules, with unwind
 /// records also read from read-only code where no loader write reaches
@@ -197,6 +205,14 @@ const PE_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
 const ELF_X64_SIGNED_DISPATCH_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-signed-dispatch-v1"
+);
+/// ELF x86-64 under `AnalysisProfile::Current` (sweep v191 and one-function
+/// commands): the rules of `ELF_X64_SIGNED_DISPATCH_ANALYZER` (sweep v186,
+/// `AnalysisProfile::PreUnguardedTables`), with the tables no guard but a
+/// mask bounds (`jump_table::DispatchForms::unguarded`).
+const ELF_X64_UNGUARDED_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-unguarded-tables-v1"
 );
 /// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v134
 /// and one-function commands): the function-bounds rules, with the
@@ -505,14 +521,18 @@ fn analyzer_version(
     if matches!(profile, AnalysisProfile::DosSystem) {
         return DOS_SYSTEM_ANALYZER;
     }
-    let profile = if profile == AnalysisProfile::PreSignedDispatch {
-        match (format, architecture) {
+    let profile = match profile {
+        AnalysisProfile::PreSignedDispatch => match (format, architecture) {
             ("pe", "x86_64") => return PE_NORETURN_CLOSURE_ANALYZER,
             ("elf", "x86_64") => return ELF_X64_SHIFTED_DISPATCH_ANALYZER,
             _ => AnalysisProfile::Current,
+        },
+        // Sweep v186 keeps its name; elsewhere the profile is `Current`.
+        AnalysisProfile::PreUnguardedTables if format == "elf" && architecture == "x86_64" => {
+            return ELF_X64_SIGNED_DISPATCH_ANALYZER;
         }
-    } else {
-        profile
+        AnalysisProfile::PreUnguardedTables => AnalysisProfile::Current,
+        profile => profile,
     };
     // Only `Current` itself (one-function commands and sweep v180)
     // continues after an ELF AArch64 system call; sweep v133 arrives as
@@ -576,12 +596,12 @@ fn analyzer_version(
         | AnalysisProfile::PreDylinkerTables => AnalysisProfile::Current,
         profile => profile,
     };
-    // ELF x86-64 v186 sign-extends short immediates in shifted tables.
-    // v145 was handled above. v137 keeps the unoptimized tables and v132
+    // ELF x86-64 v191 reads the tables no guard but a mask bounds; v186
+    // and v145 were handled above. v137 keeps the unoptimized tables and v132
     // keeps the PLT export analyzer.
     if format == "elf" && architecture == "x86_64" {
         match profile {
-            AnalysisProfile::Current => return ELF_X64_SIGNED_DISPATCH_ANALYZER,
+            AnalysisProfile::Current => return ELF_X64_UNGUARDED_TABLES_ANALYZER,
             AnalysisProfile::PreShiftedDispatch => return ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER,
             _ => {}
         }
@@ -646,17 +666,22 @@ fn analyzer_version(
         }
         profile => profile,
     };
-    // `Current` analyzes a PE i386 function as `I386Abi` does (one-function
-    // commands; `PrePeUnwindInCode` is `Current` outside PE x64);
-    // `PreXbeKernelImports` keeps the v70 graphs and their name.
-    if matches!(profile, AnalysisProfile::I386Abi)
+    // `Current` uses v188's evidence. v187 keeps v2, v120 and v128 keep
+    // v1, and `PreXbeKernelImports` keeps v70's name.
+    if matches!(profile, AnalysisProfile::I386Abi) {
+        return PE_I386_ABI_ANALYZER;
+    }
+    if matches!(profile, AnalysisProfile::I386Returns) {
+        return PE_I386_RET_ANALYZER;
+    }
+    if matches!(profile, AnalysisProfile::I386CallerCleanup)
         || (matches!(
             profile,
             AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
         ) && format == "pe"
             && architecture == "i386")
     {
-        return PE_I386_ABI_ANALYZER;
+        return PE_I386_CALLER_CLEANUP_ANALYZER;
     }
     let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
@@ -717,6 +742,12 @@ fn analyzer_version(
         && crate::xtensa::is_xtensa(architecture)
     {
         return XTENSA_ANALYZER;
+    }
+    if matches!(profile, AnalysisProfile::Current)
+        && format == "raw_firmware"
+        && crate::m68k::is_m68k(architecture)
+    {
+        return M68K_ANALYZER;
     }
     if matches!(profile, AnalysisProfile::Current) && format == "xbe" && architecture == "i386" {
         return XBE_KERNEL_IMPORT_ANALYZER;
@@ -2333,6 +2364,22 @@ thread_local! {
     /// cannot be synced and the request does nothing.
     pub(crate) static SYNCED_DIRECTORIES: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
+
+    /// A directory and how many of its next syncs fail on this thread.
+    pub(crate) static FAILING_DIRECTORY_SYNCS: std::cell::RefCell<Option<(PathBuf, u32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn injected_directory_sync_failure(path: &Path) -> Result<()> {
+    FAILING_DIRECTORY_SYNCS.with(|failing| match failing.borrow_mut().as_mut() {
+        Some((directory, remaining)) if directory == path && *remaining > 0 => {
+            *remaining -= 1;
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                .with_context(|| format!("syncing directory {}", path.display()))
+        }
+        _ => Ok(()),
+    })
 }
 
 #[cfg(test)]
@@ -2349,7 +2396,10 @@ pub(crate) fn sync_directory(path: &Path) -> Result<()> {
         return Ok(());
     }
     #[cfg(test)]
-    record_directory_sync(path);
+    {
+        record_directory_sync(path);
+        injected_directory_sync_failure(path)?;
+    }
     if cfg!(unix) {
         let path = if path.as_os_str().is_empty() {
             Path::new(".")
@@ -2440,13 +2490,21 @@ fn valid_macho_lsda_evidence(
 /// that writer was killed before syncing the name, so a new result calls
 /// this before it pins a pack it did not write.
 pub(crate) fn sync_function_names(root: &Path, binary_id: &str, address: u64) -> Result<()> {
+    sync_function_files(root, binary_id, address)?;
+    batch_pack::sync_published(root, binary_id, false).map(drop)
+}
+
+/// Sync the function directory of one function, when it has one. The part
+/// of [`sync_function_names`] that belongs to this function alone: the
+/// batch containers are shared by every function of the binary, and a
+/// caller that publishes many results at once syncs them once for all.
+pub(crate) fn sync_function_files(root: &Path, binary_id: &str, address: u64) -> Result<()> {
     let directory = function_dir(root, binary_id, address)?;
     match fs::symlink_metadata(&directory) {
-        Ok(_) => sync_directory(&directory)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Ok(_) => sync_directory(&directory),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    batch_pack::sync_published(root, binary_id)
 }
 
 /// Sync a directory and each directory entry that leads to it within the store.
@@ -3965,6 +4023,7 @@ fn current_manifest(
                     | SPARC_ANALYZER
                     | AVR_ANALYZER
                     | XTENSA_ANALYZER
+                    | M68K_ANALYZER
                     | MACHO_EARLY_STACK_FAILURE_ANALYZER
                     | MIPS_DELAY_ANALYZER
                     | MIPS_O32_ANALYZER
@@ -3975,6 +4034,8 @@ fn current_manifest(
                     | PE_FH4_RETHROW_ANALYZER
                     | PE_AARCH64_ANALYZER
                     | PE_I386_ABI_ANALYZER
+                    | PE_I386_RET_ANALYZER
+                    | PE_I386_CALLER_CLEANUP_ANALYZER
                     | PE_UNWIND_IN_CODE_ANALYZER
                     | PE_DISPATCH_FORMS_ANALYZER
                     | PE_TOLERANT_DIRECTORY_ANALYZER
@@ -3982,6 +4043,7 @@ fn current_manifest(
                     | ELF_X64_SHIFTED_DISPATCH_ANALYZER
                     | PE_X64_SIGNED_DISPATCH_ANALYZER
                     | ELF_X64_SIGNED_DISPATCH_ANALYZER
+                    | ELF_X64_UNGUARDED_TABLES_ANALYZER
                     | ELF_NORETURN_CLOSURE_ANALYZER
                     | ELF_PLT_EXPORTS_ANALYZER
                     | ELF_AARCH64_LINUX_SYSCALLS_ANALYZER
@@ -4009,13 +4071,15 @@ fn current_manifest(
 /// Whether a graph of an earlier analyzer is also the graph `profile`
 /// makes, so one-function commands reuse a swept function's graph and its
 /// pins as before. For `Current` (one-function commands, sweeps v185 and
-/// v186) and `PreSignedDispatch` (v144 and v145):
+/// v191), `PreUnguardedTables` (v186) and `PreSignedDispatch` (v144 and
+/// v145):
 ///
 /// * an ELF x86-64 graph of the PLT export analyzer (sweep v132) or of the
 ///   unoptimized-dispatch analyzer (sweep v137), when every indirect jump
 ///   it met was resolved: the dispatch forms `Current` adds
-///   (`analysis::dispatch_forms`), which are tried only at a jump the other
-///   rules leave unresolved, find nothing more.
+///   (`analysis::dispatch_forms`, `jump_table::DispatchForms::unguarded`),
+///   which are tried only at a jump the other rules leave unresolved, find
+///   nothing more.
 ///
 /// No earlier PE x64 graph is `Current`'s: `Current` also settles the
 /// calls that do not return over the direct-call graph there, which may
@@ -4033,7 +4097,9 @@ fn current_manifest(
 ///   for the graph.
 fn reusable_for(profile: AnalysisProfile, manifest: &Manifest, directory_alike: bool) -> bool {
     let current = match profile {
-        AnalysisProfile::Current | AnalysisProfile::PreSignedDispatch => true,
+        AnalysisProfile::Current
+        | AnalysisProfile::PreUnguardedTables
+        | AnalysisProfile::PreSignedDispatch => true,
         AnalysisProfile::PreShiftedDispatch => false,
         _ => return false,
     };
@@ -4167,6 +4233,8 @@ fn best_function_dir_manifest(
         Some(AnalysisProfile::PreAarch64CalleeWrites) => MACHO_ACTION_PAD_ANALYZER,
         Some(AnalysisProfile::PrePeFh4Rethrows) => PE_HANDLER_KIND_ANALYZER,
         Some(AnalysisProfile::I386Abi) => PE_I386_ABI_ANALYZER,
+        Some(AnalysisProfile::I386Returns) => PE_I386_RET_ANALYZER,
+        Some(AnalysisProfile::I386CallerCleanup) => PE_I386_CALLER_CLEANUP_ANALYZER,
         Some(
             AnalysisProfile::PreMipsO32
             | AnalysisProfile::PrePeExceptionScopes
@@ -4186,6 +4254,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PrePeTolerantDirectory
             | AnalysisProfile::PreShiftedDispatch
             | AnalysisProfile::PreSignedDispatch
+            | AnalysisProfile::PreUnguardedTables
             | AnalysisProfile::PreLinuxSyscalls
             | AnalysisProfile::PreMachoUnwindRows
             | AnalysisProfile::PreDarwinSyscalls
@@ -4370,6 +4439,45 @@ pub(crate) fn cached_graph_with_profile(
         Some(limits),
         Some(profile),
         false,
+        alike,
+    )?
+    .filter(|found| trust::admits(root, &found.artifact_id)))
+}
+
+/// Whether `address` has no directory of per-function files: the
+/// directory, or one above it, does not exist. Nothing can then be read
+/// from a path inside it: no graph or decompilation pack, and no lookup
+/// hint. What the function has is in the binary's batch containers
+/// ([`cached_batch_graph`]). Any other answer of the file system, an error
+/// included, is not a missing directory.
+pub(crate) fn function_dir_missing(root: &Path, binary_id: &str, address: u64) -> Result<bool> {
+    let dir = function_dir(root, binary_id, address)?;
+    Ok(fs::metadata(&dir).is_err_and(|error| error.kind() == ErrorKind::NotFound))
+}
+
+/// [`cached_graph_with_profile`], or with `exact_limits`
+/// [`cached_graph_with_exact_limits`], for a function whose directory of
+/// per-function files is missing ([`function_dir_missing`]): the graph
+/// those find when no file of the function exists, without looking for
+/// one.
+pub(crate) fn cached_batch_graph(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    limits: Limits,
+    profile: AnalysisProfile,
+    exact_limits: bool,
+) -> Result<Option<StoredGraph>> {
+    let profile = resolved_profile(root, binary_id, profile);
+    let dir = function_dir(root, binary_id, address)?;
+    let alike = directory_alike(root, binary_id, profile);
+    Ok(best_batch_manifest(
+        &dir,
+        binary_id,
+        address,
+        Some(limits),
+        Some(profile),
+        exact_limits,
         alike,
     )?
     .filter(|found| trust::admits(root, &found.artifact_id)))
@@ -4864,9 +4972,7 @@ pub(crate) fn pinned_graph_semantic_profile(
     let directory = function_dir(root, binary_id, address)?;
     let saved = requested_graph(&directory, binary_id, address, Some(artifact_id), true)?;
     let (graph, _) = saved.load(1 << 20, 1 << 16)?;
-    Ok(crate::decompile::pipeline::current_profile_for_graph(
-        root, binary_id, &graph,
-    ))
+    Ok(crate::decompile::pipeline::current_profile_for_pinned_graph(root, binary_id, &graph))
 }
 
 fn requested_graph(
@@ -5726,11 +5832,13 @@ mod derived {
                 | PE_TOLERANT_DIRECTORY_ANALYZER
                 | PE_DISPATCH_FORMS_ANALYZER
                 // v144 and v145 keep their analyzers, alongside v185 and
-                // v186 which sign-extend short immediates.
+                // v186 which sign-extend short immediates, and v191 which
+                // also reads the tables no guard but a mask bounds.
                 | PE_NORETURN_CLOSURE_ANALYZER
                 | ELF_X64_SHIFTED_DISPATCH_ANALYZER
                 | PE_X64_SIGNED_DISPATCH_ANALYZER
                 | ELF_X64_SIGNED_DISPATCH_ANALYZER
+                | ELF_X64_UNGUARDED_TABLES_ANALYZER
                 // `Current` names an ELF x86-64 or AArch64 graph with the
                 // PLT export analyzer; a graph of sweeps v130 and v131 keeps
                 // the closure analyzer's name (`PreElfPltExports`), and one
@@ -5752,9 +5860,9 @@ mod derived {
                 // `Current` names an ARM32 ELF graph with its own analyzer;
                 // a v70 graph of it keeps the function-bounds name.
                 | ARM32_ELF_CORE_ANALYZER
-                // `Current` names a PE i386 graph with the i386 ABI analyzer;
-                // a v70 graph of it keeps the function-bounds name.
-                | PE_I386_ABI_ANALYZER => &[
+                // PE i386 defaults to v188. Reproduce v187 with `I386Returns`,
+                // v120 and v128 with `I386Abi`, and v70 with the bounds name.
+                | PE_I386_CALLER_CLEANUP_ANALYZER => &[
                     AnalysisProfile::PreLinuxSyscalls,
                     AnalysisProfile::PreBranchProofs,
                     AnalysisProfile::PreDylinkerTables,
@@ -5767,6 +5875,7 @@ mod derived {
                     AnalysisProfile::PreClampedTables,
                     AnalysisProfile::PreDarwinSyscalls,
                     AnalysisProfile::PreMachoUnwindRows,
+                    AnalysisProfile::PreUnguardedTables,
                     AnalysisProfile::PreSignedDispatch,
                     AnalysisProfile::PreShiftedDispatch,
                     AnalysisProfile::PreUnoptimizedDispatch,
@@ -5775,6 +5884,7 @@ mod derived {
                     AnalysisProfile::PreElfPltExports,
                     AnalysisProfile::PeAnySizeDirectory,
                     AnalysisProfile::PrePeUnwindInCode,
+                    AnalysisProfile::I386Returns,
                     AnalysisProfile::I386Abi,
                     AnalysisProfile::PreAarch64CalleeWrites,
                     AnalysisProfile::PrePeFh4Rethrows,
@@ -7023,6 +7133,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn pe_i386_single_functions_share_only_the_v188_analyzer() {
+        let version = |profile| analyzer_version(profile, "pe", "i386", None);
+        assert_eq!(
+            version(AnalysisProfile::Current),
+            PE_I386_CALLER_CLEANUP_ANALYZER
+        );
+        assert_eq!(
+            version(AnalysisProfile::I386CallerCleanup),
+            PE_I386_CALLER_CLEANUP_ANALYZER
+        );
+        assert_eq!(version(AnalysisProfile::I386Returns), PE_I386_RET_ANALYZER);
+        assert_eq!(version(AnalysisProfile::I386Abi), PE_I386_ABI_ANALYZER);
+        assert_eq!(
+            version(AnalysisProfile::PreXbeKernelImports),
+            FUNCTION_BOUNDS_ANALYZER
+        );
+        assert_ne!(PE_I386_RET_ANALYZER, PE_I386_ABI_ANALYZER);
+        assert_ne!(PE_I386_CALLER_CLEANUP_ANALYZER, PE_I386_RET_ANALYZER);
+        assert_ne!(PE_I386_CALLER_CLEANUP_ANALYZER, PE_I386_ABI_ANALYZER);
+        assert_eq!(
+            analyzer_version(AnalysisProfile::Current, "elf", "i386", None),
+            FUNCTION_BOUNDS_ANALYZER
+        );
+    }
+
     /// ARM32 ELF graphs under `Current` (sweep v134, one-function commands),
     /// which read an ELF's declared Thumb-only core, have their own analyzer
     /// id; v70's (`PreXbeKernelImports`) and every older profile keep the
@@ -7170,8 +7306,24 @@ mod tests {
         // PLT export analyzer.
         assert_eq!(
             analyzer_version(AnalysisProfile::Current, "elf", "x86_64", None),
+            ELF_X64_UNGUARDED_TABLES_ANALYZER
+        );
+        assert_eq!(
+            analyzer_version(AnalysisProfile::PreUnguardedTables, "elf", "x86_64", None),
             ELF_X64_SIGNED_DISPATCH_ANALYZER
         );
+        // Sweep v186's profile is `Current` everywhere else.
+        for (format, architecture) in [("pe", "x86_64"), ("elf", "aarch64")] {
+            assert_eq!(
+                analyzer_version(
+                    AnalysisProfile::PreUnguardedTables,
+                    format,
+                    architecture,
+                    None
+                ),
+                analyzer_version(AnalysisProfile::Current, format, architecture, None)
+            );
+        }
         assert_eq!(
             analyzer_version(AnalysisProfile::PreSignedDispatch, "elf", "x86_64", None),
             ELF_X64_SHIFTED_DISPATCH_ANALYZER

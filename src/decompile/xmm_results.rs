@@ -522,6 +522,9 @@ pub struct Sites {
     /// integer return register (the pair-results layer, `pair_results`):
     /// every return of a function that leaves a value it wrote there.
     pub second_returns: BTreeSet<u64>,
+    /// 68000-family return instructions with the register and condition
+    /// code roots the builder observes there (`m68k_results`).
+    pub left_returns: BTreeMap<u64, Vec<&'static str>>,
 }
 
 impl Sites {
@@ -530,6 +533,7 @@ impl Sites {
         spare: BTreeMap::new(),
         returns: BTreeSet::new(),
         second_returns: BTreeSet::new(),
+        left_returns: BTreeMap::new(),
     };
 
     pub fn is_empty(&self) -> bool {
@@ -537,6 +541,7 @@ impl Sites {
             && self.spare.is_empty()
             && self.returns.is_empty()
             && self.second_returns.is_empty()
+            && self.left_returns.is_empty()
     }
 
     /// The XMM registers listed for the call or jump at `address`, of
@@ -809,6 +814,7 @@ pub(crate) fn excuse(
     callees: &dyn CalleeSource,
     explicit_call_arguments: bool,
     call_boundaries: bool,
+    view: super::return_uses::UnreadView,
 ) {
     let untouched = |entry: &Hidden| entry.origins & WRITTEN == 0 && !entry.read;
     if !matches!(
@@ -863,9 +869,23 @@ pub(crate) fn excuse(
         match entry.kind {
             // A caller that returns while XMM0 may still hold the value
             // (`UnreadResult::float_handed_on`) hands it on to its own
-            // caller, so it rules nothing out.
+            // caller, so it rules nothing out. Neither, from semantic
+            // profile bit 91, does a caller that reaches, with XMM0
+            // untouched, a call known to take a floating-point argument
+            // there (`return_uses::float_reaches_a_reader`). A call
+            // nothing is known of is not taken to: the value here is one
+            // no instruction of the function wrote or read, and a
+            // pass-through of the caller's own XMM0 into an unknown call
+            // is an assumption the text does not show.
             IssueKind::FloatReturnNotRendered => *unread.get_or_insert_with(|| {
-                callees.unread_result(function.entry).is_some_and(|unread| {
+                // The calls XMM0 reaches are asked for last: they cost a
+                // walk of each callee.
+                super::return_uses::unread_result_for(
+                    callees,
+                    function.entry,
+                    view.without_float_calls(),
+                )
+                .is_some_and(|unread| {
                     !unread.float_handed_on
                         && !(call_boundaries
                             && super::return_uses::called_outside(
@@ -873,6 +893,14 @@ pub(crate) fn excuse(
                                 function.entry,
                                 &unread.handed_on,
                             ))
+                        && (!view.float_calls
+                            || super::return_uses::unread_result_for(callees, function.entry, view)
+                                .is_some_and(|reaching| {
+                                    !super::return_uses::float_reaches_a_reader(
+                                        callees,
+                                        &reaching.reached_calls.visible(view),
+                                    )
+                                }))
                 })
             }),
             _ if entry.origins & ENTRY == 0 => true,
@@ -914,6 +942,124 @@ fn unknown_arguments(call: &RecoveredCall, explicit_call_arguments: bool) -> boo
             || call.incomplete_arguments
             || matches!(call.arity, Source::Unknown | Source::AbiDefault)
             || (call.arity == Source::Heuristic && call.displayed_arguments().is_empty()))
+}
+
+/// Drop the issues of the argument registers a tail call passes on with
+/// the value the function received in them (semantic profile bit 102,
+/// `PassSet::FORWARDED_FLOATS`). `kept` is what [`discharge`] kept; the
+/// entries that stay are returned.
+///
+/// [`hidden`] reads the lifted instructions alone: a load into an argument
+/// register is a value the function wrote, wherever it loads from. A
+/// function that saves the register it received in its own frame, calls,
+/// and reloads the register from the same slot wrote nothing new: the
+/// register holds what the caller passed, and under
+/// [`Observed::Definitions`] a received value is not one the text owes.
+/// The recovered function says which reloads those are. The value the
+/// register holds at the tail call must be its entry value: the entry
+/// value itself, or a load, at the register's full width, of the slot of
+/// the function's own frame the entry value was stored to, with every
+/// memory state between the two a store to other bytes at a known entry
+/// offset or a call that is given no address of the stack in a register
+/// and whose home space (the 32 bytes from its stack pointer up) ends at
+/// or below the slot (`structure_tail::spilled_entry_value_with`). The
+/// slot is one of the function's home space or, at 16 bytes, of its
+/// frame. That a callee writes no stack argument area above its home
+/// space is the assumption the call's inferred arguments already state.
+/// A store that may reach the slot, a store at an unknown address, a
+/// reload of another width or slot, a join of memory states or a callee
+/// given a stack address leaves the issue as it is.
+///
+/// An issue names the instruction that left the value and stands for
+/// every place the value reaches: it goes only when each of them is a
+/// tail call that passes the entry value on.
+pub(crate) fn forwarded(
+    function: &mut Function,
+    convention: FloatConvention,
+    kept: &[Hidden],
+) -> Vec<Hidden> {
+    let argument = |entry: &Hidden| entry.kind == IssueKind::FloatCallArgumentNotRendered;
+    if !kept.iter().any(argument) {
+        return kept.to_vec();
+    }
+    let register = |root: &str| {
+        function
+            .vars
+            .iter()
+            .position(
+                |var| matches!(&var.variable, Variable::Register { root: name } if name == root),
+            )
+            .map(|index| index as super::hir::VarId)
+    };
+    // The tail calls by the address of their jump.
+    let mut passes_on: BTreeSet<(u64, u8)> = BTreeSet::new();
+    for block in &function.blocks {
+        let Terminator::TailCall { site, .. } = &block.term else {
+            continue;
+        };
+        let Some(last) = (block.first_insn + block.insn_count).checked_sub(1) else {
+            continue;
+        };
+        let Some(insn) = function.insns.get(last as usize) else {
+            continue;
+        };
+        if block.insn_count == 0 || !kept.iter().any(|entry| entry.site == insn.address) {
+            continue;
+        }
+        let sp = site
+            .convention
+            .and_then(super::calls::stack_pointer)
+            .and_then(register);
+        for (position, root) in convention.argument_registers().iter().enumerate() {
+            let Some(var) = register(root) else {
+                continue;
+            };
+            let Some(arg) = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == super::hir::ArgLoc::Register(var))
+            else {
+                continue;
+            };
+            let entry_value = match sp {
+                Some(sp) => super::structure_tail::spilled_entry_value_with(
+                    function, arg.value, var, sp, true,
+                )
+                .is_some(),
+                None => matches!(function.value(arg.value).op, Op::LiveIn(same) if same == var),
+            };
+            if entry_value {
+                passes_on.insert((insn.address, position as u8));
+            }
+        }
+    }
+    if passes_on.is_empty() {
+        return kept.to_vec();
+    }
+    let forwarded =
+        |entry: &Hidden| argument(entry) && passes_on.contains(&(entry.site, entry.register));
+    // The definitions every place of which is such a tail call.
+    let gone: BTreeSet<u64> = kept
+        .iter()
+        .filter(|entry| argument(entry))
+        .map(|entry| entry.definition)
+        .filter(|definition| {
+            kept.iter()
+                .filter(|entry| argument(entry) && entry.definition == *definition)
+                .all(forwarded)
+        })
+        .collect();
+    if gone.is_empty() {
+        return kept.to_vec();
+    }
+    function.issues.retain(|issue| {
+        !(issue.kind == IssueKind::FloatCallArgumentNotRendered
+            && issue.address.is_some_and(|address| gone.contains(&address)))
+    });
+    kept.iter()
+        .filter(|entry| !(argument(entry) && gone.contains(&entry.definition)))
+        .copied()
+        .collect()
 }
 
 /// Whether the callee of `call` has a declared prototype whose parameters

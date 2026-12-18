@@ -1334,7 +1334,22 @@ struct Server {
 
 impl Server {
     fn start(store: &Path, import_root: &Path, extra: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_zword-mcp"))
+        Self::start_with_state(store, import_root, extra, None)
+    }
+
+    /// As `start`, with the per-user state folder (and so the installation
+    /// key) at `state` when given.
+    fn start_with_state(
+        store: &Path,
+        import_root: &Path,
+        extra: &[&str],
+        state: Option<&Path>,
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zword-mcp"));
+        if let Some(state) = state {
+            command.env("ZWORD_STATE_DIR", state);
+        }
+        let mut child = command
             .args(
                 std::env::var("ZWORD_TEST_MCP_ARGS")
                     .unwrap_or_default()
@@ -1405,6 +1420,60 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The first MCP decompile by address in a fresh store answers from the
+/// symbol table's start without the function index, and its virtual calls
+/// build the index. Every later call resolves the address in that index and
+/// has the function's row, from which the declaration takes the types of
+/// the function's own symbol. The first answer is the later ones.
+#[test]
+fn the_first_mcp_decompile_of_a_fresh_store_answers_as_later_ones() {
+    let scratch = fixtures::Scratch::new("onecall-mcp-first-answer");
+    let import_root = scratch.0.join("inputs");
+    std::fs::create_dir_all(&import_root).unwrap();
+    let file = import_root.join("hier.dylib");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes/hier-macho-O2.dylib"),
+        &file,
+    )
+    .unwrap();
+    // The address, found in another store.
+    let (found, answer) = zword(
+        &scratch.0.join("lookup"),
+        &["find-function", file.to_str().unwrap(), "use_shape"],
+    );
+    assert!(found, "{answer}");
+    let address = answer["matches"][0]["address"].as_str().unwrap().to_owned();
+
+    let store = scratch.0.join("store");
+    // A private state folder of its own: with a usable installation key the
+    // restarted server knows the store as this installation's, so its
+    // replies carry no store_provenance label whatever the machine's own
+    // state folder allows.
+    let state = scratch.0.join("state");
+    let mut server = Server::start_with_state(&store, &import_root, &[], Some(&state));
+    let arguments = json!({"path": "hier.dylib", "address": address});
+    let first = text_payload(&server.call("decompile", arguments.clone()));
+    assert_eq!(first["function"]["named_by"], json!(["symbol"]), "{first}");
+    assert_eq!(
+        first["classes"]["signature"]["basis"], "mangled_symbol",
+        "{first}"
+    );
+    assert!(
+        first["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("\nuint64_t use_shape(Shape const* x0) {\n"),
+        "{first}"
+    );
+    let later = text_payload(&server.call("decompile", arguments.clone()));
+    assert_eq!(later, first);
+    // A new process finds the stored index.
+    drop(server);
+    let mut server = Server::start_with_state(&store, &import_root, &[], Some(&state));
+    let later = text_payload(&server.call("decompile", arguments));
+    assert_eq!(later, first);
 }
 
 #[test]

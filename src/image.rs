@@ -211,6 +211,8 @@ struct ImageTables {
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
     pe_imports: PeImportCache,
+    /// The import slots and guard check slot of a PE32 (i386) image.
+    pe32: Arc<Pe32Evidence>,
     /// Full loader fixups for the standalone Mach-O at offset zero of this
     /// capture. The first handle that asks decodes them for all its readers.
     macho_fixups: OnceLock<Option<Arc<crate::macho_fixups::FixupTable>>>,
@@ -240,6 +242,10 @@ struct FunctionEvidence {
     /// The image's key in the callee summary cache
     /// (`callee_effects::image_key`), worked out once per handle.
     callee_summary_key: OnceLock<u64>,
+    /// The PE32 evidence this handle reads and fills
+    /// ([`Image::pe32_evidence`]): the one of its tables unless it was
+    /// given another's before it first asked.
+    pe32: OnceLock<Arc<Pe32Evidence>>,
     macho_preview_chained_executable: OnceLock<bool>,
     macho_preview_linkage: OnceLock<Option<MachoPreviewLinkage>>,
     macho_preview_fixups: OnceLock<Option<crate::macho_fixups::FixupTable>>,
@@ -358,7 +364,11 @@ pub struct Image {
     open_warnings: Vec<String>,
     go_call_index: GoCallIndex,
     pe_import_index: PeImportCache,
+    ne_relocations: NeRelocationCache,
     xbe_kernel_imports: Vec<xbe::XbeKernelImport>,
+    /// Entry points of a raw 68000-family image besides its entry: exception
+    /// vectors that name code, and addresses the user gave.
+    vector_entries: Vec<u64>,
     macho_slice: Option<Range<u64>>,
     high_vm_segments: BTreeSet<usize>,
     fileset_header: Option<FilesetHeader>,
@@ -375,6 +385,9 @@ pub struct Image {
 pub(crate) struct OwnedSnapshot {
     path: PathBuf,
     capture: ImageInput,
+    /// The PE32 evidence of the handle the snapshot was taken from: a
+    /// handle opened on the same bytes shares it.
+    pe32: Arc<Pe32Evidence>,
 }
 
 impl OwnedSnapshot {
@@ -401,7 +414,9 @@ impl OwnedSnapshot {
             .capture
             .verified_capture()
             .context("snapshot capture is not verified")?;
-        Image::open_input(&self.path, capture)
+        let image = Image::open_input(&self.path, capture)?;
+        let _ = image.function_evidence.pe32.set(Arc::clone(&self.pe32));
+        Ok(image)
     }
 }
 
@@ -522,7 +537,41 @@ pub(crate) struct GoImageFunctions {
 
 pub(crate) type GoCallIndex = OnceLock<Result<Option<Arc<GoImageFunctions>>, String>>;
 pub(crate) type PeImportCache = OnceLock<Result<Option<Arc<PeImportIndex>>, String>>;
+/// The resolved far-pointer relocations of a 16-bit NE module, by the
+/// linearized address each one patches.
+pub(crate) type NeRelocationCache =
+    OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
 pub(crate) type ArmModeCache = OnceLock<Result<Arc<ArmModeIndex>, String>>;
+
+/// What the metadata of a PE32 (i386) image says about its calls: the
+/// import slots and the Control Flow Guard check slot (observed), each read
+/// the first time an analysis asks.
+///
+/// It belongs to the image it was read from. Handles on one paged verified
+/// capture share one (in their [`ImageTables`]), a handle opened from
+/// another's snapshot shares that one's ([`OwnedSnapshot::open`]), the
+/// handles of one sweep share one ([`Image::reuse_pe32_evidence`]), and any
+/// other handle has its own: nothing here is found by a key two binaries
+/// could share.
+pub(crate) struct Pe32Evidence {
+    /// Unique in the process. A cache of results computed from this image
+    /// (the callee summaries one thread keeps, see `crate::x86_32_abi`) is
+    /// keyed by it, so that it never answers for another binary.
+    id: u64,
+    imports: OnceLock<Option<Arc<PeImportIndex>>>,
+    guard_check_slot: OnceLock<Option<u64>>,
+}
+
+impl Default for Pe32Evidence {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            imports: OnceLock::new(),
+            guard_check_slot: OnceLock::new(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct ArmModeIndex {
@@ -774,6 +823,40 @@ pub(crate) fn xbe_image_info(header: &xbe::XbeInfo) -> ImageInfo {
     }
 }
 
+/// The image layout of a parsed 16-bit NE module. Each segment keeps its
+/// own number in the high word of its address; code segments are the
+/// executable ones and data segments the readable, writable ones.
+fn ne_image_info(module: &crate::ne::NeModule) -> ImageInfo {
+    let shift = if module.header.alignment_shift == 0 {
+        9
+    } else {
+        module.header.alignment_shift
+    };
+    ImageInfo {
+        format: crate::ne::FORMAT.to_owned(),
+        architecture: crate::ne::ARCHITECTURE.to_owned(),
+        entry: module.entry_address(),
+        segments: module
+            .segments
+            .iter()
+            .map(|segment| Segment {
+                name: Some(format!("segment {}", segment.number)),
+                address: segment.address(),
+                memory_size: segment.memory_extent(),
+                file_offset: segment.file_offset(shift),
+                file_size: segment.file_size(),
+                readable: true,
+                writable: !segment.is_code(),
+                executable: segment.is_code(),
+            })
+            .collect(),
+        cli_directory: None,
+        encryption: None,
+        architecture_variant: None,
+        armv7_macho_entry: None,
+    }
+}
+
 struct ElfMetadataRegion {
     address: u64,
     offset: u64,
@@ -794,6 +877,69 @@ impl Image {
             && self.info.architecture == "aarch64"
             && matches!(self.elf_metadata.os_abi, 0 | 3)
             && !self.elf_metadata.openbsd_program_header
+    }
+
+    /// Whether this x86-64 ELF image shows that its C library is the GNU
+    /// one, whose structures `library_types::objects` lays out: musl,
+    /// bionic and the BSDs have the same names with other members. The
+    /// dynamic section of a linked image asks for a library file only glibc
+    /// has; a static image says `ELFOSABI_GNU`, as the linker marks one
+    /// with glibc's indirect functions.
+    pub(crate) fn elf_gnu_c_library(&self) -> bool {
+        if self.info.format != "elf"
+            || self.info.architecture != "x86_64"
+            || !self.elf_metadata.little_endian_elf64
+            || !matches!(self.elf_metadata.os_abi, 0 | 3)
+            || self.elf_metadata.openbsd_program_header
+        {
+            return false;
+        }
+        if self.elf_metadata.dynamic_regions.is_empty() {
+            return self.elf_metadata.os_abi == 3;
+        }
+        self.elf_needs_library(&[b"libc.so.6", b"libm.so.6", b"ld-linux-x86-64.so.2"])
+            .unwrap_or(false)
+    }
+
+    /// Whether a `DT_NEEDED` row of an ELF64 image names one of `libraries`.
+    fn elf_needs_library(&self, libraries: &[&[u8]]) -> Result<bool> {
+        let Some((dynamic, endian)) = self.elf_dynamic_bytes()? else {
+            return Ok(false);
+        };
+        let mut needed = Vec::new();
+        let (mut strings, mut size) = (None, None);
+        for row in dynamic.chunks_exact(16) {
+            let value = u64_at(row, 8, endian)?;
+            match u64_at(row, 0, endian)? {
+                0 => break,
+                1 => needed.push(value),
+                5 => strings = strings.or(Some(value)),
+                10 => size = size.or(Some(value)),
+                _ => {}
+            }
+        }
+        let (Some(strings), Some(size)) = (strings, size) else {
+            return Ok(false);
+        };
+        for offset in needed {
+            for library in libraries {
+                let length = library.len() as u64 + 1;
+                if offset.checked_add(length).is_none_or(|end| end > size) {
+                    continue;
+                }
+                let address = strings
+                    .checked_add(offset)
+                    .context("ELF string table address overflow")?;
+                if self
+                    .read_elf_metadata(address, length)?
+                    .strip_suffix(&[0])
+                    .is_some_and(|name| name == *library)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// A PE image with no executable section, entry point or CLI header but
@@ -838,6 +984,7 @@ impl Image {
         Some(OwnedSnapshot {
             path: self.path.clone(),
             capture: source.verified_capture()?,
+            pe32: Arc::clone(self.pe32_evidence()),
         })
     }
 
@@ -1180,6 +1327,22 @@ impl Image {
                 armv7_macho_entry: None,
             };
             (info, ElfMetadata::default(), BTreeSet::new())
+        } else if let Some(offset) = crate::ne::probe(&mut source)? {
+            // A 16-bit NE module: its segments are linearized one segment
+            // per 64 KiB window, so a segment's offset o in segment n is
+            // the address (n << 16) | o.
+            let module = crate::ne::parse_ne(&mut source, offset)?;
+            open_warnings.push(
+                "NE code is addressed one segment per 64 KiB window: a segment's offset o in \
+                 segment n is the address (n << 16) | o, and the module's entry is its CS:IP \
+                 linearized the same way"
+                    .to_owned(),
+            );
+            (
+                ne_image_info(&module),
+                ElfMetadata::default(),
+                BTreeSet::new(),
+            )
         } else {
             let (info, high_vm_segments, symbols_hidden) =
                 parse_object(&source, &mut open_warnings)?;
@@ -1228,7 +1391,9 @@ impl Image {
             open_warnings,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports,
+            vector_entries: Vec::new(),
             macho_slice: None,
             high_vm_segments,
             fileset_header: None,
@@ -1351,7 +1516,9 @@ impl Image {
                 open_warnings,
                 go_call_index: OnceLock::new(),
                 pe_import_index: OnceLock::new(),
+                ne_relocations: OnceLock::new(),
                 xbe_kernel_imports: Vec::new(),
+                vector_entries: Vec::new(),
                 macho_slice: Some(range),
                 high_vm_segments,
                 fileset_header: None,
@@ -1445,7 +1612,9 @@ impl Image {
             open_warnings: Vec::new(),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
+            vector_entries: Vec::new(),
             macho_slice: None,
             high_vm_segments,
             fileset_header: Some(FilesetHeader {
@@ -1515,7 +1684,9 @@ impl Image {
             open_warnings: crate::raw_firmware::view_warnings(view),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
+            vector_entries: view.entries.iter().map(|entry| entry.address).collect(),
             macho_slice: None,
             high_vm_segments: BTreeSet::new(),
             fileset_header: None,
@@ -1734,7 +1905,9 @@ impl Image {
             open_warnings: Vec::new(),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
+            vector_entries: Vec::new(),
             macho_slice: None,
             high_vm_segments: BTreeSet::new(),
             fileset_header: None,
@@ -1891,15 +2064,15 @@ impl Image {
     pub(crate) fn function_extents(&self) -> &BTreeMap<u64, Option<u64>> {
         const MAX_ROWS: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
         self.function_evidence.extents.get_or_init(|| {
-            let mut extents = BTreeMap::new();
+            // Every declaration in turn. The map is made from them at once,
+            // with full nodes: inserting them one by one leaves many nodes
+            // about half full.
+            let mut extents = Vec::new();
             let mut declare = |address: u64, size: Option<u64>| {
                 let end = size
                     .filter(|size| *size != 0)
                     .and_then(|size| address.checked_add(size));
-                let slot = extents.entry(address).or_insert(end);
-                if slot.is_none() {
-                    *slot = end;
-                }
+                extents.push((address, end));
             };
             // Ranges only: whether a row is a fragment is not needed here,
             // and finding out reads one unwind record per row.
@@ -1923,7 +2096,18 @@ impl Image {
                     declare(function.address, function.end.checked_sub(function.address));
                 }
             }
-            extents
+            // An address keeps the first end declared for it, or none.
+            extents.sort_by_key(|&(address, _)| address);
+            extents.dedup_by(|later, first| {
+                if later.0 != first.0 {
+                    return false;
+                }
+                if first.1.is_none() {
+                    first.1 = later.1;
+                }
+                true
+            });
+            extents.into_iter().collect()
         })
     }
 
@@ -3062,6 +3246,11 @@ impl Image {
         self.elf_metadata.ppu_entry.as_ref()
     }
 
+    /// Entry points of a raw 68000-family image besides its entry.
+    pub(crate) fn vector_entries(&self) -> &[u64] {
+        &self.vector_entries
+    }
+
     pub(crate) fn native_entry(&self) -> Option<u64> {
         if let Some((start, _)) = self.armv7_macho_entry_window() {
             return Some(start);
@@ -3348,8 +3537,41 @@ impl Image {
             .map_err(String::as_str)
     }
 
-    /// The import slots of a PE32 image, read again on every call (the
-    /// caller keeps it; see `crate::x86_32_abi`). `pe_import_index` stays
+    /// The resolved far-pointer relocations of a 16-bit NE module, by the
+    /// linearized address each one patches. `None` for any other format.
+    pub(crate) fn ne_relocation_index(
+        &self,
+    ) -> Result<Option<&BTreeMap<u64, crate::ne::NeRelocation>>, &str> {
+        self.ne_relocations
+            .get_or_init(|| self.open_ne_relocations())
+            .as_ref()
+            .map(|index| index.as_deref())
+            .map_err(String::as_str)
+    }
+
+    fn open_ne_relocations(
+        &self,
+    ) -> Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String> {
+        if self.info.format != "ne" {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| "image file lock poisoned".to_owned())?;
+        let mut source = file.try_clone().map_err(|error| format!("{error:#}"))?;
+        let offset = crate::ne::probe(&mut source)
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| "the NE image has no NE header".to_owned())?;
+        let module =
+            crate::ne::parse_ne(&mut source, offset).map_err(|error| format!("{error:#}"))?;
+        let map = crate::ne::read_ne_relocations(&mut source, &module)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(Some(Arc::new(map)))
+    }
+
+    /// The import slots of a PE32 image, read again on every call
+    /// ([`Self::pe32_import_index`] keeps them). `pe_import_index` stays
     /// PE32+ only.
     pub(crate) fn read_pe32_import_index(&self) -> Result<Option<PeImportIndex>> {
         let file = self
@@ -3367,6 +3589,53 @@ impl Image {
             .lock()
             .map_err(|_| anyhow!("image file lock poisoned"))?;
         pe_metadata::read_pe32_guard_check_slot(file.try_clone()?)
+    }
+
+    /// The PE32 evidence this handle reads and fills: the one it was given
+    /// (by the snapshot it was opened from, or by its sweep), or the one of
+    /// its tables.
+    fn pe32_evidence(&self) -> &Arc<Pe32Evidence> {
+        self.function_evidence
+            .pe32
+            .get_or_init(|| Arc::clone(&self.function_evidence.tables.pe32))
+    }
+
+    /// What identifies this image's bytes to a cache of results computed
+    /// from its PE32 evidence: equal for two handles only when they share
+    /// that evidence (one verified capture, one snapshot, or one sweep of
+    /// one binary), and never reused in the process.
+    pub(crate) fn pe32_evidence_id(&self) -> u64 {
+        self.pe32_evidence().id
+    }
+
+    /// The import slots of a PE32 image, read once for every handle that
+    /// shares this image's evidence. `None` when there is none or it could
+    /// not be read.
+    pub(crate) fn pe32_import_index(&self) -> Option<&Arc<PeImportIndex>> {
+        self.pe32_evidence()
+            .imports
+            .get_or_init(|| self.read_pe32_import_index().ok().flatten().map(Arc::new))
+            .as_ref()
+    }
+
+    /// The Control Flow Guard check slot of a PE32 image's load
+    /// configuration, read once as [`Self::pe32_import_index`] is.
+    pub(crate) fn pe32_guard_check_slot(&self) -> Option<u64> {
+        *self
+            .pe32_evidence()
+            .guard_check_slot
+            .get_or_init(|| self.read_pe32_guard_check_slot().ok().flatten())
+    }
+
+    /// Share a sweep's PE32 evidence with this handle on the sweep's
+    /// binary, so that the import table is read once for the sweep and not
+    /// once per worker. A handle on a paged verified capture already shares
+    /// its capture's tables with every other handle on it and keeps those,
+    /// and a handle that has its evidence already keeps it.
+    pub(crate) fn reuse_pe32_evidence(&self, shared: &Arc<Pe32Evidence>) {
+        if self.verified_capture_id().is_none() {
+            let _ = self.function_evidence.pe32.set(Arc::clone(shared));
+        }
     }
 
     /// The relocated 32-bit address words of a PE32 image (see
@@ -3455,7 +3724,13 @@ impl Image {
             .lock()
             .map_err(|_| anyhow!("file lock poisoned"))?;
         if self.info.format == "pe" {
-            return crate::go_pe::parse(file.try_clone()?, &self.info.segments, MAX_GO_FUNCTIONS);
+            // As every release read it: see `pe_metadata::Layout`.
+            return crate::go_pe::parse(
+                file.try_clone()?,
+                &self.info.segments,
+                MAX_GO_FUNCTIONS,
+                pe_metadata::Layout::Declared,
+            );
         }
         let cache = object::read::ReadCache::new(file.try_clone()?);
         let data = BoundedObjectRead::new(&cache, self.macho_slice.as_ref());
@@ -5167,8 +5442,9 @@ impl Image {
             .function_evidence
             .pe_loader_writes
             .get_or_init(|| {
-                let writes =
-                    pe_loader_writes(&image, &bounded).map_err(|error| format!("{error:#}"));
+                let writes = pe_loader_writes(&image, &bounded)
+                    .map(merge_loader_writes)
+                    .map_err(|error| format!("{error:#}"));
                 // A refused read may have hidden a loader write from the check.
                 if bounded.budget_refused.get() {
                     Err("PE loader metadata exceeds the static table read budget".to_owned())
@@ -6153,6 +6429,24 @@ fn pe_loader_writes<'data, R: ReadRef<'data>>(
     data: R,
 ) -> Result<Vec<Range<u64>>> {
     pe_loader_write_ranges(image, data, true, MAX_PE_LOADER_WRITES)
+}
+
+/// `writes` as the overlap test of [`verify_pe_dispatch_table`] reads them:
+/// sorted, with each run of nonempty ranges that overlap or touch made one.
+/// A table overlaps the union of a run exactly when it overlaps one of its
+/// ranges. An empty range is kept as it is. A large image's relocations
+/// come to tens of thousands of ranges, most of them adjacent slots.
+fn merge_loader_writes(mut writes: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    writes.sort_unstable_by_key(|range| (range.start, range.end));
+    writes.dedup_by(|later, kept| {
+        let joined = !later.is_empty() && !kept.is_empty() && later.start <= kept.end;
+        if joined {
+            kept.end = kept.end.max(later.end);
+        }
+        joined
+    });
+    writes.shrink_to_fit();
+    writes
 }
 
 /// Loader writes every reader up to sweep v124 collects before it gives up
@@ -12583,6 +12877,66 @@ mod tests {
         let checked = check();
         std::fs::remove_file(&path)?;
         checked
+    }
+
+    #[test]
+    fn the_gnu_c_library_is_known_by_the_libraries_an_image_needs() -> Result<()> {
+        use elf::*;
+
+        // One segment that loads the file at 0x1000, a dynamic section at
+        // 0xc0 and the string table at 0x100.
+        let image = |os_abi: u8, class: u8, needed: Option<&[u8]>| -> Result<bool> {
+            let mut bytes = [0_u8; 0x140];
+            bytes[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, 1]);
+            bytes[7] = os_abi;
+            bytes[16..18].copy_from_slice(&ET_DYN.0.to_le_bytes());
+            bytes[18..20].copy_from_slice(&EM_X86_64.0.to_le_bytes());
+            bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+            bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+            let headers = 1 + u16::from(needed.is_some());
+            bytes[56..58].copy_from_slice(&headers.to_le_bytes());
+            for (start, ty, offset, size) in
+                [(64, PT_LOAD, 0_u64, 0x140_u64), (120, PT_DYNAMIC, 0xc0, 64)]
+            {
+                bytes[start..start + 4].copy_from_slice(&ty.0.to_le_bytes());
+                bytes[start + 4..start + 8].copy_from_slice(&PF_R.0.to_le_bytes());
+                bytes[start + 8..start + 16].copy_from_slice(&offset.to_le_bytes());
+                bytes[start + 16..start + 24].copy_from_slice(&(0x1000 + offset).to_le_bytes());
+                bytes[start + 32..start + 40].copy_from_slice(&size.to_le_bytes());
+                bytes[start + 40..start + 48].copy_from_slice(&size.to_le_bytes());
+            }
+            let name = needed.unwrap_or_default();
+            bytes[0x101..0x101 + name.len()].copy_from_slice(name);
+            let size = name.len() as u64 + 2;
+            for (row, (tag, value)) in [(1_u64, 1_u64), (5, 0x1100), (10, size), (0, 0)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = 0xc0 + 16 * row;
+                bytes[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+                bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            }
+            let image = Image::open_snapshot_bytes(Path::new("needed.elf"), Arc::from(&bytes[..]))?;
+            Ok(image.elf_gnu_c_library())
+        };
+        assert!(image(0, 2, Some(b"libc.so.6"))?);
+        assert!(image(3, 2, Some(b"ld-linux-x86-64.so.2"))?);
+        // musl, bionic, FreeBSD and NetBSD, a longer name, and no C library.
+        for other in [
+            &b"libc.musl-x86_64.so.1"[..],
+            b"libc.so",
+            b"libc.so.7",
+            b"libc.so.12",
+            b"libc.so.60",
+            b"libz.so.1",
+        ] {
+            assert!(!image(0, 2, Some(other))?);
+        }
+        // FreeBSD's byte with a Linux library name, and static images.
+        assert!(!image(9, 2, Some(b"libc.so.6"))?);
+        assert!(image(3, 2, None)?);
+        assert!(!image(0, 2, None)?);
+        Ok(())
     }
 
     #[test]

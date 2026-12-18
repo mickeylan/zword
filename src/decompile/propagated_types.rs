@@ -91,7 +91,8 @@ pub fn is_function_constant(
     matches!(value.op, Op::Const(_))
         && value.bits == 64
         && calls.constants.get(id).is_some_and(|shown| {
-            shown.shape == Shape::Name && function_designator(&shown.text, 64).is_some()
+            shown.shape == Shape::CodeAddress
+                || (shown.shape == Shape::Name && function_designator(&shown.text, 64).is_some())
         })
 }
 
@@ -508,7 +509,11 @@ impl Pass<'_> {
             |var: VarIx| vars.get(var as usize).copied().flatten() == Some(Decl::String);
         for index in 0..inferred.named.len() {
             let named = inferred.named[index];
-            if named.bits != 64 || named.taken || named.split {
+            if named.bits != 64
+                || named.taken
+                || named.split
+                || inferred.library_slots.contains_key(&index)
+            {
                 continue;
             }
             let mut stores: Vec<ValueId> = Vec::new();

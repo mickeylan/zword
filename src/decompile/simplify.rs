@@ -23,6 +23,7 @@
 //! changing the operand; if nothing else cites its instruction, the
 //! instruction is recorded as eliminated with the reason.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
@@ -257,6 +258,56 @@ pub struct Cx<'a> {
     stats: &'a mut Stats,
 }
 
+/// The candidate list `slot` stands for.
+fn listed(spilled: &[Candidates], slot: Slot) -> Option<Candidates> {
+    if slot.spill != NONE {
+        return spilled.get(slot.spill as usize).copied();
+    }
+    let mut candidates = Candidates::default();
+    if slot.first != NONE {
+        candidates.push_if_room(slot.first);
+    }
+    Some(candidates)
+}
+
+/// The candidate list stored at `entry`, if its key was seen.
+fn listed_at(spilled: &[Candidates], entry: &Entry<'_, Key, Slot>) -> Option<Candidates> {
+    match entry {
+        Entry::Occupied(entry) => listed(spilled, *entry.get()),
+        Entry::Vacant(_) => None,
+    }
+}
+
+/// Store `candidates` at `entry`, as `HashMap::insert` under its key would.
+fn store_at(spilled: &mut Vec<Candidates>, entry: Entry<'_, Key, Slot>, candidates: Candidates) {
+    let compact = |spilled: &mut Vec<Candidates>, spill: u32| -> Slot {
+        if spill != NONE {
+            spilled[spill as usize] = candidates;
+            Slot { first: NONE, spill }
+        } else if candidates.len <= 1 {
+            Slot {
+                first: candidates.as_slice().first().copied().unwrap_or(NONE),
+                spill: NONE,
+            }
+        } else {
+            spilled.push(candidates);
+            Slot {
+                first: NONE,
+                spill: (spilled.len() - 1) as u32,
+            }
+        }
+    };
+    match entry {
+        Entry::Occupied(mut entry) => {
+            let slot = compact(spilled, entry.get().spill);
+            *entry.get_mut() = slot;
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(compact(spilled, NONE));
+        }
+    }
+}
+
 fn find_in(forward: &mut [ValueId], mut id: ValueId) -> ValueId {
     // Path halving: every step shortens the chain for later lookups.
     while forward[id as usize] != id {
@@ -408,7 +459,12 @@ impl<'a> Cx<'a> {
             queue: VecDeque::new(),
             queued: vec![false; count],
             rewrites: vec![0; count],
-            table: HashMap::new(),
+            // Numbering lists a key for about three values in ten, and
+            // seldom for fewer than one in five: room for that many is
+            // made at once, where growing to it would hash every key
+            // again at each doubling. It is rarely more than the table
+            // comes to hold.
+            table: HashMap::with_capacity(count / 5),
             spilled: Vec::new(),
             arg_lists: HashMap::new(),
             constants: HashMap::new(),
@@ -680,9 +736,11 @@ impl<'a> Cx<'a> {
             .for_each_operand(|operand| extra_users.entry(operand).or_default().push(id));
         self.created.push(id);
         if let Some(key) = key {
-            let mut candidates = self.candidates(&key).unwrap_or_default();
+            // One lookup finds the list and the place to store it.
+            let entry = self.table.entry(key);
+            let mut candidates = listed_at(&self.spilled, &entry).unwrap_or_default();
             candidates.push_if_room(id);
-            self.store_candidates(key, candidates);
+            store_at(&mut self.spilled, entry, candidates);
         }
         self.enqueue(id);
         Some(id)
@@ -842,47 +900,7 @@ impl<'a> Cx<'a> {
 
     /// The candidate list stored under `key`, if the key was seen.
     fn candidates(&self, key: &Key) -> Option<Candidates> {
-        let slot = self.table.get(key)?;
-        if slot.spill != NONE {
-            return self.spilled.get(slot.spill as usize).copied();
-        }
-        let mut candidates = Candidates::default();
-        if slot.first != NONE {
-            candidates.push_if_room(slot.first);
-        }
-        Some(candidates)
-    }
-
-    /// Store `candidates` under `key`, as `HashMap::insert` would.
-    fn store_candidates(&mut self, key: Key, candidates: Candidates) {
-        use std::collections::hash_map::Entry;
-        let spilled = &mut self.spilled;
-        let compact = |spilled: &mut Vec<Candidates>, spill: u32| -> Slot {
-            if spill != NONE {
-                spilled[spill as usize] = candidates;
-                Slot { first: NONE, spill }
-            } else if candidates.len <= 1 {
-                Slot {
-                    first: candidates.as_slice().first().copied().unwrap_or(NONE),
-                    spill: NONE,
-                }
-            } else {
-                spilled.push(candidates);
-                Slot {
-                    first: NONE,
-                    spill: (spilled.len() - 1) as u32,
-                }
-            }
-        };
-        match self.table.entry(key) {
-            Entry::Occupied(mut entry) => {
-                let slot = compact(spilled, entry.get().spill);
-                *entry.get_mut() = slot;
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(compact(spilled, NONE));
-            }
-        }
+        listed(&self.spilled, *self.table.get(key)?)
     }
 
     /// Replace `v` by an equal value computed earlier on every path to it,
@@ -898,9 +916,15 @@ impl<'a> Cx<'a> {
         let Some(key) = self.key(&op, bits, class, origin) else {
             return;
         };
-        let mut candidates = self.candidates(&key).unwrap_or_default();
+        // One lookup finds the key's list and the place to store it again.
+        // The table is set aside meanwhile: nothing below reads it.
+        let aside = HashMap::with_hasher(self.table.hasher().clone());
+        let mut table = std::mem::replace(&mut self.table, aside);
+        let entry = table.entry(key);
+        let mut candidates = listed_at(&self.spilled, &entry).unwrap_or_default();
         if !self.spend(u64::from(candidates.len) + 1) {
-            self.store_candidates(key, candidates);
+            store_at(&mut self.spilled, entry, candidates);
+            self.table = table;
             return;
         }
         let mut replaced_by = None;
@@ -926,7 +950,8 @@ impl<'a> Cx<'a> {
         if replaced_by.is_none() && !listed {
             candidates.push_if_room(v);
         }
-        self.store_candidates(key, candidates);
+        store_at(&mut self.spilled, entry, candidates);
+        self.table = table;
         if let Some(target) = replaced_by {
             self.forward_to(v, target, rules::VALUE_NUMBERING, true);
         }

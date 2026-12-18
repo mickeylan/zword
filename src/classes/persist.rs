@@ -49,7 +49,7 @@ use crate::store;
 pub const MODEL_VERSION: u32 = 3;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
-pub const CALLS_VERSION: u32 = 2;
+pub const CALLS_VERSION: u32 = 3;
 const MODEL_FORMAT: &str = "zword-classes-model";
 const CALLS_FORMAT: &str = "zword-classes-calls";
 /// A model file larger than this is not written (the model is rebuilt).
@@ -221,6 +221,10 @@ fn publish(directory: &Path, target: &Path, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The state of a file the store does not hold, as [`refs_state`] and
+/// [`index_state`] spell it.
+pub const ABSENT: &str = "absent";
+
 /// The state of the binary's stored reference index as a cache key: the
 /// model reads it when it is stored. `absent`, or its length and time.
 pub fn refs_state(root: &Path, binary_id: &str) -> String {
@@ -235,7 +239,7 @@ pub fn index_state(root: &Path, binary_id: &str) -> String {
 
 fn file_state(root: &Path, binary_id: &str, name: &str) -> String {
     let Ok(directory) = store::object_directory(root, binary_id, false) else {
-        return "absent".to_owned();
+        return ABSENT.to_owned();
     };
     match fs::metadata(directory.join(name)) {
         Ok(metadata) if metadata.is_file() => {
@@ -246,7 +250,7 @@ fn file_state(root: &Path, binary_id: &str, name: &str) -> String {
                 .map_or(0, |duration| duration.as_nanos());
             format!("present:{}:{modified}", metadata.len())
         }
-        _ => "absent".to_owned(),
+        _ => ABSENT.to_owned(),
     }
 }
 

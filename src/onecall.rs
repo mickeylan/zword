@@ -849,6 +849,110 @@ fn background_index_build(
     Some(build)
 }
 
+/// A reference index scan running in this process. The other calls that
+/// need the same index wait for it instead of decoding the same functions
+/// again, then find the index it published (or continue from the state it
+/// saved).
+#[derive(Default)]
+struct ScanTurn {
+    done: Mutex<bool>,
+    finished: std::sync::Condvar,
+}
+
+impl ScanTurn {
+    /// Wait until the scan ends, until `deadline` (forever with `None`), or,
+    /// with a deadline, until the calling unit of work is cancelled. True
+    /// when the scan ended.
+    fn wait(&self, deadline: Option<Instant>) -> bool {
+        let mut done = self.done.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if *done {
+                return true;
+            }
+            if deadline.is_some() && crate::decompile::cancel::ambient_cancelled() {
+                return false;
+            }
+            let wait = match deadline {
+                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => return false,
+                },
+                None => Duration::from_secs(3600),
+            }
+            .min(CANCEL_POLL);
+            done = self
+                .finished
+                .wait_timeout(done, wait)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+}
+
+/// Store root, binary ID and function index ID of a reference index.
+type ScanKey = (PathBuf, String, String);
+
+/// Reference index scans running in this process.
+fn reference_scans() -> &'static Mutex<HashMap<ScanKey, Arc<ScanTurn>>> {
+    static SCANS: std::sync::OnceLock<Mutex<HashMap<ScanKey, Arc<ScanTurn>>>> =
+        std::sync::OnceLock::new();
+    SCANS.get_or_init(Default::default)
+}
+
+/// This call's turn to scan a reference index; the turn ends, and the
+/// calls waiting for it wake, when this is dropped (also on an error or a
+/// panic of the scan).
+struct ScanClaim {
+    key: ScanKey,
+    turn: Arc<ScanTurn>,
+}
+
+impl Drop for ScanClaim {
+    fn drop(&mut self) {
+        {
+            let mut scans = reference_scans()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if scans
+                .get(&self.key)
+                .is_some_and(|turn| Arc::ptr_eq(turn, &self.turn))
+            {
+                scans.remove(&self.key);
+            }
+        }
+        *self
+            .turn
+            .done
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+        self.turn.finished.notify_all();
+    }
+}
+
+enum ScanTurnTaken {
+    Mine(ScanClaim),
+    Running(Arc<ScanTurn>),
+}
+
+/// Take the turn to scan this reference index, or the scan another call of
+/// this process runs.
+fn reference_scan_turn(root: &Path, binary_id: &str, function_index_id: &str) -> ScanTurnTaken {
+    let key = (
+        root.to_path_buf(),
+        binary_id.to_owned(),
+        function_index_id.to_owned(),
+    );
+    let mut scans = reference_scans()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(turn) = scans.get(&key) {
+        return ScanTurnTaken::Running(turn.clone());
+    }
+    let turn = Arc::new(ScanTurn::default());
+    scans.insert(key.clone(), turn.clone());
+    ScanTurnTaken::Mine(ScanClaim { key, turn })
+}
+
 /// A wall-clock bound on the preparation one call performs.
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
@@ -951,6 +1055,9 @@ pub struct Session<'a> {
     /// The indexes this call built (or waited for while another thread of
     /// this process built them), with the milliseconds each took.
     built: RefCell<Vec<(&'static str, u64)>>,
+    /// A `decompile` of this session answered from a start a table of the
+    /// image declares, with no function index (`tables_first`).
+    from_tables: Cell<bool>,
 }
 
 /// The stored lines (with their tokens and call sites) that a
@@ -1059,7 +1166,77 @@ impl<'a> Session<'a> {
             worked: Cell::new(false),
             returned: RefCell::new(None),
             built: RefCell::new(Vec::new()),
+            from_tables: Cell::new(false),
         }
+    }
+
+    /// The answer to return for a call whose first answer, as shown, is
+    /// `first`. When a `decompile` of this session answered from a start a
+    /// table of the image declares, without a function index
+    /// (`tables_first`), and this process or the store holds an index now,
+    /// a read-time layer built it (the class layer, to resolve indirect
+    /// calls). Every later call then resolves the address in that index and
+    /// answers with its function row, which the layers read (the
+    /// declaration typed from the function's own symbol). This call is then
+    /// answered again the same way: `task` answers with a new session that
+    /// holds the index, and `present` shows that answer. The second pass
+    /// keeps this call's deadline: it does not start once the budget is
+    /// spent, and `first` is returned instead of its answer when it fails,
+    /// stops for the budget (`preparing`) or ends after the deadline, and
+    /// when the store cannot give it the index. The call never spends more
+    /// than its budget on the second pass, and never answers worse than the
+    /// first answer.
+    pub fn answer_again(
+        &self,
+        first: Value,
+        task: impl FnOnce(&Session<'a>) -> Result<Value>,
+        present: impl FnOnce(&Session<'a>, Value) -> Value,
+    ) -> Value {
+        let Ok(Some(again)) = self.again() else {
+            return first;
+        };
+        let answer = match task(&again) {
+            Ok(answer)
+                if answer["status"] != "preparing"
+                    && (answer["status"] != "failed" || first["status"] == "failed") =>
+            {
+                answer
+            }
+            _ => return first,
+        };
+        if again.budget.spent() {
+            return first;
+        }
+        let shown = present(&again, answer);
+        if again.budget.spent() { first } else { shown }
+    }
+
+    /// The session of [`Session::answer_again`]'s second pass, when it
+    /// applies and this call's budget is not spent. It starts as the next
+    /// call's does, with nothing built or opened yet and the index this
+    /// session found, but keeps this call's deadline, and its stages stop
+    /// at that deadline as this call's later stages do.
+    fn again(&self) -> Result<Option<Session<'a>>> {
+        if !self.from_tables.get() || self.budget.spent() {
+            return Ok(None);
+        }
+        let Some(index) = self.stored_functions()? else {
+            return Ok(None);
+        };
+        let again = Session {
+            cache: self.cache,
+            budget: Budget {
+                ms: self.budget.ms,
+                started: self.budget.started,
+            },
+            retry: self.retry.clone(),
+            reply_bytes: self.reply_bytes,
+            progress: self.progress,
+            ..Session::new(self.root, self.binary_id, self.open)
+        };
+        again.worked.set(self.worked.get());
+        let _ = again.loaded.set(index);
+        Ok(Some(again))
     }
 
     /// What this call prepared before answering: `None` when every index it
@@ -1366,65 +1543,103 @@ impl<'a> Session<'a> {
         total: usize,
         known: &dyn Fn(Option<&PartialRows>) -> Value,
     ) -> Stage<Arc<QuickRefs>> {
-        if let Some(cache) = self.cache
-            && let Some(refs) = IndexCache::get(&cache.references, self.binary_id)
-            && refs.header.function_index_id == index.index_id()
-        {
-            return Ok(Ok(refs));
-        }
-        let refs = match quick_refs::load(self.root, self.binary_id, index.index_id())? {
-            quick_refs::Stored::Ready(refs) => refs,
-            quick_refs::Stored::Absent | quick_refs::Stored::Damaged(_) => {
-                if self.out_of_budget() {
-                    return Ok(Err(self.preparing(
-                        "reference_scan",
-                        0.0,
-                        done,
-                        total,
-                        known(None),
-                    )));
+        // Since when this call waited for another call's scan of the same
+        // index: it reports that scan as built for it, as the function
+        // index does.
+        let mut waited: Option<Instant> = None;
+        loop {
+            if let Some(cache) = self.cache
+                && let Some(refs) = IndexCache::get(&cache.references, self.binary_id)
+                && refs.header.function_index_id == index.index_id()
+            {
+                if let Some(started) = waited {
+                    self.record_built("reference_index", started);
                 }
-                let (snapshot, image) = match self.image()? {
-                    Ok(opened) => opened,
-                    Err(message) => return Ok(Err(self.unsupported(message))),
-                };
-                self.worked.set(true);
-                let started = Instant::now();
-                let report = |fraction: f64| {
-                    if let Some(progress) = self.progress {
-                        progress.store((fraction * 1000.0) as u32, Ordering::Relaxed);
-                    }
-                };
-                match quick_refs::build(
-                    self.root,
-                    self.binary_id,
-                    snapshot,
-                    image,
-                    index,
-                    self.budget.deadline(),
-                    &report,
-                )? {
-                    BuildOutcome::Ready(refs) => {
+                return Ok(Ok(refs));
+            }
+            // Held until the scanned index is in the process cache.
+            let mut _claim = None;
+            let refs = match quick_refs::load(self.root, self.binary_id, index.index_id())? {
+                quick_refs::Stored::Ready(refs) => {
+                    if let Some(started) = waited {
                         self.record_built("reference_index", started);
-                        refs
                     }
-                    BuildOutcome::Preparing { fraction, partial } => {
+                    refs
+                }
+                quick_refs::Stored::Absent | quick_refs::Stored::Damaged(_) => {
+                    if self.out_of_budget() {
                         return Ok(Err(self.preparing(
                             "reference_scan",
-                            fraction,
+                            0.0,
                             done,
                             total,
-                            known(Some(&partial)),
+                            known(None),
                         )));
                     }
+                    let (snapshot, image) = match self.image()? {
+                        Ok(opened) => opened,
+                        Err(message) => return Ok(Err(self.unsupported(message))),
+                    };
+                    self.worked.set(true);
+                    match reference_scan_turn(self.root, self.binary_id, index.index_id()) {
+                        ScanTurnTaken::Mine(claim) => _claim = Some(claim),
+                        ScanTurnTaken::Running(turn) => {
+                            waited.get_or_insert_with(Instant::now);
+                            let wait = self
+                                .budget
+                                .deadline()
+                                .map(|deadline| deadline.max(Instant::now() + MIN_INDEX_WAIT));
+                            if !turn.wait(wait) {
+                                return Ok(Err(self.preparing(
+                                    "reference_scan",
+                                    0.0,
+                                    done,
+                                    total,
+                                    known(None),
+                                )));
+                            }
+                            // The scan ended: find its index, or continue
+                            // from the state it saved.
+                            continue;
+                        }
+                    }
+                    let started = waited.unwrap_or_else(Instant::now);
+                    let report = |fraction: f64| {
+                        if let Some(progress) = self.progress {
+                            progress.store((fraction * 1000.0) as u32, Ordering::Relaxed);
+                        }
+                    };
+                    match quick_refs::build(
+                        self.root,
+                        self.binary_id,
+                        snapshot,
+                        image,
+                        index,
+                        self.budget.deadline(),
+                        &report,
+                    )? {
+                        BuildOutcome::Ready(refs) => {
+                            self.record_built("reference_index", started);
+                            refs
+                        }
+                        BuildOutcome::Preparing { fraction, partial } => {
+                            return Ok(Err(self.preparing(
+                                "reference_scan",
+                                fraction,
+                                done,
+                                total,
+                                known(Some(&partial)),
+                            )));
+                        }
+                    }
                 }
+            };
+            let refs = Arc::new(refs);
+            if let Some(cache) = self.cache {
+                IndexCache::put(&cache.references, self.binary_id, refs.clone());
             }
-        };
-        let refs = Arc::new(refs);
-        if let Some(cache) = self.cache {
-            IndexCache::put(&cache.references, self.binary_id, refs.clone());
+            return Ok(Ok(refs));
         }
-        Ok(Ok(refs))
     }
 
     /// The string index ID and its rows when a process cache holds them,
@@ -2433,12 +2648,10 @@ fn mark_pe_delay_load(session: &Session<'_>, index: &FunctionIndex, row: &mut Va
     };
     // A PE32 i386 image's 4-byte import table is read by its own reader
     // (`pe_import_index` is PE32+ only); an unreadable one is unverified.
-    let pe32 = (image.info.architecture == "i386").then(|| {
-        crate::x86_32_abi::pe32_imports(image, crate::callee_effects::image_key(image))
-            .ok_or("PE32 import table was not read")
-    });
+    let pe32 = (image.info.architecture == "i386")
+        .then(|| crate::x86_32_abi::pe32_imports(image).ok_or("PE32 import table was not read"));
     let imports = match &pe32 {
-        Some(read) => read.as_deref().map(Some).map_err(|error| *error),
+        Some(read) => read.map(Some),
         None => image.pe_import_index(),
     };
     let Ok(Some(imports)) = imports else {
@@ -5490,8 +5703,10 @@ pub struct DecompileOptions {
     pub assume_entry: bool,
     /// When no function index exists yet, decompile an address that a
     /// table of the image declares as a function start without building
-    /// one. The answer then has no `function` row and no `index` summary,
-    /// which only a full answer shows.
+    /// one. The answer then has no `function` row and no `index` summary.
+    /// A read-time layer that builds the index makes every later answer
+    /// differ (they have the row): a caller with such layers answers again
+    /// with [`Session::answer_again`].
     pub tables_first: bool,
 }
 
@@ -6015,6 +6230,7 @@ fn decompile_function(
         }
         (Subject::Address(address), false) if declared.is_some() => {
             address_match = Some("entry");
+            session.from_tables.set(true);
             *address
         }
         _ => {
@@ -8577,6 +8793,72 @@ mod tests {
         assert_eq!(at["function"]["address"], "0x400100");
         let callers = call_graph(&warm, &Subject::Name("main".to_owned()), false, 0, 8).unwrap();
         assert_eq!(callers["total"], 0);
+    }
+
+    /// A call that needs a reference index another call of this process is
+    /// scanning waits for that scan instead of decoding the functions
+    /// again, then uses the published index and reports it as built for it.
+    /// Within its budget only: a spent budget answers `preparing`.
+    #[test]
+    fn a_running_reference_scan_is_waited_for_not_repeated() {
+        let scratch = fixtures::Scratch::new("onecall-reference-turn");
+        let root = &scratch.0;
+        let binary_id = import_fixture(root, &fixtures::elf64());
+        let open = opener(root, &binary_id);
+        let index = Session::new(root, &binary_id, &open)
+            .functions(0, 1)
+            .unwrap()
+            .unwrap();
+        // This thread holds the turn, as a running scan does.
+        let ScanTurnTaken::Mine(claim) = reference_scan_turn(root, &binary_id, index.index_id())
+        else {
+            panic!("no scan runs yet");
+        };
+        // With a spent budget the call answers without scanning.
+        let mut spent = Session::new(root, &binary_id, &open);
+        spent.budget = Budget::new(Some(0));
+        let answer = spent
+            .references(&index, 0, 1, &|_| Value::Null)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(answer["status"], "preparing", "{answer}");
+        assert_eq!(answer["preparing"]["stage"], "reference_scan", "{answer}");
+        let progress = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let mut session = Session::new(root, &binary_id, &open);
+                session.budget = Budget::new(Some(60_000));
+                session.progress = Some(&progress);
+                let refs = session
+                    .references(&index, 0, 1, &|_| Value::Null)
+                    .unwrap()
+                    .unwrap();
+                (refs.header.function_index_id.clone(), session.prepared())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "the call did not wait for the scan");
+            // The running scan publishes the index and ends its turn.
+            let (snapshot, OpenedImage::Image(image)) = open().unwrap() else {
+                panic!("the fixture opens");
+            };
+            let built =
+                quick_refs::build(root, &binary_id, &snapshot, &image, &index, None, &|_| {})
+                    .unwrap();
+            assert!(matches!(built, BuildOutcome::Ready(_)));
+            drop(claim);
+            let (function_index_id, prepared) = waiting.join().unwrap();
+            assert_eq!(function_index_id, index.index_id());
+            // It did not scan: its progress never moved.
+            assert_eq!(progress.load(Ordering::Relaxed), 0);
+            let prepared = prepared.expect("the waited-for build is reported");
+            assert_eq!(prepared["indexes"], json!(["reference_index"]));
+        });
+        let key = (
+            root.to_path_buf(),
+            binary_id.clone(),
+            index.index_id().to_owned(),
+        );
+        assert!(!reference_scans().lock().unwrap().contains_key(&key));
     }
 
     #[test]

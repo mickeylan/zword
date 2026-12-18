@@ -204,6 +204,248 @@ fn an_unbalanced_or_unknown_stack_leaves_the_pops_unknown() {
     );
 }
 
+fn retry(graph: &FunctionGraph, nested: &[(u64, CalleeStack)]) -> Option<u16> {
+    retry_summary(AnalysisProfile::I386CallerCleanup, graph, nested).inferred_pops
+}
+
+fn retry_summary(
+    profile: AnalysisProfile,
+    graph: &FunctionGraph,
+    nested: &[(u64, CalleeStack)],
+) -> CalleeStack {
+    summarize_with_returns(
+        profile,
+        graph,
+        &|_| false,
+        &|_| None,
+        &mut |target| {
+            nested
+                .iter()
+                .find(|(address, _)| *address == target)
+                .map(|(_, summary)| summary.clone())
+                .unwrap_or_else(|| CalleeStack {
+                    pops: Err("depth".to_owned()),
+                    ..CalleeStack::default()
+                })
+        },
+        &|_| false,
+    )
+}
+
+#[test]
+fn conditional_cleanup_stays_separate_from_proven_depth_and_propagates() {
+    // mov eax,[esp+4]; call eax; ret 4
+    let mut inner = graph(vec![block(
+        0x402000,
+        &[0x8b, 0x44, 0x24, 4, 0xff, 0xd0, 0xc2, 4, 0],
+        &[],
+    )]);
+    inner.status = AnalysisStatus::Partial;
+    inner
+        .warnings
+        .push("unresolved indirect call at 0x402004".into());
+    let mut callee = summary_of(&inner, &[]);
+    assert_eq!(callee.words(), ["unknown=depth-unknown", "args=4"]);
+    callee.inferred_pops = retry(&inner, &[]);
+    assert_eq!(callee.inferred_pops, Some(4));
+    assert_eq!(CalleeStack::parse(&callee.words()), Some(callee.clone()));
+    assert!(CalleeStack::parse(&["ret=4".into(), "unproven=4".into()]).is_none());
+
+    // push 42; call 0x402000; ret 8. Only a conditional pop balances it.
+    let outer = graph(vec![block(
+        0x401000,
+        &[0x6a, 42, 0xe8, 0xf9, 0x0f, 0, 0, 0xc2, 8, 0],
+        &[],
+    )]);
+    let known = [(0x402000, callee)];
+    let summary = summary_of(&outer, &known);
+    assert_eq!(summary.pops, Err("depth-unknown".into()));
+    assert_eq!(retry(&outer, &known), Some(8));
+    assert_eq!(retry(&outer, &[]), None); // no evidence for the pushed word
+    // A real frame restore already proves the position of the return slot.
+    let frame = graph(vec![block(
+        0x401000,
+        &[0x55, 0x8b, 0xec, 0xff, 0xd2, 0xc9, 0xc2, 4, 0],
+        &[],
+    )]);
+    let proven = summary_of(&frame, &[]);
+    assert_eq!((proven.pops, proven.inferred_pops), (Ok(4), None));
+
+    inner.warnings.push("block limit reached".into());
+    assert_eq!(retry(&inner, &[]), None);
+}
+
+#[test]
+fn an_unresolved_call_cannot_explain_away_a_bad_frame_or_a_tail_jump() {
+    let bodies: &[&[u8]] = &[
+        &[0x50, 0xff, 0xd2, 0xc2, 4, 0],             // push before call edx
+        &[0xff, 0xd2, 0x50, 0xc2, 4, 0],             // push after it
+        &[0xff, 0xd2, 0xff, 0x34, 0x24, 0xc2, 4, 0], // push [esp]
+        &[0xff, 0xd2, 0x89, 0x04, 0x24, 0xc2, 4, 0], // overwrite [esp]
+        // push ebp; mov ebp,esp; call edx; mov [ebp+4],eax; pop ebp; ret 4
+        &[
+            0x55, 0x8b, 0xec, 0xff, 0xd2, 0x89, 0x45, 4, 0x5d, 0xc2, 4, 0,
+        ],
+        &[0x60, 0xff, 0xd2, 0x61, 0xc3], // pushad; call edx; popad; ret
+        // POPAD restores EBP, concealing a write to the return slot.
+        &[
+            0x55, 0x8b, 0xec, 0x60, 0xff, 0xd2, 0x61, 0x89, 0x45, 4, 0x5d, 0xc3,
+        ],
+        &[0xc8, 0, 0, 1, 0xff, 0xd2, 0xc9, 0xc3], // enter 0,1; call edx; leave
+        &[0xff, 0xd2, 0x58, 0x50, 0xc3],          // pop the return address, push it back
+        &[0xff, 0xd2, 0x83, 0xc4, 4, 0xc3],       // add esp,4
+        &[0x8b, 0xe0, 0xff, 0xd2, 0xc3],          // mov esp,eax before
+        &[0xff, 0xd2, 0x8b, 0xe0, 0xc3],          // mov esp,eax after
+        &[0xff, 0xd2, 0x2b, 0xe0, 0xc3],          // sub esp,eax (alloca)
+        &[0xff, 0xd2, 0x5c, 0xc3],                // pop esp
+        &[0x55, 0x8b, 0xec, 0x66, 0xc9, 0xff, 0xd2, 0xc3], // leavew
+        &[0x66, 0xc8, 0, 0, 0, 0x5d, 0xff, 0xd2, 0xc3], // enterw; pop ebp
+        &[0xff, 0xd2, 0xc2, 2, 0],                // fractional word
+        &[0xff, 0xd2, 0xc2, 4, 1],                // over the argument cap
+        &[0xff, 0xd2, 0xcb],                      // far return
+        &[0xff, 0xd2, 0xff, 0xe0],                // jmp eax
+        &[0xff, 0xd2, 0xe9, 0xf9, 0x0f, 0, 0],    // jmp 0x402000
+    ];
+    for code in bodies {
+        let body = graph(vec![block(0x401000, code, &[])]);
+        assert_eq!(retry(&body, &[(0x402000, pops(4))]), None, "{code:02x?}");
+    }
+    // Even a tail import with a known cleanup supplies no return here.
+    let tail = graph(vec![block(
+        0x401000,
+        &[0xff, 0xd2, 0xff, 0x25, 0, 0x20, 0x40, 0],
+        &[],
+    )]);
+    assert_eq!(
+        infer_return_pops(
+            AnalysisProfile::I386CallerCleanup,
+            &tail,
+            &|_| true,
+            &|_| Some(4),
+            &mut |_| unreachable!()
+        ),
+        None
+    );
+}
+
+#[test]
+fn the_retry_needs_compatible_returns_and_balanced_paths_at_joins() {
+    // call edx; jz L; ret; L: ret 4
+    let mixed = graph(vec![
+        block(0x401000, &[0xff, 0xd2, 0x74, 1], &[0x401004, 0x401005]),
+        block(0x401004, &[0xc3], &[]),
+        block(0x401005, &[0xc2, 4, 0], &[]),
+    ]);
+    assert_eq!(retry(&mixed, &[]), None);
+    // The unknown ESP must not mask conflicting non-zero immediates.
+    let mixed = graph(vec![
+        block(0x401000, &[0xff, 0xd2, 0x74, 3], &[0x401004, 0x401007]),
+        block(0x401004, &[0xc2, 4, 0], &[]),
+        block(0x401007, &[0xc2, 8, 0], &[]),
+    ]);
+    assert_eq!(retry(&mixed, &[]), None);
+    // One path calls edx. The other reaches the same ret 4 with either
+    // the original ESP or a pushed word still in the way.
+    for (op, expected) in [(0x90, Some(4)), (0x50, None)] {
+        let joined = graph(vec![
+            block(0x401000, &[0x74, 4], &[0x401002, 0x401006]),
+            block(0x401002, &[0xff, 0xd2, 0xeb, 1], &[0x401007]),
+            block(0x401006, &[op], &[0x401007]),
+            block(0x401007, &[0xc2, 4, 0], &[]),
+        ]);
+        assert_eq!(retry(&joined, &[]), expected);
+    }
+}
+
+#[test]
+fn a_frame_restore_on_one_path_cannot_balance_the_other_path() {
+    // The first arm restores ESP via EBP. The other has no frame, and
+    // either returns normally after the unresolved call or leaves a push.
+    for (last, expected) in [(0x90, Some(4)), (0x50, None)] {
+        let callee = graph(vec![
+            block(0x401000, &[0x74, 8], &[0x401002, 0x40100a]),
+            block(
+                0x401002,
+                &[0x55, 0x8b, 0xec, 0xff, 0xd2, 0xc9, 0xeb, 3],
+                &[0x40100d],
+            ),
+            block(0x40100a, &[0xff, 0xd2, last], &[0x40100d]),
+            block(0x40100d, &[0xc2, 4, 0], &[]),
+        ]);
+        let summary = retry_summary(AnalysisProfile::I386CallerCleanup, &callee, &[]);
+        assert_eq!(summary.pops, Err("depth-unknown".into()));
+        assert_eq!(summary.inferred_pops, expected);
+    }
+}
+
+#[test]
+fn a_cycle_through_the_summary_cache_stops_at_the_unexamined_call() {
+    use crate::sweep::pe32_fixture::Pe32;
+    let mut bytes = Pe32::new().finish(false);
+    // A: test ecx,ecx; jz done; call B; done: ret
+    // B: call A; ret. At depth zero the inner A cannot inspect B.
+    bytes[0x400..0x40a].copy_from_slice(&[0x85, 0xc9, 0x74, 5, 0xe8, 7, 0, 0, 0, 0xc3]);
+    bytes[0x410..0x416].copy_from_slice(&[0xe8, 0xeb, 0xff, 0xff, 0xff, 0xc3]);
+    let image =
+        Image::open_snapshot_bytes(std::path::Path::new("cycle.dll"), bytes.into()).unwrap();
+    let read = |profile| summarize(&image, 0x401000, NESTED_DEPTH, profile);
+    let old = read(AnalysisProfile::I386Returns);
+    assert_eq!(old.inferred_pops, Some(0));
+    let current = read(AnalysisProfile::I386CallerCleanup);
+    assert_eq!(current.pops, Err("depth-unknown".into()));
+    assert_eq!(current.inferred_pops, None);
+    assert_eq!(read(AnalysisProfile::I386CallerCleanup), current);
+    assert_eq!(read(AnalysisProfile::I386Returns), old);
+}
+
+#[test]
+fn known_bad_or_nonreturning_inner_calls_do_not_supply_a_return_path() {
+    // call 0x402000; ret 4. A syntactic fallthrough alone is insufficient.
+    let body = graph(vec![block(
+        0x401000,
+        &[0xe8, 0xfb, 0x0f, 0, 0, 0xc2, 4, 0],
+        &[],
+    )]);
+    assert_eq!(
+        retry_summary(AnalysisProfile::I386Returns, &body, &[]).inferred_pops,
+        Some(4)
+    );
+    assert_eq!(retry(&body, &[]), None); // nested depth limit
+    for reason in [
+        "no-return",
+        "unbalanced",
+        "mixed-returns",
+        "depth-unknown",
+        "tail",
+    ] {
+        let bad = CalleeStack {
+            pops: Err(reason.into()),
+            ..CalleeStack::default()
+        };
+        assert_eq!(retry(&body, &[(0x402000, bad)]), None, "{reason}");
+    }
+    let probe = CalleeStack {
+        probe: true,
+        ..pops(0)
+    };
+    assert_eq!(retry(&body, &[(0x402000, probe)]), None);
+    let import = graph(vec![block(
+        0x401000,
+        &[0xff, 0x15, 0, 0x20, 0x40, 0, 0xc3],
+        &[],
+    )]);
+    assert_eq!(
+        infer_return_pops(
+            AnalysisProfile::I386CallerCleanup,
+            &import,
+            &|_| true,
+            &|_| None,
+            &mut |_| unreachable!()
+        ),
+        None
+    );
+}
+
 #[test]
 fn the_stack_probe_is_recognised_byte_for_byte() {
     assert!(is_stack_probe(&PROBE));
@@ -233,6 +475,60 @@ fn import(library: &str, name: &str) -> PeImportTarget {
         name: Some(string(name)),
         ordinal: None,
         table: PeImportTable::Ordinary,
+    }
+}
+
+#[test]
+fn a_nonreturning_import_thunk_cannot_balance_the_retry() {
+    // jmp dword ptr [0x402000]
+    let thunk = graph(vec![block(0x403000, &[0xff, 0x25, 0, 0x20, 0x40, 0], &[])]);
+    // call edx; push 0; call 0x403000; ret 4
+    let body = graph(vec![block(
+        0x401000,
+        &[0xff, 0xd2, 0x6a, 0, 0xe8, 0xf7, 0x1f, 0, 0, 0xc2, 4, 0],
+        &[],
+    )]);
+    for name in ["ExitProcess", "_ExitProcess@4", "FreeLibraryAndExitThread"] {
+        let target = import("KERNEL32.dll", name);
+        let bytes = import_evidence(&target).unwrap().pops;
+        let summary = summarize_with_returns(
+            AnalysisProfile::I386CallerCleanup,
+            &thunk,
+            &|_| true,
+            &|_| Some(bytes),
+            &mut |_| unreachable!(),
+            &|_| noreturn_import(&target),
+        );
+        assert!(summary.noreturn_import, "{name}");
+        assert_eq!(summary.pops, Ok(bytes)); // original evidence is unchanged
+        assert_eq!(retry(&body, &[(0x403000, summary)]), None, "{name}");
+    }
+    assert!(!noreturn_import(&import("KERNEL32.dll", "CloseHandle")));
+    assert_eq!(retry(&body, &[(0x403000, pops(4))]), Some(4));
+}
+
+#[test]
+fn a_direct_import_call_that_never_returns_vetoes_an_otherwise_balanced_retry() {
+    // call edx; push 0; call [0x402000]; ret 4
+    let body = graph(vec![block(
+        0x401000,
+        &[
+            0xff, 0xd2, 0x6a, 0, 0xff, 0x15, 0, 0x20, 0x40, 0, 0xc2, 4, 0,
+        ],
+        &[],
+    )]);
+    for (name, expected) in [("ExitProcess", None), ("CloseHandle", Some(4))] {
+        let target = import("KERNEL32.dll", name);
+        let summary = summarize_with_returns(
+            AnalysisProfile::I386CallerCleanup,
+            &body,
+            &|slot| slot == 0x402000,
+            &|_| Some(import_evidence(&target).unwrap().pops),
+            &mut |_| unreachable!(),
+            &|slot| slot == 0x402000 && noreturn_import(&target),
+        );
+        assert_eq!(summary.pops, Err("depth-unknown".into()));
+        assert_eq!(summary.inferred_pops, expected, "{name}");
     }
 }
 
@@ -286,6 +582,184 @@ fn warn(graph: &mut FunctionGraph, target: u64, summary: &CalleeStack) {
         CALLEE_STACK_WARNING_PREFIX,
         &summaries,
     ));
+}
+
+#[test]
+fn a_conditional_pop_recovers_the_argument_but_keeps_the_call_site_partial() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::confidence::Confidence;
+    use crate::decompile::pipeline::{Context, run};
+
+    let check =
+        |code: &[u8], bytes: u16, address: u64, count: Option<u8>| {
+            let mut caller = graph(vec![block(0x401000, code, &[])]);
+            warn(
+                &mut caller,
+                0x402000,
+                &CalleeStack {
+                    pops: Err("depth-unknown".into()),
+                    inferred_pops: Some(bytes),
+                    stack_read: 8, // no reliable argument count for a plain ret
+                    ..CalleeStack::default()
+                },
+            );
+            let output = run(&caller, &Context::current());
+            let text = output.decompilation.text();
+            assert!(text.contains("callee ret, depth unproven"), "{text}");
+            assert_eq!(
+                output.decompilation.status,
+                DecompilationStatus::Partial,
+                "{text}"
+            );
+            assert!(
+                output.decompilation.unknowns.iter().any(
+                    |gap| gap.address == Some(address) && gap.reason.contains("depth unproven")
+                ),
+                "{:?}",
+                output.decompilation.unknowns
+            );
+            let effects = effects_of(&output.ir.blocks, address);
+            let Effect::AbiCall {
+                convention: CallConvention::I386(call),
+                ..
+            } = effects[0]
+            else {
+                panic!("unexpected effects: {effects:?}");
+            };
+            assert_eq!(
+                (call.basis, call.callee_pops, call.stack_words),
+                (I386Basis::CalleeReturns, bytes, count)
+            );
+            if bytes != 0 {
+                assert_eq!(effects[1], stack_pop(bytes));
+            }
+            if count == Some(1) {
+                assert!(text.contains("sub_402000(1)"), "{text}");
+                let emitted = output.emitted.unwrap();
+                assert_eq!(
+                    emitted.calls.calls[0].args[0].confidence,
+                    Confidence::Medium
+                );
+            }
+        };
+    // push 1; call f; ret
+    check(
+        &[0x6a, 1, 0xe8, 0xf9, 0x0f, 0, 0, 0xc3],
+        4,
+        0x401002,
+        Some(1),
+    );
+    // Stored v187 evidence still uses the conditional basis even with
+    // cleanup. New callers without cleanup retain the same unknown count.
+    check(
+        &[0x6a, 1, 0xe8, 0xf9, 0x0f, 0, 0, 0x83, 0xc4, 4, 0xc3],
+        0,
+        0x401002,
+        Some(1),
+    );
+    check(&[0xe8, 0xfb, 0x0f, 0, 0, 0xc3], 0, 0x401000, None);
+}
+
+#[test]
+fn plain_cdecl_caller_cleanup_keeps_its_own_basis_and_complete_text() {
+    use crate::decompile::DecompilationStatus;
+    use crate::decompile::pipeline::{Context, run};
+
+    // mov eax,[esp+4]; call eax; ret. No register arguments at entry.
+    let body = graph(vec![block(
+        0x402000,
+        &[0x8b, 0x44, 0x24, 4, 0xff, 0xd0, 0xc3],
+        &[],
+    )]);
+    let summary = retry_summary(AnalysisProfile::I386CallerCleanup, &body, &[]);
+    assert_eq!(summary.inferred_pops, Some(0));
+    assert_eq!(CalleeStack::parse(&summary.words()), Some(summary.clone()));
+    let decompile = |code: &[u8], callee: &CalleeStack| {
+        let mut caller = graph(vec![block(0x401000, code, &[])]);
+        warn(&mut caller, 0x402000, callee);
+        run(&caller, &Context::current())
+    };
+    // push 1; call f; add esp,4; ret
+    let code = [0x6a, 1, 0xe8, 0xf9, 0x0f, 0, 0, 0x83, 0xc4, 4, 0xc3];
+    let before = decompile(&code, &summary_of(&body, &[]));
+    let now = decompile(&code, &summary);
+    let text = now.decompilation.text();
+    assert_eq!(text, before.decompilation.text());
+    assert!(text.contains("i386_cdecl 1 (caller cleanup 1)"), "{text}");
+    assert!(text.contains("sub_402000(1)"), "{text}");
+    assert_eq!(
+        now.decompilation.status,
+        DecompilationStatus::Complete,
+        "{text}"
+    );
+    assert!(now.decompilation.unknowns.is_empty());
+    assert!(matches!(
+        effects_of(&now.ir.blocks, 0x401002).as_slice(),
+        [Effect::AbiCall {
+            convention: CallConvention::I386(I386Call {
+                basis: I386Basis::CallerCleanup,
+                kind: I386Kind::Cdecl,
+                callee_pops: 0,
+                stack_words: Some(1),
+            }),
+            ..
+        }]
+    ));
+
+    // Cleanup alone does not establish a convention that needs ECX or EDX.
+    for reg in [0xd1, 0xd2] {
+        let register_body = graph(vec![block(0x402000, &[0xff, reg, 0xc3], &[])]);
+        let register = retry_summary(AnalysisProfile::I386CallerCleanup, &register_body, &[]);
+        let run = decompile(&code, &register);
+        assert!(
+            run.decompilation
+                .text()
+                .contains("callee ret, depth unproven")
+        );
+        assert_eq!(run.decompilation.status, DecompilationStatus::Partial);
+    }
+    let bare = decompile(&[0xe8, 0xfb, 0x0f, 0, 0, 0xc3], &summary);
+    assert!(
+        bare.decompilation
+            .text()
+            .contains("callee ret, depth unproven")
+    );
+    assert_eq!(bare.decompilation.status, DecompilationStatus::Partial);
+}
+
+#[test]
+fn a_caller_can_contradict_a_conditional_pop() {
+    for code in [
+        // No argument was pushed.
+        &[0xe8, 0xfb, 0x0f, 0, 0, 0xc3][..],
+        // A frame reset would hide the double cleanup.
+        &[
+            0x55, 0x8b, 0xec, 0x50, 0xe8, 0xf7, 0x0f, 0, 0, 0x83, 0xc4, 4, 0xc9, 0xc3,
+        ],
+    ] {
+        let mut caller = graph(vec![block(0x401000, code, &[])]);
+        let address = caller.blocks[0]
+            .instructions
+            .iter()
+            .find(|insn| insn.flow == "call")
+            .unwrap()
+            .address;
+        warn(
+            &mut caller,
+            0x402000,
+            &CalleeStack {
+                pops: Err("depth-unknown".into()),
+                inferred_pops: Some(4),
+                ..CalleeStack::default()
+            },
+        );
+        let ir =
+            crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+        assert!(matches!(
+            effects_of(&ir.blocks, address).as_slice(),
+            [Effect::Call { .. }, Effect::Opaque { .. }]
+        ));
+    }
 }
 
 #[test]
@@ -765,6 +1239,19 @@ fn thiscall_and_cdecl_functions_decompile_with_their_arguments() {
     // mov eax, edx; ret: the second register argument, the first unused.
     let (header, text) = decompile(&[0x8b, 0xc2, 0xc3]);
     assert_eq!(parameter_names(&header), ["ecx", "edx"], "{text}");
+}
+
+/// One block at 0x401000 whose import slots from 0x402060 up are `imports`
+/// of KERNEL32.dll.
+pub(crate) fn importing_graph(code: &[u8], imports: &[&str]) -> FunctionGraph {
+    let mut graph = graph(vec![block(0x401000, code, &[])]);
+    let mut slots = crate::pe_metadata::PeImportIndex::new();
+    for (index, name) in imports.iter().enumerate() {
+        let slot = 0x402060 + 4 * index as u64;
+        slots.insert(slot, import_target(slot, name));
+    }
+    attribute_import_slots(&mut graph, &slots);
+    graph
 }
 
 /// An import slot of a PE32 index, named `name` in KERNEL32.dll.

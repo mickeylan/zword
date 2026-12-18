@@ -145,7 +145,7 @@ pub(crate) struct Cache {
     /// that reads one.
     capture: Option<u64>,
     /// By callee and the depth of nested callees its summary looked into.
-    summaries: std::collections::HashMap<(u64, u32), (Arc<Fingerprint>, Summary)>,
+    summaries: std::collections::HashMap<(u64, u32), (Arc<Fingerprint>, Held)>,
     /// Fingerprint bytes held in `summaries`.
     bytes: usize,
 }
@@ -160,10 +160,11 @@ impl Cache {
     /// The summary held for `target` at `depth`: kept for that depth, or for
     /// every depth.
     #[cfg(test)]
-    fn held(&self, target: u64, depth: u32) -> Option<&(Arc<Fingerprint>, Summary)> {
+    fn held(&self, target: u64, depth: u32) -> Option<(Arc<Fingerprint>, Summary)> {
         self.summaries
             .get(&(target, depth))
             .or_else(|| self.summaries.get(&(target, ANY_DEPTH)))
+            .map(|(fingerprint, held)| (Arc::clone(fingerprint), held.summary()))
     }
 
     /// Keep `summary` of `target`, within [`MAX_CACHED_SUMMARIES`] and
@@ -181,8 +182,39 @@ impl Cache {
             self.summaries.clear();
             self.bytes = 0;
         }
-        self.summaries.insert(target, (fingerprint, summary));
+        self.summaries
+            .insert(target, (fingerprint, Held::from(summary)));
         self.bytes += size;
+    }
+}
+
+/// A [`Summary`] as the cache holds it: each list at its length. A cache
+/// keeps thousands, and a list's spare length and capacity would take a
+/// third of the room of each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    kept: Box<[&'static str]>,
+    written: Box<[String]>,
+    preserved_writes: Box<[(&'static str, bool)]>,
+}
+
+impl From<Summary> for Held {
+    fn from(summary: Summary) -> Self {
+        Self {
+            kept: summary.kept.into_boxed_slice(),
+            written: summary.written.into_boxed_slice(),
+            preserved_writes: summary.preserved_writes.into_boxed_slice(),
+        }
+    }
+}
+
+impl Held {
+    fn summary(&self) -> Summary {
+        Summary {
+            kept: self.kept.to_vec(),
+            written: self.written.to_vec(),
+            preserved_writes: self.preserved_writes.to_vec(),
+        }
     }
 }
 
@@ -328,7 +360,7 @@ fn summarize_at(
             .or_else(|| cache.summaries.get(&(target, any_depth_key)))?;
         // The bytes of a verified capture cannot have changed.
         if capture.is_some() || still_holds(image, &entry.0) {
-            Some((entry.1.clone(), Arc::clone(&entry.0)))
+            Some((entry.1.summary(), Arc::clone(&entry.0)))
         } else {
             crate::io_stats::count(crate::io_stats::Event::SummaryStale);
             None

@@ -871,6 +871,148 @@ fn stored_class_models_answer_as_built_ones() {
     assert_eq!(run(), built, "answers after the stored copies were deleted");
 }
 
+/// A decompile by address in a fresh store starts from the symbol table's
+/// start without the function index; its virtual calls then build and
+/// store the index. The record of those calls is named by the index the
+/// store now holds, so the next process reads it instead of resolving the
+/// calls again and storing a second copy.
+#[test]
+fn a_cold_decompile_stores_one_virtual_call_record() {
+    let scratch = fixtures::Scratch::new("classes-cold-record");
+    for file in ["hier-gcc-O2", "hier-macho-O2.dylib"] {
+        let store = scratch.0.join(file);
+        let path = fixture(file);
+        let path = path.to_str().unwrap();
+        let found = zword(&store, &["find-function", path, "use_animal"]);
+        let address = found["matches"][0]["address"].as_str().unwrap().to_owned();
+        std::fs::remove_dir_all(&store).unwrap();
+        let records = || {
+            std::fs::read_dir(store.join("objects"))
+                .unwrap()
+                .flatten()
+                .flat_map(|prefix| std::fs::read_dir(prefix.path()).unwrap().flatten())
+                .map(|object| object.path().join("classes/v1/calls"))
+                .filter(|path| path.is_dir())
+                .flat_map(|path| std::fs::read_dir(path).unwrap().flatten())
+                .count()
+        };
+        let first = zword(&store, &["decompile", path, &address]);
+        assert_eq!(first["classes"]["applied"], true, "{file}: {first}");
+        assert_eq!(records(), 1, "{file}: the first call stores its record");
+        for _ in 0..2 {
+            zword(&store, &["decompile", path, &address]);
+            assert_eq!(records(), 1, "{file}: a later call reads the record");
+        }
+    }
+}
+
+/// The first decompile by address in a fresh store answers from the
+/// symbol table's start without the function index, and its virtual calls
+/// build the index. Every later call resolves the address in that index and
+/// has the function's row, from which the declaration takes the types of
+/// the function's own symbol. The first answer is the later ones, byte for
+/// byte, as JSON and as text.
+#[test]
+fn the_first_decompile_of_a_fresh_store_answers_as_later_ones() {
+    let scratch = fixtures::Scratch::new("classes-first-answer");
+    let cases = [
+        (
+            "hier-gcc-O2",
+            "use_shape",
+            "uint32_t use_shape(Shape const* rdi) {",
+        ),
+        (
+            "hier-macho-O2.dylib",
+            "use_shape",
+            "uint64_t use_shape(Shape const* x0) {",
+        ),
+        (
+            "hier-macho-O2.dylib",
+            "use_animal",
+            "uint32_t use_animal(Animal const* x0) {",
+        ),
+    ];
+    for (file, name, declaration) in cases {
+        let store = scratch.0.join(format!("{file}-{name}"));
+        let path = fixture(file);
+        let path = path.to_str().unwrap();
+        let found = zword(&store, &["find-function", path, name]);
+        let address = found["matches"][0]["address"].as_str().unwrap().to_owned();
+        let run = |text: bool| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_zword"));
+            command.args(["decompile", path, &address, "--store"]);
+            command.arg(&store);
+            if text {
+                command.arg("--text");
+            }
+            let output = command.output().expect("running zword");
+            assert!(output.status.success(), "{file} {name}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for text in [false, true] {
+            std::fs::remove_dir_all(&store).unwrap();
+            let first = run(text);
+            for _ in 0..2 {
+                assert_eq!(run(text), first, "{file} {name} text {text}");
+            }
+            if text {
+                assert!(
+                    first.lines().any(|line| line == declaration),
+                    "{file} {name}: {first}"
+                );
+            } else {
+                let answer: Value = serde_json::from_str(first.trim()).unwrap();
+                assert_eq!(
+                    answer["function"]["named_by"],
+                    serde_json::json!(["symbol"]),
+                    "{file} {name}: {answer}"
+                );
+                assert_eq!(
+                    answer["classes"]["signature"]["basis"], "mangled_symbol",
+                    "{file} {name}: {answer}"
+                );
+            }
+        }
+    }
+}
+
+/// The second pass of a cold decompile keeps the call's deadline. With the
+/// budget spent before it can start, the call returns its first answer
+/// (from the symbol table's start, without the function row), as before the
+/// second pass existed; the index its layers built and stored gives the
+/// next call the row.
+#[test]
+fn a_spent_budget_keeps_the_first_decompile_answer() {
+    let scratch = fixtures::Scratch::new("classes-first-answer-budget");
+    let store = scratch.0.join("store");
+    let path = fixture("hier-macho-O2.dylib");
+    let path = path.to_str().unwrap();
+    let found = zword(&store, &["find-function", path, "use_shape"]);
+    let address = found["matches"][0]["address"].as_str().unwrap().to_owned();
+    std::fs::remove_dir_all(&store).unwrap();
+    let first = zword(&store, &["decompile", path, &address, "--budget-ms", "1"]);
+    assert_eq!(first["status"], "complete", "{first}");
+    assert!(first.get("function").is_none(), "{first}");
+    assert!(first["classes"]["signature"].is_null(), "{first}");
+    assert_eq!(first["classes"]["applied"], true, "{first}");
+    let text = first["pseudocode"].as_str().unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line == "uint64_t use_shape(uint64_t *x0) {"),
+        "{first}"
+    );
+    let later = zword(&store, &["decompile", path, &address]);
+    assert_eq!(later["function"]["named_by"], serde_json::json!(["symbol"]));
+    assert!(
+        later["pseudocode"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == "uint64_t use_shape(Shape const* x0) {"),
+        "{later}"
+    );
+}
+
 /// Corrupted copies of every fixture: the class tools and a decompile
 /// answer or fail cleanly, never panic.
 #[test]

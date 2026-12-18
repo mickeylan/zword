@@ -487,7 +487,7 @@ fn an_unread_owner_table_rules_out_even_a_unique_jump_owner() {
             .entry_for(&image, CHECK_RANGE_COLD, false)
             .unwrap();
         let mut report = Report::default();
-        from_unwind_entry(&mut report, &entry, &graph, &answers);
+        from_unwind_entry(&mut report, &entry, &graph, &answers, false);
         let header = Header::read(report.lines.iter().map(String::as_str));
         assert_eq!(header.part_of, Some(None), "{report:?}");
         assert!(
@@ -890,6 +890,8 @@ fn the_index_reads_landing_pads_parts_and_the_rows_they_belong_to() {
             rule: "DW_CFA_def_cfa rbp+16".to_owned(),
             pad_owner: None,
             pad_owner_unread: None,
+            branch_owner: None,
+            branch_owner_unread: None,
         })
     );
     assert!(cold.exceptions.is_none());
@@ -911,6 +913,8 @@ fn the_index_reads_landing_pads_parts_and_the_rows_they_belong_to() {
         rule,
         pad_owner,
         pad_owner_unread: None,
+        branch_owner: None,
+        branch_owner_unread: None,
     }) = cold.part
     else {
         panic!("{cold:?}");
@@ -943,6 +947,17 @@ impl CalleeSource for Answers<'_> {
     fn unwind_entry_for(&self, entry: u64, x64_evidence: bool) -> Option<Arc<UnwindEntry>> {
         self.index
             .entry_for(self.image, entry, x64_evidence)
+            .map(Arc::new)
+    }
+
+    fn unwind_entry_with(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        branch_owner: bool,
+    ) -> Option<Arc<UnwindEntry>> {
+        self.index
+            .entry_with(self.image, entry, x64_evidence, branch_owner)
             .map(Arc::new)
     }
 
@@ -1537,11 +1552,61 @@ fn a_part_with_more_exits_than_checked_has_no_identified_owner() {
             .collect();
         let entry = answers.unwind_entry(CHECK_RANGE_COLD).unwrap();
         let mut report = Report::default();
-        from_unwind_entry(&mut report, &entry, &graph, &answers);
+        from_unwind_entry(&mut report, &entry, &graph, &answers, false);
         let header = Header::read(report.lines.iter().map(String::as_str));
         assert_eq!(header.part_of, Some((extra == GUARDED).then_some(GUARDED)));
         if extra == HELPER {
             assert!(report.lines.iter().any(|line| line.contains("exit limit")));
+        }
+    }
+}
+
+/// Under the unwind-owners rules the function whose jumps enter the part
+/// owns it also when the part has more exits than are read, unless an
+/// exit that was read reaches another function's row.
+#[test]
+fn a_part_with_more_exits_than_checked_takes_its_branch_owner_when_no_exit_disagrees() {
+    let (_scratch, image) = open();
+    let answers = Answers {
+        index: UnwindIndex::build(&image).unwrap(),
+        image: &image,
+        pads: false,
+    };
+    let mut graph =
+        crate::analysis::analyze_function(&image, CHECK_RANGE_COLD, PAD_LIMITS).unwrap();
+    // Exits into check_range, whose `js` enters the part, and to
+    // addresses no row covers; or with one into the middle of guarded.
+    let own = (CHECK_RANGE + 1..CHECK_RANGE + 12).chain(0x40_1100..0x40_1108);
+    for (other, owner) in [(None, Some(CHECK_RANGE)), (Some(GUARDED + 1), None)] {
+        graph
+            .blocks
+            .iter_mut()
+            .find(|block| block.start == CHECK_RANGE_COLD)
+            .unwrap()
+            .instructions
+            .last_mut()
+            .unwrap()
+            .successors = other.into_iter().chain(own.clone()).collect();
+        for owners in [false, true] {
+            let entry = answers
+                .unwind_entry_with(CHECK_RANGE_COLD, true, owners)
+                .unwrap();
+            let mut report = Report::default();
+            from_unwind_entry(&mut report, &entry, &graph, &answers, owners);
+            let header = Header::read(report.lines.iter().map(String::as_str));
+            assert_eq!(
+                header.part_of,
+                Some(owner.filter(|_| owners)),
+                "{owners}: {report:?}"
+            );
+            let limit = report
+                .lines
+                .iter()
+                .any(|line| line.contains("more than 16 distinct jump targets"));
+            assert_eq!(limit, owners && owner.is_some(), "{report:?}");
+            if !owners || owner.is_none() {
+                assert!(report.lines.iter().any(|line| line.contains("exit limit")));
+            }
         }
     }
 }
@@ -1571,7 +1636,7 @@ fn a_cut_short_pad_owner_index_is_no_evidence_for_one_owner() {
     let graph = crate::analysis::analyze_function(&image, SPLIT_COLD, PAD_LIMITS).unwrap();
     let entry = answers.unwind_entry(SPLIT_COLD).unwrap();
     let mut report = Report::default();
-    from_unwind_entry(&mut report, &entry, &graph, &answers);
+    from_unwind_entry(&mut report, &entry, &graph, &answers, false);
     let header = Header::read(report.lines.iter().map(String::as_str));
     assert_eq!(header.part_of, Some(None), "{report:?}");
     assert!(

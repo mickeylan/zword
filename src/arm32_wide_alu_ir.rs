@@ -5,22 +5,64 @@ use super::{
     read, thumb_expand_immediate, write,
 };
 
+/// As [`lift_with`] with the family test of every lift before the Thumb
+/// coprocessor layer (`loose_families` true).
+#[cfg(test)]
 pub(super) fn lift(mode: ArmMode, bytes: &[u8], address: u64) -> Option<Lifted> {
-    lift_thumb(mode, bytes, address, false)
+    lift_with(mode, bytes, address, false, true)
 }
 
+#[cfg(test)]
 pub(super) fn lift_in_it(mode: ArmMode, bytes: &[u8], address: u64) -> Option<Lifted> {
-    lift_thumb(mode, bytes, address, true)
+    lift_with(mode, bytes, address, true, true)
 }
 
-fn lift_thumb(mode: ArmMode, bytes: &[u8], address: u64, in_it: bool) -> Option<Lifted> {
+/// `loose_families` keeps the family test every lift before the Thumb
+/// coprocessor layer (semantic profile bit 85) made, which takes a
+/// coprocessor or Advanced SIMD word for a shifted-register operation
+/// ([`family`]).
+pub(super) fn lift_with(
+    mode: ArmMode,
+    bytes: &[u8],
+    address: u64,
+    in_it: bool,
+    loose_families: bool,
+) -> Option<Lifted> {
     if mode != ArmMode::Thumb || address & 1 != 0 || address > u64::from(u32::MAX) {
         return None;
     }
     match *bytes {
         [a, b] => narrow(u32::from(u16::from_le_bytes([a, b])), address, in_it),
-        [a, b, c, d] => wide(u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])),
+        [a, b, c, d] => wide(
+            u16::from_le_bytes([a, b]),
+            u16::from_le_bytes([c, d]),
+            loose_families,
+        ),
         _ => None,
+    }
+}
+
+/// The data-processing family of a 32-bit Thumb first halfword: `0xea00`
+/// for a shifted register (`1110 101x xxxx xxxx`, 0xEA00 to 0xEBFF) and
+/// `0xf000` for a modified immediate (`1111 0i0x xxxx xxxx`, where bit 10
+/// is the immediate's top bit), zero for every other halfword.
+///
+/// Bit 10 belongs to the immediate only in the second family. In the
+/// first it separates the shifted-register operations from the
+/// coprocessor, floating-point and Advanced SIMD space (`1110 11xx`,
+/// 0xEC00 to 0xEFFF). `loose` masks it out for both, as every lift before
+/// semantic profile bit 85 did: `mcr p14, 0, r0, c0, c5, 0` (`ee00 0e15`)
+/// was then lifted as `and lr, r0, r5, lsr #32`.
+pub(super) fn family(first: u16, loose: bool) -> u16 {
+    if loose {
+        return first & 0xfa00;
+    }
+    if first & 0xfe00 == 0xea00 {
+        0xea00
+    } else if first & 0xfa00 == 0xf000 {
+        0xf000
+    } else {
+        0
     }
 }
 
@@ -71,7 +113,7 @@ fn narrow(word: u32, address: u64, in_it: bool) -> Option<Lifted> {
     }
 }
 
-fn wide(first: u16, second: u16) -> Option<Lifted> {
+fn wide(first: u16, second: u16, loose_families: bool) -> Option<Lifted> {
     if (first, second) == (0xf3af, 0x8000) {
         return nop();
     }
@@ -109,7 +151,7 @@ fn wide(first: u16, second: u16) -> Option<Lifted> {
     }
     let kind = u32::from((second >> 4) & 3);
     let shift = u32::from(((second >> 10) & 0x1c) | ((second >> 6) & 3));
-    let family = first & 0xfa00;
+    let family = family(first, loose_families);
     let right = match family {
         0xea00 if general_register(rm) => {
             if (kind, shift) == (1, 0) {

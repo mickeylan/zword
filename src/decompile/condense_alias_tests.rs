@@ -314,3 +314,317 @@ fn a_store_above_the_home_space_is_not_private() {
         );
     }
 }
+
+// Machine code: a frame address plus an index.
+
+use crate::decompile::calls::NoCallees;
+use crate::decompile::pipeline::{GraphSideInfo, native};
+use crate::decompile::profile::{self, SemanticProfile};
+use crate::decompile::ssa_build::BuildOptions;
+use crate::ir::lift_function_for_schema;
+
+/// One block of x86-64 instructions of a System V ELF function, lifted
+/// and decompiled under the profile `requested` selects for it: the IR,
+/// the output and the mechanised check of the text.
+fn machine(
+    instructions: &[&[u8]],
+    requested: &'static SemanticProfile,
+) -> (FunctionIr, Output, TextCheck) {
+    let graph = crate::decompile::system_float_values_tests::graph(
+        "elf",
+        "x86_64",
+        0x40_1000,
+        &[(instructions, &[])],
+    );
+    let selected = profile::for_graph(requested, &graph);
+    let ir = lift_function_for_schema(&graph, selected.ir_schema);
+    let side = GraphSideInfo::for_semantics(&graph, selected, &NoCallees);
+    let options = BuildOptions {
+        call_results: true,
+        ..BuildOptions::default()
+    };
+    let output = native(ir.clone(), side, selected, &options, &NoCallees);
+    let check = structure_check::check(&ir, &output, 1..9);
+    (ir, output, check)
+}
+
+/// The statements of the text and its status, under `requested`. The
+/// mechanised check must pass: it runs the text on random register values,
+/// under which an index is never the one value that makes two addresses
+/// equal, so it passes for the texts of both profiles.
+fn statements(
+    name: &str,
+    instructions: &[&[u8]],
+    requested: &'static SemanticProfile,
+) -> Vec<String> {
+    let (_, output, check) = machine(instructions, requested);
+    assert_eq!(
+        output.decompilation.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{name}"
+    );
+    assert!(
+        matches!(check, TextCheck::Passed { .. }),
+        "{name}: {check:?}"
+    );
+    check_citations(name, &output);
+    text(&output)
+        .lines()
+        .filter(|line| line.starts_with("    "))
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+const PUSH_RBP: &[u8] = &[0x55];
+const MOV_RBP_RSP: &[u8] = &[0x48, 0x89, 0xe5];
+/// `movsxd rcx, edi`: the index.
+const INDEX: &[u8] = &[0x48, 0x63, 0xcf];
+const MOVZX_EAX_AL: &[u8] = &[0x0f, 0xb6, 0xc0];
+const POP_RBP: &[u8] = &[0x5d];
+const RET: &[u8] = &[0xc3];
+
+#[test]
+fn a_load_at_a_frame_address_plus_an_index_is_read_before_a_store_below_that_address() {
+    // push rbp; mov rbp, rsp; movsxd rcx, edi
+    // movzx eax, byte [rbp+rcx-0x20]    x = buf[i]
+    // mov byte [rbp-0x20], 0x41         buf[0] = 'A'
+    // movzx eax, al; pop rbp; ret       return x
+    // `rbp` is the entry stack pointer less 8, so the address of the load
+    // is (rsp - 8 + i) - 0x20: the index is added to the frame address
+    // `rsp - 8`, the constant after it. With i = 0 the store writes the
+    // byte the load read, and the machine returns the byte from before
+    // the store.
+    let code: &[&[u8]] = &[
+        PUSH_RBP,
+        MOV_RBP_RSP,
+        INDEX,
+        &[0x0f, 0xb6, 0x44, 0x0d, 0xe0],
+        &[0xc6, 0x45, 0xe0, 0x41],
+        MOVZX_EAX_AL,
+        POP_RBP,
+        RET,
+    ];
+    // Plans made before bit 90 keep their text: the load is read at the
+    // return, after the store.
+    assert_eq!(
+        statements(
+            "buf[i] then buf[0]",
+            code,
+            profile::before_frame_index_aliases()
+        ),
+        [
+            "*(uint64_t*)(rsp - 8) = rbp;",
+            "*(uint8_t*)(rsp - 0x28) = 0x41;",
+            "return *(uint8_t*)(rsp - 8 + (uint64_t)(int32_t)rdi - 0x20);",
+        ]
+    );
+    assert_eq!(
+        statements("buf[i] then buf[0]", code, profile::current()),
+        [
+            "*(uint64_t*)(rsp - 8) = rbp;",
+            "uint64_t v1 = *(uint8_t*)(rsp - 8 + (uint64_t)(int32_t)rdi - 0x20);",
+            "*(uint8_t*)(rsp - 0x28) = 0x41;",
+            "return v1;",
+        ]
+    );
+}
+
+#[test]
+fn a_frame_load_is_read_before_a_store_at_a_frame_address_plus_an_index() {
+    // The reverse: x = buf[0]; buf[i] = 'A'; return x.
+    // movzx eax, byte [rbp-0x20]; mov byte [rbp+rcx-0x20], 0x41
+    let code: &[&[u8]] = &[
+        PUSH_RBP,
+        MOV_RBP_RSP,
+        INDEX,
+        &[0x0f, 0xb6, 0x45, 0xe0],
+        &[0xc6, 0x44, 0x0d, 0xe0, 0x41],
+        MOVZX_EAX_AL,
+        POP_RBP,
+        RET,
+    ];
+    assert_eq!(
+        statements(
+            "buf[0] then buf[i]",
+            code,
+            profile::before_frame_index_aliases()
+        ),
+        [
+            "*(uint64_t*)(rsp - 8) = rbp;",
+            "*(uint8_t*)(rsp - 8 + (uint64_t)(int32_t)rdi - 0x20) = 0x41;",
+            "return *(uint8_t*)(rsp - 0x28);",
+        ]
+    );
+    assert_eq!(
+        statements("buf[0] then buf[i]", code, profile::current()),
+        [
+            "*(uint64_t*)(rsp - 8) = rbp;",
+            "uint64_t v1 = *(uint8_t*)(rsp - 0x28);",
+            "*(uint8_t*)(rsp - 8 + (uint64_t)(int32_t)rdi - 0x20) = 0x41;",
+            "return v1;",
+        ]
+    );
+}
+
+#[test]
+fn an_index_from_the_entry_stack_pointer_reaches_the_red_zone() {
+    // A leaf function with its buffer in the red zone, no frame pointer:
+    // movsxd rcx, edi; movzx eax, byte [rsp+rcx-0x20];
+    // mov byte [rsp-0x20], 0x41; movzx eax, al; ret
+    let code: &[&[u8]] = &[
+        INDEX,
+        &[0x0f, 0xb6, 0x44, 0x0c, 0xe0],
+        &[0xc6, 0x44, 0x24, 0xe0, 0x41],
+        MOVZX_EAX_AL,
+        RET,
+    ];
+    assert_eq!(
+        statements("red zone", code, profile::before_frame_index_aliases()),
+        [
+            "*(uint8_t*)(rsp - 0x20) = 0x41;",
+            "return *(uint8_t*)(rsp + (uint64_t)(int32_t)rdi - 0x20);",
+        ]
+    );
+    assert_eq!(
+        statements("red zone", code, profile::current()),
+        [
+            "uint64_t v1 = *(uint8_t*)(rsp + (uint64_t)(int32_t)rdi - 0x20);",
+            "*(uint8_t*)(rsp - 0x20) = 0x41;",
+            "return v1;",
+        ]
+    );
+}
+
+#[test]
+fn a_pointer_into_a_frame_object_indexed_downward_reaches_the_slots_below_it() {
+    // p = &buf[8]; x = p[i - 2]; buf[6] = 'A'; return x.
+    // lea rdx, [rbp-0x18]; movzx eax, byte [rdx+rcx-2];
+    // mov byte [rbp-0x1a], 0x41
+    let code: &[&[u8]] = &[
+        PUSH_RBP,
+        MOV_RBP_RSP,
+        INDEX,
+        &[0x48, 0x8d, 0x55, 0xe8],
+        &[0x0f, 0xb6, 0x44, 0x0a, 0xfe],
+        &[0xc6, 0x45, 0xe6, 0x41],
+        MOVZX_EAX_AL,
+        POP_RBP,
+        RET,
+    ];
+    let old = statements(
+        "interior pointer",
+        code,
+        profile::before_frame_index_aliases(),
+    );
+    assert_eq!(
+        old,
+        [
+            "*(uint8_t*)(rsp - 0x22) = 0x41;",
+            "return *(uint8_t*)(rsp - 0x20 + (uint64_t)(int32_t)rdi - 2);",
+        ]
+    );
+    let new = statements("interior pointer", code, profile::current());
+    assert_eq!(
+        new,
+        [
+            "uint64_t v1 = *(uint8_t*)(rsp - 0x20 + (uint64_t)(int32_t)rdi - 2);",
+            "*(uint8_t*)(rsp - 0x22) = 0x41;",
+            "return v1;",
+        ]
+    );
+    // An index with no constant after it may be negative as well: a
+    // pointer to the end of an array is indexed from -n up to 0.
+    // lea rdx, [rbp-0x18]; movzx eax, byte [rdx+rcx];
+    // mov byte [rbp-0x1a], 0x41
+    let code: &[&[u8]] = &[
+        PUSH_RBP,
+        MOV_RBP_RSP,
+        INDEX,
+        &[0x48, 0x8d, 0x55, 0xe8],
+        &[0x0f, 0xb6, 0x04, 0x0a],
+        &[0xc6, 0x45, 0xe6, 0x41],
+        MOVZX_EAX_AL,
+        POP_RBP,
+        RET,
+    ];
+    let old = statements("end pointer", code, profile::before_frame_index_aliases());
+    assert!(
+        old.iter()
+            .any(|line| line.starts_with("return *(uint8_t*)")),
+        "{old:?}"
+    );
+    let new = statements("end pointer", code, profile::current());
+    assert_eq!(
+        new.last().map(String::as_str),
+        Some("return v1;"),
+        "{new:?}"
+    );
+    assert!(new[0].starts_with("uint64_t v1 = *(uint8_t*)"), "{new:?}");
+}
+
+#[test]
+fn an_indexed_frame_address_that_leaves_the_function_leaves_no_slot_private() {
+    // p = &buf[i], stored to a global and read back through it:
+    // lea rdx, [rbp+rcx-0x20]; mov [rip+0x2000], rdx; mov rsi, [rip+0x2000]
+    // movzx eax, byte [rsi]; mov byte [rbp-0x20], 0x41; movzx eax, al
+    // With i = 0 the pointer read back is the address the store writes.
+    let code: &[&[u8]] = &[
+        PUSH_RBP,
+        MOV_RBP_RSP,
+        INDEX,
+        &[0x48, 0x8d, 0x54, 0x0d, 0xe0],
+        &[0x48, 0x89, 0x15, 0x00, 0x20, 0x00, 0x00],
+        &[0x48, 0x8b, 0x35, 0xf9, 0x1f, 0x00, 0x00],
+        &[0x0f, 0xb6, 0x06],
+        &[0xc6, 0x45, 0xe0, 0x41],
+        MOVZX_EAX_AL,
+        POP_RBP,
+        RET,
+    ];
+    let old = statements(
+        "stored pointer",
+        code,
+        profile::before_frame_index_aliases(),
+    );
+    let store = |lines: &[String]| {
+        lines
+            .iter()
+            .position(|line| line == "*(uint8_t*)(rsp - 0x28) = 0x41;")
+            .expect("the store")
+    };
+    // Before bit 90 the load through the pointer was read at the return.
+    assert_eq!(store(&old) + 2, old.len(), "{old:?}");
+    assert!(
+        old[store(&old) + 1].starts_with("return *(uint8_t*)"),
+        "{old:?}"
+    );
+    let new = statements("stored pointer", code, profile::current());
+    assert_eq!(store(&new) + 2, new.len(), "{new:?}");
+    assert!(
+        new[store(&new) - 1].starts_with("uint64_t v")
+            && new[store(&new) - 1].contains("= *(uint8_t*)"),
+        "{new:?}"
+    );
+    assert!(new[store(&new) + 1].starts_with("return v"), "{new:?}");
+}
+
+#[test]
+fn frame_slots_at_constant_offsets_still_fold_past_each_other_and_other_pointers() {
+    // No index anywhere: the folds of the earlier profiles stay.
+    // push rbp; mov rbp, rsp; mov rax, [rdi+8]; mov qword [rbp-0x10], 1;
+    // pop rbp; ret
+    let code: &[&[u8]] = &[
+        PUSH_RBP,
+        MOV_RBP_RSP,
+        &[0x48, 0x8b, 0x47, 0x08],
+        &[0x48, 0xc7, 0x45, 0xf0, 0x01, 0x00, 0x00, 0x00],
+        POP_RBP,
+        RET,
+    ];
+    let old = statements("no index", code, profile::before_frame_index_aliases());
+    assert_eq!(
+        old.last().map(String::as_str),
+        Some("return *(uint64_t*)(rdi + 8);")
+    );
+    assert_eq!(statements("no index", code, profile::current()), old);
+}

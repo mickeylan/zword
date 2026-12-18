@@ -22,11 +22,21 @@ pub enum LegacyFormat {
 impl LegacyFormat {
     pub fn reason(self) -> &'static str {
         match self {
-            Self::Ne => "unsupported executable format: 16-bit NE (Windows 3.x / OS/2)",
+            Self::Ne => {
+                "16-bit NE (Windows 3.x / OS/2): decoded as 16-bit x86 over a segment-linearized address space"
+            }
             Self::Le => {
                 "unsupported executable format: LE linear executable (Windows 3.x/9x VxD, OS/2 2.x)"
             }
             Self::Lx => "unsupported executable format: 32-bit LX (OS/2 2.x and later)",
+        }
+    }
+
+    /// The inspection state of this format's code.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Ne => "decoded",
+            Self::Le | Self::Lx => "unsupported",
         }
     }
 }
@@ -182,7 +192,7 @@ pub fn read(file: &mut File, format: LegacyFormat, lfanew: u32) -> io::Result<Le
     };
     let mut report = LegacyExecutable {
         format,
-        status: "unsupported",
+        status: format.status(),
         reason: format.reason(),
         header_file_offset: lfanew,
         fields: "header",

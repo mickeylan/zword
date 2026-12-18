@@ -423,6 +423,221 @@ fn workers_start_on_demand_and_exit_when_idle() {
     );
 }
 
+/// A hook call's latency, failure flag and document.
+fn timed(client: &Client, arguments: Value) -> (Duration, bool, Value) {
+    let started = Instant::now();
+    let (failed, document) = client.call(HOOK, arguments);
+    (started.elapsed(), failed, document)
+}
+
+fn pid_of(document: &Value) -> u64 {
+    assert_eq!(document["status"], "complete", "{document}");
+    document["pid"].as_u64().unwrap()
+}
+
+/// Concurrent calls that may build one binary's indexes run one at a time
+/// on the worker of the first until one is answered; then they spread
+/// again. A call for another binary is not held.
+#[test]
+fn calls_for_a_cold_binary_wait_for_the_first() {
+    let (_scratch, store, import_root) = fixture();
+    let server = server(
+        &store,
+        &import_root,
+        &["--workers", "4", "--worker-test-hooks"],
+    );
+    let clients: Vec<Client> = (0..4).map(|_| Client::start(server.address)).collect();
+    let cold = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    let call = |binary: &str| json!({"action": "sleep", "ms": 2500, "binary_id": binary, "prepares": true});
+    let results: Vec<(Duration, bool, Value)> = std::thread::scope(|scope| {
+        let mut calls = Vec::new();
+        for client in &clients[..3] {
+            let arguments = call(&cold);
+            calls.push(scope.spawn(move || timed(client, arguments)));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let arguments = call(&other);
+        let other = &clients[3];
+        calls.push(scope.spawn(move || timed(other, arguments)));
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    for (_, failed, document) in &results {
+        assert!(!failed, "{document}");
+    }
+    let mut cold_calls: Vec<(Duration, u64)> = results[..3]
+        .iter()
+        .map(|(elapsed, _, document)| (*elapsed, pid_of(document)))
+        .collect();
+    cold_calls.sort();
+    // The first ran alone; the others waited for its answer instead of
+    // starting workers of their own.
+    assert!(
+        cold_calls[1].0 >= Duration::from_millis(4700),
+        "a held call ran beside the first: {cold_calls:?}"
+    );
+    assert!(
+        cold_calls[1..]
+            .iter()
+            .any(|(_, pid)| *pid == cold_calls[0].1),
+        "no held call ran on the first call's worker: {cold_calls:?}"
+    );
+    // Answered once, they ran side by side (not one after another).
+    assert!(
+        cold_calls[2].0 < Duration::from_millis(6900),
+        "the calls stayed one at a time after an answer: {cold_calls:?}"
+    );
+    // The other binary did not wait for them.
+    let (elapsed, _, document) = &results[3];
+    assert!(
+        *elapsed < Duration::from_millis(4700),
+        "a call for another binary waited: {elapsed:?}"
+    );
+    assert_ne!(pid_of(document), cold_calls[0].1);
+}
+
+/// A `preparing` answer is no answer: the binary's indexes are still being
+/// built, so the next calls keep waiting for that worker one at a time.
+#[test]
+fn a_preparing_answer_keeps_calls_waiting() {
+    let (_scratch, store, import_root) = fixture();
+    let server = server(
+        &store,
+        &import_root,
+        &["--workers", "3", "--worker-test-hooks"],
+    );
+    let clients: Vec<Client> = (0..3).map(|_| Client::start(server.address)).collect();
+    let binary = "ef".repeat(32);
+    let results: Vec<(Duration, bool, Value)> = std::thread::scope(|scope| {
+        let first = &clients[0];
+        let arguments =
+            json!({"action": "preparing", "ms": 1000, "binary_id": binary, "prepares": true});
+        let mut calls = vec![scope.spawn(move || timed(first, arguments))];
+        std::thread::sleep(Duration::from_millis(200));
+        for client in &clients[1..] {
+            let arguments =
+                json!({"action": "sleep", "ms": 1000, "binary_id": binary, "prepares": true});
+            calls.push(scope.spawn(move || timed(client, arguments)));
+        }
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    let (_, failed, document) = &results[0];
+    assert!(!failed, "{document}");
+    assert_eq!(document["status"], "preparing", "{document}");
+    let pid = document["pid"].as_u64().unwrap();
+    let mut later: Vec<(Duration, u64)> = results[1..]
+        .iter()
+        .map(|(elapsed, failed, document)| {
+            assert!(!failed, "{document}");
+            (*elapsed, pid_of(document))
+        })
+        .collect();
+    later.sort();
+    // One after another on the preparing worker: the second waited for
+    // the first, the third for the second.
+    assert!(later.iter().all(|(_, other)| *other == pid), "{later:?}");
+    assert!(
+        later[1].0 >= Duration::from_millis(2500),
+        "the held calls ran side by side after a preparing answer: {later:?}"
+    );
+}
+
+/// Held calls do not hang when the worker they wait for dies: one of them
+/// runs in its place and the others wait for that one.
+#[test]
+fn held_calls_run_when_the_warming_worker_dies() {
+    let (_scratch, store, import_root) = fixture();
+    let server = server(
+        &store,
+        &import_root,
+        &["--workers", "2", "--worker-test-hooks"],
+    );
+    let clients: Vec<Client> = (0..3).map(|_| Client::start(server.address)).collect();
+    let binary = "12".repeat(32);
+    let started = Instant::now();
+    let results: Vec<(Duration, bool, Value)> = std::thread::scope(|scope| {
+        let first = &clients[0];
+        let arguments = json!({
+            "action": "stack_overflow", "delay_ms": 1000, "binary_id": binary, "prepares": true,
+        });
+        let mut calls = vec![scope.spawn(move || timed(first, arguments))];
+        std::thread::sleep(Duration::from_millis(200));
+        for client in &clients[1..] {
+            let arguments =
+                json!({"action": "sleep", "ms": 300, "binary_id": binary, "prepares": true});
+            calls.push(scope.spawn(move || timed(client, arguments)));
+        }
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    let (_, failed, document) = &results[0];
+    assert!(failed, "{document}");
+    assert_eq!(document["reason"], "stack_overflow", "{document}");
+    let dead = document["worker"]["pid"].as_u64().expect("the worker pid");
+    for (_, failed, document) in &results[1..] {
+        assert!(
+            !failed,
+            "a held call failed with the worker it waited for: {document}"
+        );
+        assert_ne!(pid_of(document), dead);
+    }
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+/// Identical read-only calls in flight share one run and its reply.
+#[test]
+fn identical_calls_in_flight_share_one_run() {
+    let (_scratch, store, import_root) = fixture();
+    let server = server(
+        &store,
+        &import_root,
+        &["--workers", "3", "--worker-test-hooks"],
+    );
+    let clients: Vec<Client> = (0..3).map(|_| Client::start(server.address)).collect();
+    let arguments = json!({
+        "action": "sleep", "ms": 1500, "binary_id": "34".repeat(32), "coalesce": true,
+    });
+    let results: Vec<(Duration, bool, Value)> = std::thread::scope(|scope| {
+        let calls: Vec<_> = clients
+            .iter()
+            .map(|client| {
+                let arguments = arguments.clone();
+                scope.spawn(move || timed(client, arguments))
+            })
+            .collect();
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    let pids: std::collections::HashSet<u64> = results
+        .iter()
+        .map(|(_, failed, document)| {
+            assert!(!failed, "{document}");
+            pid_of(document)
+        })
+        .collect();
+    assert_eq!(pids.len(), 1, "identical calls ran in several workers");
+    for (elapsed, _, _) in &results {
+        assert!(
+            *elapsed < Duration::from_millis(2700),
+            "identical calls ran one after another: {results:?}"
+        );
+    }
+    // Calls that differ run on their own.
+    let differing: std::collections::HashSet<u64> = std::thread::scope(|scope| {
+        let calls: Vec<_> = clients
+            .iter()
+            .enumerate()
+            .map(|(index, client)| {
+                let arguments = json!({
+                    "action": "sleep", "ms": 1500 + index, "binary_id": "34".repeat(32),
+                    "coalesce": true,
+                });
+                scope.spawn(move || pid_of(&timed(client, arguments).2))
+            })
+            .collect();
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    assert_eq!(differing.len(), 3, "{differing:?}");
+}
+
 /// `--in-process` serves the same calls without workers.
 #[test]
 fn in_process_mode_serves_without_workers() {

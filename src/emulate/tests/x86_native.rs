@@ -77,6 +77,11 @@ struct Conversion {
     memory_native: fn(u128) -> u128,
 }
 
+/// A memory operand. A conversion that reads 128 bits from memory faults when
+/// they are not 16-byte aligned.
+#[repr(C, align(16))]
+struct Operand([u8; 16]);
+
 macro_rules! conversion {
     ($name:literal, [$($register:literal),+], [$($memory:literal),+]) => {{
         fn register_native(input: u128) -> u128 {
@@ -101,16 +106,16 @@ macro_rules! conversion {
             u128::from_le_bytes(output)
         }
         fn memory_native(input: u128) -> u128 {
-            let input = input.to_le_bytes();
+            let input = Operand(input.to_le_bytes());
             let mut output = [0_u8; 16];
             // SAFETY: as above; the instruction reads at most the 16
-            // bytes RCX points to.
+            // bytes RCX points to, which `Operand` aligns to 16.
             unsafe {
                 asm!(
                     "pcmpeqd xmm1, xmm1",
                     concat!(".byte ", stringify!($($memory),+)),
                     "movdqu xmmword ptr [{output}], xmm1",
-                    in("rcx") input.as_ptr(),
+                    in("rcx") input.0.as_ptr(),
                     output = in(reg) output.as_mut_ptr(),
                     out("xmm1") _,
                     options(nostack),

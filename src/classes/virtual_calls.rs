@@ -161,13 +161,15 @@ pub fn resolve(
         Err(reason) => return Ok(Err(reason)),
     };
     let symbol = own_symbol(index, entry, model.format == "macho");
-    let (function, convention, callees) = function;
-    let resolution = Arc::new(Walk::new(&function, convention, model).resolve(
-        entry,
-        symbol.as_ref(),
-        &applied,
-        &*callees,
-    ));
+    let (function, convention, callees, frame_indexes) = function;
+    let resolution = Arc::new(
+        Walk::new(&function, convention, model, frame_indexes).resolve(
+            entry,
+            symbol.as_ref(),
+            &applied,
+            &*callees,
+        ),
+    );
     let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= MAX_CACHED {
         cache.remove(0);
@@ -187,6 +189,8 @@ fn ssa_of(
             hir::Function,
             Option<crate::ir::CallConvention>,
             Arc<callees::CalleeNames>,
+            // Semantic profile bit 90, for the walk's aliasing.
+            bool,
         ),
         String,
     >,
@@ -230,7 +234,12 @@ fn ssa_of(
     }
     let convention = calls::function_convention(&output.ir, output.side.as_ref());
     match output.ssa {
-        SsaDocument::Pruned(ssa) => Ok(Ok((ssa.function, convention, names))),
+        SsaDocument::Pruned(ssa) => Ok(Ok((
+            ssa.function,
+            convention,
+            names,
+            output.profile.has_frame_index_aliases(),
+        ))),
         SsaDocument::Legacy(_) => Ok(Err(
             "the decompiler has no SSA value graph for this function".to_owned(),
         )),
@@ -324,6 +333,10 @@ struct Walk<'a> {
     f: &'a hir::Function,
     model: &'a ClassModel,
     convention: Option<crate::ir::CallConvention>,
+    /// Semantic profile bit 90 of the profile the function was built
+    /// under: a store at a frame address plus an index may write any slot
+    /// of the frame, so a slot is not followed past one.
+    frame_indexes: bool,
     aliasing: OnceCell<Aliasing>,
     sp: Option<VarId>,
     args: Vec<Option<VarId>>,
@@ -344,6 +357,7 @@ impl<'a> Walk<'a> {
         f: &'a hir::Function,
         convention: Option<crate::ir::CallConvention>,
         model: &'a ClassModel,
+        frame_indexes: bool,
     ) -> Self {
         let sp = convention
             .and_then(calls::stack_pointer)
@@ -364,6 +378,7 @@ impl<'a> Walk<'a> {
             f,
             model,
             convention,
+            frame_indexes,
             aliasing: OnceCell::new(),
             sp,
             args,
@@ -381,7 +396,7 @@ impl<'a> Walk<'a> {
 
     fn aliasing(&self) -> &Aliasing {
         self.aliasing
-            .get_or_init(|| Aliasing::new(self.f, self.convention))
+            .get_or_init(|| Aliasing::for_profile(self.f, self.convention, self.frame_indexes))
     }
 
     /// The first instruction a value was computed by.
@@ -1001,5 +1016,60 @@ impl<'a> Walk<'a> {
             })
         })?;
         holders.into_iter().find(|(class, _)| *class == defining)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// push rbp; mov rbp, rsp; mov [rbp-0x20], rsi (`arr[0] = q`);
+    /// movsxd rcx, edi; mov [rbp+rcx*8-0x20], rdx (`arr[i] = p`);
+    /// mov rax, [rbp-0x20] (`arr[0]`); pop rbp; ret.
+    const INDEXED_STORE: &[u8] = &[
+        0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x75, 0xe0, 0x48, 0x63, 0xcf, 0x48, 0x89, 0x54, 0xcd,
+        0xe0, 0x48, 0x8b, 0x45, 0xe0, 0x5d, 0xc3,
+    ];
+
+    #[test]
+    fn a_frame_slot_is_not_followed_past_a_store_at_an_indexed_frame_address() {
+        let mut graph = crate::analysis::test_x64_graph(INDEXED_STORE, 0x1000, 0x1000);
+        graph.format = "elf".to_owned();
+        let context = pipeline::Context::current();
+        let output = pipeline::run_owned_with(graph, &context, &calls::NoCallees);
+        assert!(output.profile.has_frame_index_aliases());
+        let convention = calls::function_convention(&output.ir, output.side.as_ref());
+        let SsaDocument::Pruned(ssa) = output.ssa else {
+            panic!("no SSA value graph");
+        };
+        let function = ssa.function;
+        let model = super::super::tests::model();
+        // The value the function returns: the load of `arr[0]`.
+        let returned = function
+            .blocks
+            .iter()
+            .find_map(|block| match &block.term {
+                hir::Terminator::Return { values, .. } => values
+                    .iter()
+                    .find(|(loc, _)| matches!(loc, hir::RetLoc::Integer(_)))
+                    .map(|(_, value)| *value),
+                _ => None,
+            })
+            .expect("a returned value");
+        let rsi = register(&function, "rsi");
+        let entry_of = |walk: &Walk<'_>, id: ValueId| match walk.op(id) {
+            Some(Op::LiveIn(var)) => Some(*var),
+            _ => None,
+        };
+        // With i = 0 the indexed store writes the slot, and the machine
+        // returns p. The rule before bit 90 took the store to reach only
+        // upward of `rbp`, walked past it and found q.
+        let old = Walk::new(&function, convention, &model, false);
+        assert_eq!(entry_of(&old, old.follow(returned)), rsi);
+        assert!(rsi.is_some());
+        // Under bit 90 the slot is not followed past the store.
+        let new = Walk::new(&function, convention, &model, true);
+        let followed = new.follow(returned);
+        assert!(matches!(new.op(followed), Some(Op::Load { .. })));
     }
 }

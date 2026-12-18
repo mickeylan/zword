@@ -34,6 +34,8 @@ mod arm32_ir;
 mod mips_delay;
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
+#[path = "x86_16_ne_ir.rs"]
+mod x86_16_ne_ir;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
 #[path = "x86_byte_order.rs"]
@@ -438,6 +440,15 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
 /// Whether schema 60 lifts an A64 instruction of this graph that
 /// `earlier_schema` leaves opaque.
 pub(crate) fn graph_has_aarch64_pe_gaps(graph: &FunctionGraph, earlier_schema: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64PeGaps,
+        earlier_schema,
+        || read_graph_has_aarch64_pe_gaps(graph, earlier_schema),
+    )
+}
+
+fn read_graph_has_aarch64_pe_gaps(graph: &FunctionGraph, earlier_schema: u32) -> bool {
     crate::aarch64::is_aarch64(&graph.architecture)
         && earlier_schema < AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         && graph
@@ -458,6 +469,15 @@ pub(crate) fn graph_has_aarch64_pe_gaps(graph: &FunctionGraph, earlier_schema: u
 /// operations of schema 47, and (for an earlier schema before 45) AES and the
 /// other A64 lifts added since.
 pub(crate) fn graph_has_aarch64_system(graph: &FunctionGraph, earlier_schema: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64System,
+        earlier_schema,
+        || read_graph_has_aarch64_system(graph, earlier_schema),
+    )
+}
+
+fn read_graph_has_aarch64_system(graph: &FunctionGraph, earlier_schema: u32) -> bool {
     crate::aarch64::is_aarch64(&graph.architecture)
         && earlier_schema < AARCH64_SYSTEM_IR_SCHEMA_VERSION
         && graph
@@ -613,6 +633,15 @@ pub(crate) fn graph_has_aarch64_simd_conversions(
     graph: &FunctionGraph,
     schema_version: u32,
 ) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64SimdConversions,
+        schema_version,
+        || read_graph_has_aarch64_simd_conversions(graph, schema_version),
+    )
+}
+
+fn read_graph_has_aarch64_simd_conversions(graph: &FunctionGraph, schema_version: u32) -> bool {
     schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
         && graph
             .blocks
@@ -643,6 +672,15 @@ pub(crate) fn graph_has_aarch64_conditional_compares(
     graph: &FunctionGraph,
     schema_version: u32,
 ) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64ConditionalCompares,
+        schema_version,
+        || read_graph_has_aarch64_conditional_compares(graph, schema_version),
+    )
+}
+
+fn read_graph_has_aarch64_conditional_compares(graph: &FunctionGraph, schema_version: u32) -> bool {
     schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
         && graph
             .blocks
@@ -661,6 +699,15 @@ pub(crate) fn graph_has_aarch64_conditional_compares(
 /// recovered table: the jumps semantic profile bit 70 may judge as tail
 /// calls (`structure_tail::IndexWalk`).
 pub(crate) fn graph_has_aarch64_open_jumps(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64OpenJumps,
+        0,
+        || read_graph_has_aarch64_open_jumps(graph),
+    )
+}
+
+fn read_graph_has_aarch64_open_jumps(graph: &FunctionGraph) -> bool {
     graph.format == "macho"
         && crate::aarch64::is_aarch64(&graph.architecture)
         && graph
@@ -693,6 +740,15 @@ fn tindex_change_word(graph: &FunctionGraph, record: &InstructionRecord) -> Opti
 /// Whether semantic profile bit 65 changes the lift of `graph`: a record
 /// [`tindex_change_word`] accepts, which every earlier lift leaves opaque.
 pub(crate) fn graph_has_tindex_changes(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::TindexChanges,
+        schema_version,
+        || read_graph_has_tindex_changes(graph, schema_version),
+    )
+}
+
+fn read_graph_has_tindex_changes(graph: &FunctionGraph, schema_version: u32) -> bool {
     schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
         && graph
             .blocks
@@ -714,6 +770,15 @@ pub(crate) fn graph_has_tindex_changes(graph: &FunctionGraph, schema_version: u3
 /// lift is an `Aarch64Float` or `Aarch64FloatFixed` effect where it is
 /// modeled.
 pub(crate) fn graph_has_aarch64_scalar_floats(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64ScalarFloats,
+        schema_version,
+        || read_graph_has_aarch64_scalar_floats(graph, schema_version),
+    )
+}
+
+fn read_graph_has_aarch64_scalar_floats(graph: &FunctionGraph, schema_version: u32) -> bool {
     graph.format == "macho"
         && crate::aarch64::is_aarch64(&graph.architecture)
         && schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -736,6 +801,15 @@ pub(crate) fn graph_has_aarch64_scalar_floats(graph: &FunctionGraph, schema_vers
 /// (`decompile::pair_results::may_write_x1`), as one whose value the
 /// pair-results layer may show as the high half of a result does.
 pub(crate) fn graph_may_write_aarch64_x1(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::MayWriteAarch64X1,
+        schema_version,
+        || read_graph_may_write_aarch64_x1(graph, schema_version),
+    )
+}
+
+fn read_graph_may_write_aarch64_x1(graph: &FunctionGraph, schema_version: u32) -> bool {
     graph.format == "macho"
         && crate::aarch64::is_aarch64(&graph.architecture)
         && schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -758,6 +832,15 @@ pub(crate) fn graph_may_write_aarch64_x1(graph: &FunctionGraph, schema_version: 
 /// FEAT_CMPBR words (`crate::aarch64_ext`); other graphs record them as
 /// invalid.
 pub(crate) fn graph_has_arm64e_x1_words(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Arm64eX1Words,
+        schema_version,
+        || read_graph_has_arm64e_x1_words(graph, schema_version),
+    )
+}
+
+fn read_graph_has_arm64e_x1_words(graph: &FunctionGraph, schema_version: u32) -> bool {
     if graph.format != "macho"
         || !crate::aarch64::is_aarch64(&graph.architecture)
         || schema_version < NATIVE_COVERAGE_IR_SCHEMA_VERSION
@@ -792,6 +875,15 @@ fn aarch64_system_word(record: &InstructionRecord) -> Option<u32> {
 }
 
 pub(crate) fn graph_has_mips_hi_lo(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::MipsHiLo,
+        0,
+        || read_graph_has_mips_hi_lo(graph),
+    )
+}
+
+fn read_graph_has_mips_hi_lo(graph: &FunctionGraph) -> bool {
     graph.architecture == "mipsel"
         && matches!(graph.format.as_str(), "elf" | "ps-x-exe")
         && graph
@@ -811,6 +903,15 @@ pub(crate) fn graph_has_mips_hi_lo(graph: &FunctionGraph) -> bool {
 }
 
 pub(crate) fn graph_has_modeled_dit(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::ModeledDit,
+        0,
+        || read_graph_has_modeled_dit(graph),
+    )
+}
+
+fn read_graph_has_modeled_dit(graph: &FunctionGraph) -> bool {
     if !crate::aarch64::is_aarch64(&graph.architecture) {
         return false;
     }
@@ -840,6 +941,15 @@ pub(crate) fn graph_has_modeled_dit(graph: &FunctionGraph) -> bool {
 
 /// Match exact AdvSIMD register encodings in the ordinary AArch64 body.
 pub(crate) fn graph_has_aarch64_vector_compare_add(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64VectorCompareAdd,
+        0,
+        || read_graph_has_aarch64_vector_compare_add(graph),
+    )
+}
+
+fn read_graph_has_aarch64_vector_compare_add(graph: &FunctionGraph) -> bool {
     graph.architecture == "aarch64"
         && graph
             .blocks
@@ -861,6 +971,15 @@ pub(crate) fn graph_has_aarch64_vector_compare_add(graph: &FunctionGraph) -> boo
 
 /// Exact, ordinary-body A64 Advanced SIMD AES records.
 pub(crate) fn graph_has_aarch64_aes(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::Aarch64Aes,
+        0,
+        || read_graph_has_aarch64_aes(graph),
+    )
+}
+
+fn read_graph_has_aarch64_aes(graph: &FunctionGraph) -> bool {
     graph.architecture == "aarch64"
         && graph
             .blocks
@@ -1130,6 +1249,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     if crate::power_ir::is_bit_root(root)
         || crate::sparc_ir::is_bit_root(root)
         || crate::avr_ir::is_bit_root(root)
+        || crate::m68k_ir::is_bit_root(root)
     {
         return 1;
     }
@@ -1157,6 +1277,7 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
         || root.starts_with("sparc32_")
         || root == crate::sparc_ir::Y
         || root.starts_with("xt_")
+        || root.starts_with("m68k_")
         || root.starts_with("mips32_")
     {
         32
@@ -1864,6 +1985,13 @@ pub enum CallConvention {
     /// for the calls of an ARM32 ELF that declares the hard-float ABI
     /// (`Image::arm32_vfp_arguments`); the lift itself records `Aapcs32`.
     Aapcs32Vfp,
+    /// The System V 68000-family convention GCC follows, for a raw image
+    /// whose user chose it (`crate::m68k::Abi::Gcc`): arguments on the
+    /// stack in 4-byte slots above the return address the call pushed, a
+    /// result in D0 (D0:D1 for 64 bits; a pointer also in A0), D2-D7,
+    /// A2-A6 and the stack pointer preserved, D0, D1, A0, A1 and the
+    /// condition codes not.
+    M68kGcc,
 }
 
 impl CallConvention {
@@ -1891,12 +2019,19 @@ impl CallConvention {
                     crate::mips64::Variant::for_architecture(architecture)
                         .map(crate::mips64_ir::convention)
                 }),
+            ("raw_firmware", architecture)
+                if crate::m68k::Abi::for_architecture(architecture)
+                    == Some(crate::m68k::Abi::Gcc) =>
+            {
+                Some(Self::M68kGcc)
+            }
             _ => None,
         }
     }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::M68kGcc => "m68k_gcc",
             Self::SysvAmd64 => "sysv_amd64",
             Self::MicrosoftX64 => "microsoft_x64",
             Self::Aapcs64 => "aapcs64",
@@ -1937,6 +2072,8 @@ impl CallConvention {
     // extra inputs such as SysV AL and AAPCS64's indirect result address.
     pub(crate) fn input_registers(self) -> &'static [&'static str] {
         match self {
+            // Every argument is on the stack.
+            Self::M68kGcc => &["m68k_sp"],
             Self::SysvAmd64 => &["rsp", "rdi", "rsi", "rdx", "rcx", "r8", "r9", "rax", "r10"],
             Self::MicrosoftX64 => &["rsp", "rcx", "rdx", "r8", "r9"],
             // SPARC: %sp and %o0-%o5 (the callee's ins after its `save`).
@@ -2040,6 +2177,21 @@ impl CallConvention {
 
     pub(crate) fn preserves_register(self, root: &str) -> bool {
         match self {
+            Self::M68kGcc => matches!(
+                root,
+                "m68k_sp"
+                    | "m68k_d2"
+                    | "m68k_d3"
+                    | "m68k_d4"
+                    | "m68k_d5"
+                    | "m68k_d6"
+                    | "m68k_d7"
+                    | "m68k_a2"
+                    | "m68k_a3"
+                    | "m68k_a4"
+                    | "m68k_a5"
+                    | "m68k_a6"
+            ),
             // The MXCSR control fields (the pseudo-register `mxcsr`) are
             // callee-saved in the System V psABI (§3.2.1) and nonvolatile in
             // the Microsoft x64 convention; its status flags
@@ -3941,6 +4093,21 @@ impl Arm32SystemOp {
         }
     }
 
+    /// The registers a supervisor call may read besides [`Self::reads`],
+    /// under semantic profile bit 86: R4 to R7 and R12. Linux takes the
+    /// call number in R7 and up to seven arguments in R0 to R6 (EABI; the
+    /// OABI number is the instruction's immediate), Darwin the number in
+    /// R12 with the arguments in R0 to R6, and an M-profile handler finds
+    /// R0 to R3 and R12 in the frame the exception stacked. A handler that
+    /// reads R8 to R11, SP or LR is outside this set: the convention of
+    /// the handler stays an assumption.
+    pub(crate) fn more_reads(self) -> &'static [&'static str] {
+        match self {
+            Self::SupervisorCall => &["arm_r4", "arm_r5", "arm_r6", "arm_r7", "arm_r12"],
+            _ => &[],
+        }
+    }
+
     /// The registers that receive values the IR does not determine.
     pub(crate) fn results(self, name: &str) -> &'static [&'static str] {
         match self {
@@ -4744,7 +4911,53 @@ pub(crate) fn lift_function_for_schema_x1(
     schema_version: u32,
     arm64e_x1: bool,
 ) -> FunctionIr {
-    lift_function_with_layers(graph, schema_version, false, arm64e_x1, false, false, false)
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        false,
+        arm64e_x1,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+/// [`lift_function_for_schema`] with the Thumb coprocessor layer (semantic
+/// profile bit 85): the callee summaries of a Thumb body that holds a word
+/// of the coprocessor space ([`has_thumb_coprocessor_words`]), for callers
+/// decompiled under the layer (`callee_reads`).
+pub(crate) fn lift_function_for_schema_thumb_coprocessors(
+    graph: &FunctionGraph,
+    schema_version: u32,
+) -> FunctionIr {
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+    )
+}
+
+/// Whether the graph is ARM32 Thumb code that holds a 32-bit word of the
+/// coprocessor, floating-point and Advanced SIMD space (first halfword
+/// 0xEC00 to 0xEFFF): the words the Thumb coprocessor layer lifts
+/// differently (`arm32_ir::lift_record_with`).
+pub(crate) fn has_thumb_coprocessor_words(graph: &FunctionGraph) -> bool {
+    graph.architecture == "arm"
+        && graph.arm_mode == Some(crate::arm32::ArmMode::Thumb)
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                let mut bytes = [0; 4];
+                decode_hex_into(&record.bytes, &mut bytes) == Some(4) && bytes[1] & 0xfc == 0xec
+            })
 }
 
 pub(crate) fn lift_function_for_profile(
@@ -4759,6 +4972,7 @@ pub(crate) fn lift_function_for_profile(
         profile.has_tindex_changes(),
         profile.has_a64_gaps(),
         profile.has_simd_conversions(),
+        profile.has_thumb_coprocessors(),
     );
     if profile.has_darwin_exit() {
         mark_darwin_exits(graph, &mut ir);
@@ -4815,6 +5029,15 @@ fn linux_exit_calls(graph: &FunctionGraph) -> Vec<(u64, &'static str)> {
 /// Whether profile bit 59 changes the lift of `graph`
 /// ([`linux_exit_calls`]).
 pub(crate) fn graph_has_linux_exit(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::LinuxExit,
+        schema_version,
+        || read_graph_has_linux_exit(graph, schema_version),
+    )
+}
+
+fn read_graph_has_linux_exit(graph: &FunctionGraph, schema_version: u32) -> bool {
     schema_version >= AARCH64_SYSTEM_IR_SCHEMA_VERSION && !linux_exit_calls(graph).is_empty()
 }
 
@@ -4892,6 +5115,15 @@ fn darwin_exit_addresses(graph: &FunctionGraph) -> Vec<u64> {
 /// Whether profile bit 64 changes the lift of `graph`
 /// ([`darwin_exit_addresses`]).
 pub(crate) fn graph_has_darwin_exit(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::DarwinExit,
+        schema_version,
+        || read_graph_has_darwin_exit(graph, schema_version),
+    )
+}
+
+fn read_graph_has_darwin_exit(graph: &FunctionGraph, schema_version: u32) -> bool {
     schema_version >= NATIVE_COVERAGE_IR_SCHEMA_VERSION && !darwin_exit_addresses(graph).is_empty()
 }
 
@@ -4926,7 +5158,16 @@ fn lift_function_with_leavew(
     schema_version: u32,
     leavew: bool,
 ) -> FunctionIr {
-    lift_function_with_layers(graph, schema_version, leavew, false, false, false, false)
+    lift_function_with_layers(
+        graph,
+        schema_version,
+        leavew,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
 }
 
 fn lift_function_with_layers(
@@ -4937,6 +5178,7 @@ fn lift_function_with_layers(
     tindex_changes: bool,
     conditional_compares: bool,
     simd_conversions: bool,
+    thumb_coprocessors: bool,
 ) -> FunctionIr {
     let convention = CallConvention::for_image(&graph.format, &graph.architecture)
         .or_else(|| aapcs32_graph(graph, schema_version).then_some(CallConvention::Aapcs32));
@@ -4960,6 +5202,10 @@ fn lift_function_with_layers(
                     | crate::avr::ARCHITECTURE
                     | crate::xtensa::WINDOWED_ARCHITECTURE
                     | crate::xtensa::CALL0_ARCHITECTURE
+                    | crate::m68k::M68000_ARCHITECTURE
+                    | crate::m68k::M68020_ARCHITECTURE
+                    | crate::m68k::M68000_GCC_ARCHITECTURE
+                    | crate::m68k::M68020_GCC_ARCHITECTURE
                     | crate::mips64::MIPS32_ARCHITECTURE
                     | crate::mips64::MIPS32LE_ARCHITECTURE
                     | crate::mips64::MIPSN32_ARCHITECTURE
@@ -5014,6 +5260,9 @@ fn lift_function_with_layers(
                     )
                     .into_iter()
                 });
+            let mut m68k = crate::m68k::Cpu::for_architecture(&graph.architecture)
+                .filter(|_| graph.format == "raw_firmware")
+                .map(|cpu| crate::m68k_ir::lift_block(block, cpu, convention).into_iter());
             let mut mips64 = crate::mips64::Variant::for_architecture(&graph.architecture)
                 .filter(|_| graph.format == "elf")
                 .map(|variant| {
@@ -5049,6 +5298,10 @@ fn lift_function_with_layers(
                         instructions
                             .next()
                             .expect("one lift per Xtensa graph instruction")
+                    } else if let Some(instructions) = &mut m68k {
+                        instructions
+                            .next()
+                            .expect("one lift per 68000-family graph instruction")
                     } else if let Some(instructions) = &mut mips64 {
                         instructions
                             .next()
@@ -5193,6 +5446,13 @@ fn lift_function_with_layers(
                         } else {
                             x86_16_ir::lift_record(record)
                         }
+                    } else if graph.architecture == crate::ne::ARCHITECTURE
+                        && graph.format == crate::ne::FORMAT
+                    {
+                        // A 16-bit NE module: the real-addressed 16-bit
+                        // decoder over the segment-linearized address
+                        // space.
+                        x86_16_ne_ir::lift_record(record, schema_version)
                     } else if graph.architecture == "i386"
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION
@@ -5224,7 +5484,7 @@ fn lift_function_with_layers(
                                     == crate::analysis::MACHO_ARMV7_THUMB_SCHEMA
                                 && mode == crate::arm32::ArmMode::Thumb)
                     {
-                        arm32_ir::lift_record(record, mode, schema_version)
+                        arm32_ir::lift_record_with(record, mode, schema_version, thumb_coprocessors)
                     } else {
                         opaque(record, "unsupported instruction architecture")
                     };
@@ -5244,6 +5504,16 @@ fn lift_function_with_layers(
                     }
                     if schema_version >= PE_IMPORT_IR_SCHEMA_VERSION {
                         lifted.pe_import = record.pe_import.clone();
+                    }
+                    // An NE relocation to a place inside the module is lifted
+                    // as a direct transfer; it is no import.
+                    if graph.format == crate::ne::FORMAT
+                        && lifted
+                            .pe_import
+                            .as_ref()
+                            .is_some_and(|transfer| transfer.target.library.text.is_empty())
+                    {
+                        lifted.pe_import = None;
                     }
                     match lifted.status {
                         LiftStatus::Exact => exact_count += 1,
@@ -5492,6 +5762,15 @@ fn vex_extract_candidate(record: &InstructionRecord) -> bool {
 }
 
 pub(crate) fn graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::X86VexExtract,
+        0,
+        || read_graph_has_x86_vex_extract(graph),
+    )
+}
+
+fn read_graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && graph.format == "pe"
         && graph
@@ -5516,6 +5795,15 @@ pub(crate) fn graph_has_x86_vex_extract(graph: &FunctionGraph) -> bool {
 }
 
 pub(crate) fn graph_has_x86_leavew(graph: &FunctionGraph, schema_version: u32) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::X86Leavew,
+        schema_version,
+        || read_graph_has_x86_leavew(graph, schema_version),
+    )
+}
+
+fn read_graph_has_x86_leavew(graph: &FunctionGraph, schema_version: u32) -> bool {
     let bitness = match graph.architecture.as_str() {
         "x86_64" if schema_version >= X86_CORE_IR_SCHEMA_VERSION => 64,
         "i386"
@@ -5583,6 +5871,15 @@ fn packed_convert_candidate(record: &InstructionRecord) -> bool {
 /// earlier x86-64 schemas leave opaque. As for the VEX extraction of schema
 /// 46, only PE32+ x86-64 graphs select the schema.
 pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::X86PackedConvert,
+        0,
+        || read_graph_has_x86_packed_convert(graph),
+    )
+}
+
+fn read_graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
     graph.architecture == "x86_64"
         && graph.format == "pe"
         && graph
@@ -5623,6 +5920,15 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
 /// text, and under row 74 at most the signature, which lists a parameter
 /// the body reads from an XMM register.
 pub(crate) fn graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
+    crate::decompile::graph_facts::once(
+        graph,
+        crate::decompile::graph_facts::Fact::X86XmmArgumentWrite,
+        0,
+        || read_graph_has_x86_xmm_argument_write(graph),
+    )
+}
+
+fn read_graph_has_x86_xmm_argument_write(graph: &FunctionGraph) -> bool {
     use iced_x86::OpKind;
     graph.architecture == "x86_64"
         && graph.format == "pe"

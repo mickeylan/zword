@@ -6,7 +6,7 @@
    "detail": "250 functions",
    "n": 250,
    "scores": {
-    "Zword": 39.6,
+    "Zword": 36.0,
     "Kuna": 35.2,
     "angr": 32.0,
     "IDA Pro": 30.8,
@@ -19,7 +19,7 @@
    "detail": "34,260 functions",
    "n": 34260,
    "scores": {
-    "Zword": 58.0,
+    "Zword": 55.5,
     "Kuna": 51.4,
     "IDA Pro": 49.1,
     "angr": 47.5,
@@ -32,7 +32,7 @@
    "detail": "35,173 functions",
    "n": 35173,
    "scores": {
-    "Zword": 39.6,
+    "Zword": 38.0,
     "Kuna": 37.3,
     "IDA Pro": 37.0,
     "angr": 36.9,

@@ -59,11 +59,19 @@ fn index_with(
     let root = scratch.0.join("store");
     #[cfg(windows)]
     let root = {
+        // The clock alone can repeat between two tests of this process:
+        // they would share a store, and the first to finish would delete it
+        // under the other.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
         std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA")?).join(
-            format!("zword-code-index-test-{}-{stamp}", std::process::id()),
+            format!(
+                "zword-code-index-test-{}-{stamp}-{serial}",
+                std::process::id()
+            ),
         )
     };
     let symbols: Vec<_> = symbols

@@ -29,6 +29,16 @@
 //!   function's own too: the convention gives it to the callee, so no
 //!   caller object lives there.
 //!
+//! Under semantic profile bit 90 (`PassSet::FRAME_INDEX_ALIASES`) a frame
+//! address plus an index is no exception: `[rbp + rcx - 0x20]` is the frame
+//! address `rbp` plus an index, then a negative constant, and reaches the
+//! slots below `rbp`; an index may be negative (a pointer to the end of an
+//! array, counted up to 0); and the sum may point anywhere once it is
+//! stored, passed to a call or given to an effect. Such an address is then
+//! computed from the stack pointer like any other (it may reach any byte of
+//! the frame), and one that leaves the function's values leaves no part of
+//! the frame private. Earlier profiles keep the rule above.
+//!
 //! Anything else may overlap: two different pointers can point to the same
 //! bytes. A call, an opaque effect, an effect intrinsic and any memory
 //! write other than a plain store are not judged here; the caller keeps
@@ -128,6 +138,9 @@ pub(crate) struct Aliasing {
     home: bool,
     /// How each value is computed from the stack pointer (`stack_derived`).
     derived: Vec<Derivation>,
+    /// Semantic profile bit 90: an indexed frame address may reach any
+    /// byte of the frame.
+    indexes_reach_frame: bool,
 }
 
 /// How a value is computed from the entry stack pointer, followed through
@@ -138,7 +151,9 @@ enum Derivation {
     None,
     /// An entry-relative frame address plus a value that is not: an index
     /// into the object at that address, which `lowest_escape` counts as
-    /// used at that offset and which reaches only upward from it.
+    /// used at that offset and which reaches only upward from it. From
+    /// semantic profile bit 90 it counts as `Stack`: a constant added
+    /// after the index, or the index itself, may be negative.
     Indexed,
     /// Anything else computed from the stack pointer: realigned (`and`),
     /// lowered by a variable amount (`sub rsp, rax`), merged at a join.
@@ -222,7 +237,14 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
 }
 
 impl Aliasing {
-    pub(crate) fn new(function: &Function, convention: Option<CallConvention>) -> Self {
+    /// `indexes_reach_frame`: semantic profile bit 90
+    /// (`PassSet::FRAME_INDEX_ALIASES`), under which a frame address plus
+    /// an index may reach any byte of the frame.
+    pub(crate) fn for_profile(
+        function: &Function,
+        convention: Option<CallConvention>,
+        indexes_reach_frame: bool,
+    ) -> Self {
         let mut rmw = vec![false; function.values.len()];
         // (address, instruction) -> (accesses, has a load, has a store).
         // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
@@ -263,28 +285,32 @@ impl Aliasing {
                 )
             })
             .map(|sp| sp as VarId);
-        let lowest_escape = sp.map_or(i128::MIN, |sp| lowest_escape(function, sp));
         let derived = sp.map_or_else(Vec::new, |sp| stack_derived(function, sp));
+        let lowest_escape = sp.map_or(i128::MIN, |sp| {
+            lowest_escape(function, sp, indexes_reach_frame.then_some(&derived[..]))
+        });
         Self {
             rmw,
             sp,
             lowest_escape,
             home: convention == Some(CallConvention::MicrosoftX64),
             derived,
+            indexes_reach_frame,
         }
     }
 
     /// Whether an address of `base` plus a constant may point into this
     /// function's frame by more than an index upward from an escaped
-    /// frame address.
+    /// frame address; from semantic profile bit 90, whether it is computed
+    /// from the stack pointer at all.
     fn may_be_stack(&self, base: Base) -> bool {
         match base {
             Base::Absolute => false,
             Base::Entry(var) => Some(var) == self.sp,
-            Base::Value(id) => self
-                .derived
-                .get(id as usize)
-                .is_none_or(|&state| state == Derivation::Stack),
+            Base::Value(id) => self.derived.get(id as usize).is_none_or(|&state| {
+                state == Derivation::Stack
+                    || (self.indexes_reach_frame && state == Derivation::Indexed)
+            }),
         }
     }
 
@@ -401,24 +427,45 @@ impl Aliasing {
 /// anything but a constant. `i128::MAX` when there is none. The entry
 /// stack pointer itself counts at offset 0: stored, passed in another
 /// register or realigned, it reaches the home space above it.
-fn lowest_escape(function: &Function, sp: VarId) -> i128 {
+///
+/// `derived` (semantic profile bit 90, `stack_derived`): a value computed
+/// from the stack pointer other than by constants (a frame address plus an
+/// index, a realigned or merged stack pointer) that is stored, passed to a
+/// call or read by an effect may point anywhere in the frame, so nothing
+/// of the frame is below it: `i128::MIN`. While such a value stays among
+/// the function's pure values, every address made from it is known to be
+/// computed from the stack pointer (`Aliasing::may_be_stack`).
+fn lowest_escape(function: &Function, sp: VarId, derived: Option<&[Derivation]>) -> i128 {
     let mut lowest = i128::MAX;
-    let mut escape = |id: ValueId| {
-        if let Some((Base::Entry(var), offset)) = split(function, id)
-            && var == sp
-        {
-            lowest = lowest.min(offset);
+    let mut escape = |id: ValueId, leaves: bool| match split(function, id) {
+        Some((Base::Entry(var), offset)) => {
+            if var == sp {
+                lowest = lowest.min(offset);
+            }
+        }
+        Some((Base::Absolute, _)) => {}
+        // A chain too long to follow may be a frame address too.
+        Some((Base::Value(_), _)) | None => {
+            if leaves
+                && derived.is_some_and(|derived| {
+                    derived
+                        .get(id as usize)
+                        .is_none_or(|&state| state != Derivation::None)
+                })
+            {
+                lowest = i128::MIN;
+            }
         }
     };
     for value in &function.values {
         match &value.op {
             Op::Load { .. } => {}
-            Op::Store { v, .. } => escape(*v),
+            Op::Store { v, .. } => escape(*v, true),
             Op::Call(site) => {
                 for arg in &site.args {
                     let super::hir::ArgLoc::Register(var) = arg.loc;
                     if var != sp {
-                        escape(arg.value);
+                        escape(arg.value, true);
                     }
                 }
             }
@@ -426,7 +473,9 @@ fn lowest_escape(function: &Function, sp: VarId) -> i128 {
             Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                 if matches!(function.value(*b).op, Op::Const(_))
                     || matches!(function.value(*a).op, Op::Const(_)) => {}
-            op => op.for_each_operand(&mut escape),
+            // An intrinsic may be an effect that stores its operand.
+            op @ Op::Intrinsic { .. } => op.for_each_operand(|operand| escape(operand, true)),
+            op => op.for_each_operand(|operand| escape(operand, false)),
         }
     }
     lowest

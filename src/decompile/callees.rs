@@ -113,9 +113,13 @@ fn arc_contract_source_digest() -> &'static str {
     })
 }
 
-/// The names a library-types profile reads add the image's entry signature
-/// (`entry_signature`) and the built-in rows of `library_types::known`;
-/// bump the suffix when either changes.
+/// The evidence requested by each semantic layer is part of the cache
+/// identity. Only bit 77 reads spelling, collisions and section ownership
+/// for a named function value; bit 85 asks a Thumb callee's argument reads
+/// of its lift under the Thumb coprocessor layer
+/// (`callee_reads::thumb_coprocessor_reads`); and only bit 110 asks which
+/// function row's jumps enter an unwind part
+/// (`CalleeSource::unwind_entry_with`).
 pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_stack_store_coverage(profile);
     let Some(semantic) = super::profile::profile(profile) else {
@@ -123,24 +127,61 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     };
     let coverage = semantic.has_stack_store_coverage();
     let evidence = semantic.has_x64_call_evidence();
-    if !coverage && !evidence {
+    let code_addresses = semantic.has_code_addresses();
+    // Bits 91 and 92 read the calls a result register reaches from the
+    // callers' evidence (`return_uses::UnreadView`): a log recorded
+    // without them does not answer a profile with them, nor the reverse.
+    let float_calls = semantic.has_float_result_calls();
+    let pair_calls = semantic.has_pair_result_calls();
+    let thumb_coprocessors = semantic.has_thumb_coprocessors();
+    let owners = semantic.has_unwind_owners();
+    let pointers = semantic.has_call_pointers();
+    let widths = semantic.has_call_widths();
+    if !coverage
+        && !evidence
+        && !code_addresses
+        && !thumb_coprocessors
+        && !float_calls
+        && !pair_calls
+        && !owners
+        && !pointers
+        && !widths
+    {
         return digest;
     }
-    // New width and unwind answers require a distinct digest even on
-    // graphs for which the earlier stack-store layer was not selected.
-    type X64Digests = HashMap<(&'static str, bool, bool), &'static str>;
-    static X64_DIGESTS: OnceLock<Mutex<X64Digests>> = OnceLock::new();
-    let mut digests = X64_DIGESTS
+    type Digests = HashMap<(&'static str, [bool; 9]), &'static str>;
+    static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
+    let mut digests = DIGESTS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     digests
-        .entry((digest, coverage, evidence))
+        .entry((
+            digest,
+            [
+                coverage,
+                evidence,
+                code_addresses,
+                thumb_coprocessors,
+                float_calls,
+                pair_calls,
+                owners,
+                pointers,
+                widths,
+            ],
+        ))
         .or_insert_with(|| {
             let mut value = digest.to_owned();
             for (enabled, suffix) in [
                 (coverage, "\0stack-store-coverage/v1"),
                 (evidence, "\0x64-call-evidence/v1"),
+                (code_addresses, "\0function-value-names/v1"),
+                (thumb_coprocessors, "\0thumb-coprocessor-reads/v1"),
+                (float_calls, "\0float-result-calls/v1"),
+                (pair_calls, "\0pair-result-calls/v1"),
+                (owners, "\0unwind-branch-owners/v1"),
+                (pointers, "\0call-pointers/v1"),
+                (widths, "\0call-widths/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -669,13 +710,39 @@ impl NameSource {
 
 #[derive(Debug, Clone)]
 struct Entry {
-    /// The name as printed.
-    name: Box<str>,
-    /// The table spelling for non-Go prototype and fragment checks.
-    /// Go entries use their display name and leave this empty.
-    raw: Box<str>,
+    /// The name as printed, then the table spelling for non-Go prototype
+    /// and fragment checks (Go entries use their display name and leave
+    /// that empty): one allocation for both, in an entry of 40 bytes. An
+    /// image names tens of thousands of call targets.
+    text: Box<str>,
+    /// Where the printed name ends in `text`.
+    split: u32,
     library: Option<Box<str>>,
     source: NameSource,
+}
+
+impl Entry {
+    fn new(name: &str, raw: &str, library: Option<Box<str>>, source: NameSource) -> Self {
+        let mut text = String::with_capacity(name.len() + raw.len());
+        text.push_str(name);
+        text.push_str(raw);
+        Self {
+            text: text.into_boxed_str(),
+            split: u32::try_from(name.len()).expect("a callee name is shorter than 4 GiB"),
+            library,
+            source,
+        }
+    }
+
+    /// The name as printed.
+    fn name(&self) -> &str {
+        &self.text[..self.split as usize]
+    }
+
+    /// The table spelling, empty for a Go entry.
+    fn raw(&self) -> &str {
+        &self.text[self.split as usize..]
+    }
 }
 
 /// The names of one image's call targets.
@@ -687,6 +754,9 @@ pub struct CalleeNames {
     /// (`Image::arm32_vfp_arguments`).
     arm32_vfp_arguments: bool,
     functions: HashMap<u64, Entry>,
+    /// Selected definitions whose printed identifier is the exact table
+    /// spelling and has just one address. Sorted for value lookups.
+    exact_starts: Vec<u64>,
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
@@ -701,6 +771,9 @@ pub struct CalleeNames {
     /// What the image's own functions read of their argument registers,
     /// for a binary opened from a store (see `callee_reads`).
     reads: Option<super::callee_reads::StoredReads>,
+    /// Bits 123 and 124. Only the resolved ABI masks survive the bounded
+    /// code walk.
+    call_evidence: OnceLock<super::return_uses::call_pointers::Answers>,
     /// The bytes of the image's read-only string sections, for
     /// `CalleeSource::string_at`.
     strings: StringSections,
@@ -756,6 +829,9 @@ pub struct CalleeNames {
     /// The function a driver's `GsDriverEntry` calls with its own
     /// parameters (`forwarded_driver_entry`).
     forwarded_entry: Option<u64>,
+    /// An x86-64 ELF image that does not show the GNU C library
+    /// (`Image::elf_gnu_c_library`).
+    other_c_library: bool,
     /// The store and binary of a stored PE image, whose resources and
     /// linked `.mui` file `CalleeSource::resource_note` reads on first use.
     resources: Option<(PathBuf, String)>,
@@ -1139,6 +1215,68 @@ impl StringSections {
         Self::string_in(window, at - first, address, self.wide)
     }
 
+    /// Whether [`StringSections::string_at`] gives a string at `address`
+    /// that is not UTF-16, without building it.
+    pub(crate) fn byte_string_at(&self, address: u64) -> bool {
+        if let Some((at, bytes)) = self.block(address) {
+            return Self::byte_string_in(bytes, at, address, self.wide).unwrap_or(false);
+        }
+        let Some(capture) = self.capture.as_ref() else {
+            return false;
+        };
+        let position = self
+            .captured
+            .partition_point(|(start, ..)| *start <= address);
+        let Some(&(start, offset, len)) = position
+            .checked_sub(1)
+            .and_then(|position| self.captured.get(position))
+        else {
+            return false;
+        };
+        let Some(at) = usize::try_from(address - start).ok().filter(|at| *at < len) else {
+            return false;
+        };
+        let first = at - at.min(2);
+        let Some(from) = offset.checked_add(first as u64) else {
+            return false;
+        };
+        let mut window = [0_u8; STRING_WINDOW_BYTES];
+        // Most strings end in the first few bytes, and other data shows it
+        // holds none there.
+        for size in [64, STRING_WINDOW_BYTES] {
+            let end = len.min(first + size);
+            let window = &mut window[..end - first];
+            if capture.read_exact_at(from, window).is_err() {
+                return false;
+            }
+            let known = Self::byte_string_in(window, at - first, address, self.wide);
+            if known.is_some() || end == len {
+                return known.unwrap_or(false);
+            }
+        }
+        false
+    }
+
+    /// [`StringSections::byte_string_at`] for `bytes[at]`, the bytes as for
+    /// `string_in`, or `None` when they end before the string does.
+    fn byte_string_in(bytes: &[u8], at: usize, address: u64, wide: bool) -> Option<bool> {
+        if wide && address % 2 == 0 && *bytes.get(at + 1)? == 0 {
+            return Some(false);
+        }
+        if at >= 1 && bytes[at - 1] != 0 {
+            return Some(false);
+        }
+        let run = &bytes[at..bytes.len().min(at + MAX_LITERAL_CHARS + 1)];
+        let end = run
+            .iter()
+            .position(|byte| !matches!(byte, 0x20..=0x7e | b'\t' | b'\n' | b'\r'));
+        match end {
+            Some(end) => Some(run[end] == 0 && end >= 2),
+            None if run.len() > MAX_LITERAL_CHARS => Some(false),
+            None => None,
+        }
+    }
+
     /// Up to `max` bytes of a read-only string section from `address` on,
     /// with the byte before it (none at the section's start), for
     /// `literals`. The bytes are observed; what they spell is decided
@@ -1329,9 +1467,17 @@ fn go_abi_suffixes(candidates: &mut [(u64, NameSource, String, Option<String>)],
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The names [`display_name`] made on this thread.
+    static DISPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The printed form of a table name: the Mach-O extra underscore and an ELF
 /// symbol version removed, and a decorated C++ name shown qualified.
 pub fn display_name(raw: &str, format: &str) -> String {
+    #[cfg(test)]
+    DISPLAYED.with(|count| count.set(count.get() + 1));
     let mut name = raw;
     // A dyld cache view names a target in another image `image!symbol`
     // (`dyld_code::resolve_target`), which is kept: it says which image
@@ -1387,7 +1533,7 @@ impl CalleeNames {
     pub fn function(&self, address: u64) -> Option<(&str, NameSource)> {
         self.functions
             .get(&address)
-            .map(|entry| (&*entry.name, entry.source))
+            .map(|entry| (entry.name(), entry.source))
     }
 
     /// Every routine `crate::libid` named, with its name and rule, by
@@ -1398,7 +1544,7 @@ impl CalleeNames {
             .iter()
             .filter_map(|(&address, &rule)| {
                 let entry = self.functions.get(&address)?;
-                (entry.source == NameSource::Identified).then_some((address, &*entry.name, rule))
+                (entry.source == NameSource::Identified).then_some((address, entry.name(), rule))
             })
             .collect();
         found.sort_unstable();
@@ -1417,6 +1563,7 @@ impl CalleeNames {
             return;
         }
         let starts: Vec<u64> = self.functions.keys().copied().collect();
+        let mut aliased = BTreeSet::new();
         for start in starts {
             let Some(local) = start.checked_add(8) else {
                 continue;
@@ -1432,13 +1579,17 @@ impl CalleeNames {
                 && let Some(entry) = self.functions.get(&start).cloned()
             {
                 self.functions.insert(local, entry);
+                aliased.insert(start);
             }
         }
+        // An ELFv2 local entry carries the global entry's name. Neither
+        // address can be represented by that identifier alone.
+        self.exact_starts.retain(|start| !aliased.contains(start));
     }
 
     /// The name of the import bound to a pointer slot.
     pub fn slot(&self, address: u64) -> Option<&str> {
-        self.slots.get(&address).map(|entry| &*entry.name)
+        self.slots.get(&address).map(Entry::name)
     }
 
     /// Build the names of an image. `tables` is the store root and the
@@ -1454,26 +1605,7 @@ impl CalleeNames {
     fn build_with_tables(image: &Image, tables: Option<CalleeTables<'_>>) -> Self {
         let mut builder = Builder {
             format: image.info.format.clone(),
-            candidates: Vec::new(),
-            slots: Vec::new(),
-            objc_arc_registers: HashMap::new(),
-            darwin_stack_checks: BTreeSet::new(),
-            ordinal_exports: Vec::new(),
-            image_base: None,
-            partial: false,
-            warnings: Vec::new(),
-            data: Vec::new(),
-            data_slots: Vec::new(),
-            data_sizes: Vec::new(),
-            export_data: Vec::new(),
-            identified: Vec::new(),
-            delay_merges: Vec::new(),
-            delay_slots: HashMap::new(),
-            delay_thunks: Vec::new(),
-            guard_dispatch_starts: BTreeSet::new(),
-            guard_dispatch_slots: BTreeSet::new(),
-            pe32_thunks: Vec::new(),
-            msvc_x64_helpers: Vec::new(),
+            ..Builder::default()
         };
         builder.go(image);
         match image.info.format.as_str() {
@@ -1538,6 +1670,9 @@ impl CalleeNames {
         names.log_strings = log_strings;
         names.dyld = image.dyld_cache_view().cloned().map(DyldView);
         names.entry_signature = entry_signature(image);
+        names.other_c_library = image.info.format == "elf"
+            && image.info.architecture == "x86_64"
+            && !image.elf_gnu_c_library();
         names.runtime_starts = runtime_starts(image);
         let (cf_strings, data_sections) = match tables {
             Some(tables) if image.info.format == "macho" => macho_sections(tables),
@@ -1565,13 +1700,13 @@ impl CalleeNames {
         for (address, raw) in image.macho_stack_failure_stubs(targets) {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.functions.entry(address)
             {
-                entry.insert(Entry {
-                    name: display_name(raw, &self.format).into_boxed_str(),
-                    raw: raw.into(),
+                entry.insert(Entry::new(
+                    &display_name(raw, &self.format),
+                    raw,
                     // Match the prototype lookup used by durable Mach-O stubs.
-                    library: None,
-                    source: NameSource::ImportStub,
-                });
+                    None,
+                    NameSource::ImportStub,
+                ));
                 inserted.push(address);
             }
         }
@@ -1595,15 +1730,15 @@ impl CalleeNames {
             return None;
         }
         let contract = || {
-            objc_arc_runtime_prototype(entry.library.as_deref(), &entry.raw)
-                .or_else(|| darwin_runtime_prototype(entry.library.as_deref(), &entry.raw))
+            objc_arc_runtime_prototype(entry.library.as_deref(), entry.raw())
+                .or_else(|| darwin_runtime_prototype(entry.library.as_deref(), entry.raw()))
         };
         if self.format == "macho" && entry.source == NameSource::ImportStub {
             // The stub library is newly attached only for an exact runtime
             // binding. Reserved rows let archived profiles ignore it.
-            contract().or_else(|| self.prototype_for(entry.library.as_deref(), &entry.raw))
+            contract().or_else(|| self.prototype_for(entry.library.as_deref(), entry.raw()))
         } else {
-            self.prototype_for(entry.library.as_deref(), &entry.raw)
+            self.prototype_for(entry.library.as_deref(), entry.raw())
                 .or_else(|| (self.format == "macho").then(contract).flatten())
         }
     }
@@ -1806,7 +1941,7 @@ impl CalleeSource for CalleeNames {
         self.functions
             .get(&address)
             .filter(|entry| !entry.source.inferred())
-            .map(|entry| entry.name.to_string())
+            .map(|entry| entry.name().to_string())
             .or_else(|| {
                 (!self.functions.contains_key(&address))
                     .then(|| self.dyld_target(address))
@@ -1818,11 +1953,11 @@ impl CalleeSource for CalleeNames {
         self.functions
             .get(&address)
             .filter(|entry| entry.source.inferred())
-            .map(|entry| entry.name.to_string())
+            .map(|entry| entry.name().to_string())
     }
 
     fn slot_name(&self, slot: u64) -> Option<String> {
-        self.slots.get(&slot).map(|entry| entry.name.to_string())
+        self.slots.get(&slot).map(|entry| entry.name().to_string())
     }
 
     fn darwin_stack_check_slot(&self, slot: u64) -> bool {
@@ -1851,7 +1986,7 @@ impl CalleeSource for CalleeNames {
             return None;
         }
         let contract = self.objc_arc_registers.get(&address).copied()?;
-        (ObjcArcRegister::from_symbol(&entry.raw) == Some(contract)).then_some(contract)
+        (ObjcArcRegister::from_symbol(entry.raw()) == Some(contract)).then_some(contract)
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
@@ -1871,7 +2006,7 @@ impl CalleeSource for CalleeNames {
         self.functions
             .get(&address)
             .filter(|entry| entry.source.defines())
-            .map(|entry| entry.name.to_string())
+            .map(|entry| entry.name().to_string())
     }
 
     fn function_start(&self, address: u64) -> Option<(String, bool)> {
@@ -1892,7 +2027,7 @@ impl CalleeSource for CalleeNames {
         if !self.delay_merges.contains(&merge) || !self.delay_rows.contains(&row) {
             return None;
         }
-        self.slots.get(&row).map(|entry| entry.name.to_string())
+        self.slots.get(&row).map(|entry| entry.name().to_string())
     }
 
     fn delay_thunk(&self, entry: u64) -> Option<(u64, u64)> {
@@ -1925,6 +2060,17 @@ impl CalleeSource for CalleeNames {
         x64_evidence: bool,
     ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
         self.reads.as_ref()?.unwind_entry_for(entry, x64_evidence)
+    }
+
+    fn unwind_entry_with(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        branch_owner: bool,
+    ) -> Option<Arc<super::unwind_parts::UnwindEntry>> {
+        self.reads
+            .as_ref()?
+            .unwind_entry_with(entry, x64_evidence, branch_owner)
     }
 
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
@@ -1996,7 +2142,7 @@ impl CalleeSource for CalleeNames {
         // `cold`); the split-fragment spelling is a C compiler's.
         Some(if entry.source == NameSource::GoRuntime {
             calls::Start::Go
-        } else if calls::is_split_fragment(&entry.raw) {
+        } else if calls::is_split_fragment(entry.raw()) {
             calls::Start::Fragment
         } else {
             calls::Start::Function
@@ -2005,6 +2151,14 @@ impl CalleeSource for CalleeNames {
 
     fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
         match *callee {
+            // The library-types pass's question, which no call asks.
+            _ if *callee == super::library_types::C_LIBRARY_QUERY => {
+                self.other_c_library.then_some(Prototype {
+                    parameters: 0,
+                    variadic: false,
+                    row: super::library_types::OTHER_C_LIBRARY_ROW,
+                })
+            }
             Callee::Import {
                 library,
                 name: Some(name),
@@ -2046,12 +2200,11 @@ impl CalleeSource for CalleeNames {
             }),
             // A routine a library rule identified has its library's
             // declaration: the parameter count the rule's routine declares.
-            Callee::Address(address)
-                if self
-                    .functions
-                    .get(&address)
-                    .is_some_and(|entry| entry.source == NameSource::Identified) =>
-            {
+            Callee::Address(address) => {
+                let entry = self.functions.get(&address)?;
+                if entry.source != NameSource::Identified {
+                    return self.library_prototype(entry);
+                }
                 self.identified
                     .get(&address)
                     .and_then(|rule| crate::libid::parameters(rule))
@@ -2061,10 +2214,6 @@ impl CalleeSource for CalleeNames {
                         row: u32::MAX,
                     })
             }
-            Callee::Address(address) => self
-                .functions
-                .get(&address)
-                .and_then(|entry| self.library_prototype(entry)),
             Callee::Slot(slot) => self
                 .slots
                 .get(&slot)
@@ -2082,7 +2231,7 @@ impl CalleeSource for CalleeNames {
             matches!(
                 entry.source,
                 NameSource::ImportStub | NameSource::ImportSlot
-            ) && objc_arc_runtime_returns_void(entry.library.as_deref(), &entry.raw)
+            ) && objc_arc_runtime_returns_void(entry.library.as_deref(), entry.raw())
         })
     }
 
@@ -2127,11 +2276,35 @@ impl CalleeSource for CalleeNames {
         self.reads.as_ref()?.body_signature(address, profile, self)
     }
 
+    fn call_pointers(&self, address: u64) -> u16 {
+        self.call_evidence().pointers(address)
+    }
+
+    fn call_widths(&self, address: u64) -> u16 {
+        self.call_evidence().widths(address)
+    }
+
     fn unread_result(
         &self,
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.reads.as_ref()?.unread_result(address)
+        self.unread_result_viewed(address, Default::default())
+    }
+
+    fn unread_result_viewed(
+        &self,
+        address: u64,
+        view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        // The calls a floating-point register reaches cost a walk of each
+        // callee: only a question that reads them pays for it.
+        let reads = self.reads.as_ref()?;
+        let answer = if view.float_calls {
+            reads.unread_result_with_float_calls(address)
+        } else {
+            reads.unread_result(address)
+        };
+        super::return_uses::visible_unread_result(answer, view)
     }
 
     fn second_result(
@@ -2149,11 +2322,29 @@ impl CalleeSource for CalleeNames {
         &self,
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
-        self.reads.as_ref()?.unread_result_handed_on(address)
+        self.unread_result_handed_on_viewed(address, Default::default())
+    }
+
+    fn unread_result_handed_on_viewed(
+        &self,
+        address: u64,
+        view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        let reads = self.reads.as_ref()?;
+        let answer = if view.float_calls {
+            reads.unread_result_handed_on_with_float_calls(address)
+        } else {
+            reads.unread_result_handed_on(address)
+        };
+        super::return_uses::visible_unread_result(answer, view)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {
         self.strings.string_at(address)
+    }
+
+    fn byte_string_at(&self, address: u64) -> bool {
+        self.strings.byte_string_at(address)
     }
 
     fn data_name(&self, address: u64) -> Option<String> {
@@ -2178,6 +2369,21 @@ impl CalleeSource for CalleeNames {
 }
 
 impl CalleeNames {
+    fn call_evidence(&self) -> &super::return_uses::call_pointers::Answers {
+        self.call_evidence.get_or_init(|| {
+            let Some(reads) = &self.reads else {
+                return Default::default();
+            };
+            let Some(index) = reads.caller_index() else {
+                return Default::default();
+            };
+            let Some(image) = reads.image() else {
+                return Default::default();
+            };
+            index.pointer_arguments(self, &self.runtime_starts, image)
+        })
+    }
+
     /// The callee-types layer's stored reader of this image's function
     /// bodies (`CalleeSource::body_signature`), when the names were read
     /// from a store.
@@ -2191,7 +2397,7 @@ impl CalleeNames {
         if let Some(entry) = self.functions.get(&address) {
             if entry.source == NameSource::ImportStub {
                 return Some(super::names::AddressName::ImportThunk(
-                    entry.name.to_string(),
+                    entry.name().to_string(),
                 ));
             }
             // Any other name a table or the code gives the start is the
@@ -2240,6 +2446,37 @@ fn macho_sections(tables: CalleeTables<'_>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>
 }
 
 impl super::literals::LiteralSource for CalleeNames {
+    fn function_value(&self, address: u64) -> super::literals::FunctionValue {
+        use super::literals::FunctionValue;
+        if self.address_book.is_data(address) {
+            // A Mach-O section symbol can be in __TEXT without being code.
+            return FunctionValue::Data;
+        }
+        let Some(entry) = self
+            .functions
+            .get(&address)
+            .filter(|entry| entry.source.defines())
+        else {
+            // An unnamed runtime start already spells its address.
+            return FunctionValue::Exact;
+        };
+        if self.exact_starts.binary_search(&address).is_err() {
+            return FunctionValue::Address;
+        }
+        // A real symbol may also spell a different entry's generated name.
+        if let Some(other) = entry
+            .name()
+            .strip_prefix("sub_")
+            .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+            && other != address
+            && (self.functions.contains_key(&other)
+                || self.runtime_starts.binary_search(&other).is_ok())
+        {
+            return FunctionValue::Address;
+        }
+        FunctionValue::Exact
+    }
+
     fn string_window(&self, address: u64, max: usize) -> Option<super::literals::StringWindow> {
         self.strings.window(address, max)
     }
@@ -2906,6 +3143,51 @@ fn authenticated_stub_contract(
     (slot_name == table_name).then(|| (table_name.to_owned(), library.clone()))
 }
 
+/// The stubs and pointer slots the Mach-O indirect symbol table binds.
+fn macho_indirect_bindings(
+    tables: CalleeTables<'_>,
+) -> anyhow::Result<Option<(Vec<crate::symbols::IndirectBinding>, bool)>> {
+    match tables {
+        CalleeTables::Stored(root, snapshot) => {
+            crate::symbols::macho_indirect_bindings(root, snapshot, MAX_BINDINGS)
+        }
+        CalleeTables::Compact(bytes) => crate::symbols::macho_indirect_bindings_from_source(
+            &mut Source::from_owned(Arc::clone(bytes)),
+            MAX_BINDINGS,
+        ),
+    }
+}
+
+/// The slots among `bindings`, the binds of `fixups`, that hold exactly the
+/// Darwin stack-check import of an unencrypted arm64e image.
+fn darwin_stack_check_slots(
+    image: &Image,
+    fixups: &crate::macho_fixups::FixupTable,
+    bindings: &[(u64, &str, Option<&str>)],
+) -> Vec<u64> {
+    let stack_check = |name: &str, library: Option<&str>| {
+        name == darwin_stack_check::SYMBOL && library == Some(darwin_stack_check::LIBSYSTEM)
+    };
+    let check_stack = image.info.encryption.is_none()
+        && image.info.architecture == "aarch64"
+        && bindings
+            .iter()
+            .any(|&(_, name, library)| stack_check(name, library))
+        && image
+            .read_mapped_bytes(fixups.image_base, 28)
+            .is_ok_and(|header| darwin_stack_check::valid_header(&header.bytes));
+    if !check_stack {
+        return Vec::new();
+    }
+    bindings
+        .iter()
+        .filter(|&&(slot, name, library)| {
+            stack_check(name, library) && darwin_stack_check::exact_system_binding(fixups, slot)
+        })
+        .map(|&(slot, ..)| slot)
+        .collect()
+}
+
 fn verified_objc_arc_stub(image: &Image, address: u64, raw: &str) -> Option<ObjcArcRegister> {
     use crate::macho_fixups::{FixupSource, FixupStatus, FixupTarget, PacKey, PointerAuth};
 
@@ -2943,6 +3225,114 @@ fn verified_objc_arc_stub(image: &Image, address: u64, raw: &str) -> Option<Objc
         .then_some(contract)
 }
 
+fn entry_name(raw: &str, format: &str, source: NameSource) -> String {
+    match source {
+        NameSource::GoRuntime => go_identifier(raw),
+        _ => display_name(raw, format),
+    }
+}
+
+/// [`exact_function_starts_named`], making every printed name it reads.
+#[cfg(test)]
+fn exact_function_starts<'a>(
+    format: &str,
+    candidates: &[(u64, NameSource, String, Option<String>)],
+    objects: impl Iterator<Item = (u64, &'a str)>,
+) -> Vec<u64> {
+    exact_function_starts_named(
+        format,
+        candidates,
+        &[],
+        objects.map(|(address, raw)| (address, raw, None)),
+    )
+}
+
+/// Use the same source precedence as direct calls. Do this before dropping
+/// aliases at each address and before discarding the raw Go spellings.
+/// Only potential exact identifiers need an index. Its keys borrow the
+/// bounded table text and the resulting list retains no extra name strings.
+///
+/// The printed names the caller already made are reused: `displayed[i]`
+/// is that of `candidates[i]`, and an object's is its third field, when
+/// given. A name not given is made here, and only when some identifier is
+/// at stake: demangling is most of the work of the names. The order the
+/// rows are read in does not change the answer: a row only removes
+/// identifiers, each by the address it keeps.
+fn exact_function_starts_named<'a>(
+    format: &str,
+    candidates: &[(u64, NameSource, String, Option<String>)],
+    displayed: &[Option<Box<str>>],
+    objects: impl Iterator<Item = (u64, &'a str, Option<&'a str>)>,
+) -> Vec<u64> {
+    let mut owners = HashMap::new();
+    for rows in candidates.chunk_by(|a, b| a.0 == b.0) {
+        let (address, source, raw, _) = &rows[0];
+        if source.defines() && super::literals::identifier(raw) {
+            owners.insert(raw.as_str(), *address);
+        }
+    }
+    if owners.is_empty() {
+        return Vec::new();
+    }
+    // Repeated rows at the same address are harmless. Check aliases,
+    // data and imports against both the original and displayed spellings.
+    let mut observe = |address, raw: &str, displayed: &str, selected: bool| {
+        let bounded;
+        let displayed = if displayed.len() > MAX_NAME_BYTES {
+            // Function values use the same bounded C spelling as calls.
+            bounded = c_identifier(displayed);
+            bounded.as_str()
+        } else {
+            displayed
+        };
+        if (selected && raw != displayed) || owners.get(raw).is_some_and(|&owner| owner != address)
+        {
+            owners.remove(raw);
+        }
+        if owners.get(displayed).is_some_and(|&owner| owner != address) {
+            owners.remove(displayed);
+        }
+    };
+    let mut first = 0;
+    for rows in candidates.chunk_by(|a, b| a.0 == b.0) {
+        for (index, (address, source, raw, _)) in rows.iter().enumerate() {
+            match displayed.get(first + index).and_then(Option::as_deref) {
+                Some(name) => observe(*address, raw, name, index == 0),
+                None => observe(*address, raw, &entry_name(raw, format, *source), index == 0),
+            }
+        }
+        first += rows.len();
+    }
+    for (address, raw, name) in objects {
+        match name {
+            Some(name) => observe(address, raw, name, false),
+            None => observe(address, raw, &display_name(raw, format), false),
+        }
+    }
+    let mut starts: Vec<u64> = owners.into_values().collect();
+    starts.sort_unstable();
+    starts
+}
+
+/// The printed name of each row that is the first of its address in
+/// `rows` (sorted by address), the one kept; none for the others.
+fn first_row_names<T>(
+    rows: &[T],
+    address: impl Fn(&T) -> u64,
+    name: impl Fn(&T) -> String,
+) -> Vec<Option<Box<str>>> {
+    let mut previous = None;
+    rows.iter()
+        .map(|row| {
+            let here = address(row);
+            let first = previous != Some(here);
+            previous = Some(here);
+            first.then(|| name(row).into_boxed_str())
+        })
+        .collect()
+}
+
+#[derive(Default)]
 struct Builder {
     format: String,
     /// (address, source, raw name, library) of every function name found.
@@ -2959,6 +3349,8 @@ struct Builder {
     warnings: Vec<String>,
     /// Data objects the symbol tables name: `(address, raw name)`.
     data: Vec<(u64, String)>,
+    /// Untyped and absolute symbols occupy names without proving a type.
+    untyped: Vec<(u64, String)>,
     /// Import slots bound to data objects: `(slot, raw name)`.
     data_slots: Vec<(u64, String)>,
     /// `(start, size)` of the data objects of `data` whose symbol gives a size.
@@ -3961,6 +4353,9 @@ impl Builder {
                         }
                     }
                     if !function || address == 0 {
+                        if matches!(row.kind, "none" | "absolute" | "other") && address != 0 {
+                            self.untyped.push((address, row.name));
+                        }
                         continue;
                     }
                     let source = if row.binding == "local" {
@@ -3980,18 +4375,7 @@ impl Builder {
             Err(error) => self.warn(format!("symbol tables were not read: {error:#}")),
         }
         if macho {
-            let bindings = match tables {
-                CalleeTables::Stored(root, snapshot) => {
-                    crate::symbols::macho_indirect_bindings(root, snapshot, MAX_BINDINGS)
-                }
-                CalleeTables::Compact(bytes) => {
-                    crate::symbols::macho_indirect_bindings_from_source(
-                        &mut Source::from_owned(Arc::clone(bytes)),
-                        MAX_BINDINGS,
-                    )
-                }
-            };
-            match bindings {
+            match macho_indirect_bindings(tables) {
                 Ok(Some((bindings, partial))) => {
                     if partial {
                         self.warn("Mach-O indirect symbols were read partially".to_owned());
@@ -4020,23 +4404,9 @@ impl Builder {
             // is one; a call through it is the variable's accessor.
             if let Some(fixups) = image.macho_fixups() {
                 let bindings = crate::macho_fixups::bound_slots(&fixups, MAX_BINDINGS);
-                let check_stack = image.info.encryption.is_none()
-                    && image.info.architecture == "aarch64"
-                    && bindings.iter().any(|&(_, name, library)| {
-                        name == darwin_stack_check::SYMBOL
-                            && library == Some(darwin_stack_check::LIBSYSTEM)
-                    })
-                    && image
-                        .read_mapped_bytes(fixups.image_base, 28)
-                        .is_ok_and(|header| darwin_stack_check::valid_header(&header.bytes));
+                self.darwin_stack_checks
+                    .extend(darwin_stack_check_slots(image, &fixups, &bindings));
                 for (slot, name, library) in bindings {
-                    if check_stack
-                        && name == darwin_stack_check::SYMBOL
-                        && library == Some(darwin_stack_check::LIBSYSTEM)
-                        && darwin_stack_check::exact_system_binding(&fixups, slot)
-                    {
-                        self.darwin_stack_checks.insert(slot);
-                    }
                     self.slots
                         .push((slot, name.to_owned(), library.map(str::to_owned)));
                 }
@@ -4222,14 +4592,18 @@ impl Builder {
         }
     }
 
-    fn finish(mut self, image: &Image) -> CalleeNames {
-        // One name per address: the most authoritative source, then the
-        // smallest name, so the choice does not depend on table order.
+    /// Order the candidates so that the first row at each address is the
+    /// one an image's names keep: the most authoritative source, then the
+    /// smallest name, so the choice does not depend on table order.
+    fn order_candidates(&mut self) {
         self.candidates
             .sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
         go_abi_suffixes(&mut self.candidates, &self.format);
-        self.candidates.dedup_by_key(|candidate| candidate.0);
-        self.slots.sort();
+    }
+
+    /// Keep the stack-check slots that no other row names otherwise. Reads
+    /// every row of a slot: `slots` is sorted and not yet deduplicated.
+    fn keep_exact_darwin_stack_checks(&mut self) {
         self.darwin_stack_checks.retain(|slot| {
             let index = self.slots.partition_point(|row| row.0 < *slot);
             self.slots[index..]
@@ -4242,8 +4616,86 @@ impl Builder {
                             .is_none_or(|library| library == darwin_stack_check::LIBSYSTEM)
                 })
         });
-        self.slots.dedup_by_key(|slot| slot.0);
+    }
+
+    /// The profile-selection answers of the rows read, as [`Self::finish`]
+    /// keeps them (see [`ProfileCallees`]); no name is printed.
+    fn profile_callees(mut self) -> ProfileCallees {
+        self.order_candidates();
+        self.slots.sort();
+        self.keep_exact_darwin_stack_checks();
+        let candidates = &self.candidates;
+        // `CalleeNames::objc_arc_register`: the row kept at the address is
+        // the import stub whose spelling is the verified entry.
+        let objc_arc_registers = self
+            .objc_arc_registers
+            .into_iter()
+            .filter(|&(address, contract)| {
+                let first = candidates.partition_point(|row| row.0 < address);
+                candidates.get(first).is_some_and(|(at, source, raw, _)| {
+                    *at == address
+                        && *source == NameSource::ImportStub
+                        && ObjcArcRegister::from_symbol(raw) == Some(contract)
+                })
+            })
+            .collect();
+        ProfileCallees {
+            objc_arc_registers,
+            darwin_stack_checks: self.darwin_stack_checks,
+        }
+    }
+
+    fn finish(mut self, image: &Image) -> CalleeNames {
+        // One name per address (`order_candidates`).
+        self.order_candidates();
         let format = self.format.clone();
+        self.slots.sort();
+        // Each printed name is made once (demangling is most of the time
+        // the names take): the check of exact starts reads the ones the
+        // maps below keep.
+        let candidate_names = first_row_names(
+            &self.candidates,
+            |row| row.0,
+            |(_, source, raw, _)| entry_name(raw, &format, *source),
+        );
+        let slot_names = first_row_names(
+            &self.slots,
+            |row| row.0,
+            |(_, raw, _)| entry_name(raw, &format, NameSource::ImportSlot),
+        );
+        let display = |rows: &[(u64, String)]| -> Vec<Box<str>> {
+            rows.iter()
+                .map(|(_, raw)| display_name(raw, &format).into_boxed_str())
+                .collect()
+        };
+        let data_names = display(&self.data);
+        let data_slot_names = display(&self.data_slots);
+        let export_names = display(&self.export_data);
+        let exact_starts = exact_function_starts_named(
+            &format,
+            &self.candidates,
+            &candidate_names,
+            self.slots
+                .iter()
+                .zip(&slot_names)
+                .map(|((address, raw, _), name)| (*address, raw.as_str(), name.as_deref()))
+                .chain(
+                    self.data
+                        .iter()
+                        .zip(&data_names)
+                        .chain(self.data_slots.iter().zip(&data_slot_names))
+                        .chain(self.export_data.iter().zip(&export_names))
+                        .map(|((address, raw), name)| (*address, raw.as_str(), Some(&**name))),
+                )
+                .chain(
+                    self.untyped
+                        .iter()
+                        .map(|(address, raw)| (*address, raw.as_str(), None)),
+                ),
+        );
+        self.candidates.dedup_by_key(|candidate| candidate.0);
+        self.keep_exact_darwin_stack_checks();
+        self.slots.dedup_by_key(|slot| slot.0);
         // Extents of named data, for `literals`: one per start.
         let mut data_extents: Vec<(u64, u64)> = self
             .data_sizes
@@ -4252,35 +4704,50 @@ impl Builder {
             .collect();
         data_extents.sort_unstable();
         data_extents.dedup_by_key(|extent| extent.0);
-        let entry = |raw: String, library: Option<String>, source| Entry {
-            name: match source {
-                NameSource::GoRuntime => go_identifier(&raw),
-                _ => display_name(&raw, &format),
-            }
-            .into_boxed_str(),
-            raw: if source == NameSource::GoRuntime {
-                Box::default()
-            } else {
-                raw.into_boxed_str()
-            },
-            library: library.map(String::into_boxed_str),
-            source,
+        let entry = |raw: String, name: Box<str>, library: Option<String>, source| {
+            Entry::new(
+                &name,
+                if source == NameSource::GoRuntime {
+                    ""
+                } else {
+                    &raw
+                },
+                library.map(String::into_boxed_str),
+                source,
+            )
         };
-        let functions = self
-            .candidates
-            .into_iter()
-            .map(|(address, source, raw, library)| (address, entry(raw, library, source)))
-            .collect();
-        let slots = self
-            .slots
-            .into_iter()
-            .map(|(address, raw, library)| (address, entry(raw, library, NameSource::ImportSlot)))
-            .collect();
+        // One entry per address, the row kept above with the name made for
+        // it. The maps are sized for their rows, as collecting them was.
+        let mut functions = HashMap::with_capacity(self.candidates.len());
+        functions.extend(
+            self.candidates
+                .into_iter()
+                .zip(candidate_names.into_iter().flatten())
+                .map(|((address, source, raw, library), name)| {
+                    (address, entry(raw, name, library, source))
+                }),
+        );
+        let mut slots = HashMap::with_capacity(self.slots.len());
+        slots.extend(
+            self.slots
+                .into_iter()
+                .zip(slot_names.into_iter().flatten())
+                .map(|((address, raw, library), name)| {
+                    (address, entry(raw, name, library, NameSource::ImportSlot))
+                }),
+        );
+        let named = |rows: Vec<(u64, String)>, names: Vec<Box<str>>| {
+            rows.into_iter()
+                .zip(names)
+                .map(|((address, _), name)| (address, name))
+                .collect()
+        };
         CalleeNames {
             format: image.info.format.clone(),
             architecture: image.info.architecture.clone(),
             arm32_vfp_arguments: image.arm32_vfp_arguments(),
             functions,
+            exact_starts,
             slots,
             objc_arc_registers: self.objc_arc_registers,
             darwin_stack_checks: self.darwin_stack_checks,
@@ -4289,15 +4756,12 @@ impl Builder {
             partial: self.partial,
             warnings: self.warnings,
             reads: None,
+            call_evidence: OnceLock::new(),
             strings: StringSections::default(),
             log_strings: StringSections::default(),
             dyld: None,
             dyld_resolved: Mutex::default(),
-            data: self
-                .data
-                .into_iter()
-                .map(|(address, raw)| (address, display_name(&raw, &format).into_boxed_str()))
-                .collect(),
+            data: named(self.data, data_names),
             identified: self.identified.into_iter().collect(),
             delay_merges: self.delay_merges.into_iter().collect(),
             delay_rows: self.delay_slots.into_keys().collect(),
@@ -4306,19 +4770,12 @@ impl Builder {
             guard_dispatch_slots: self.guard_dispatch_slots,
             pe32_thunks: self.pe32_thunks.into_iter().collect(),
             msvc_x64_helpers: self.msvc_x64_helpers.into_iter().collect(),
-            data_slots: self
-                .data_slots
-                .into_iter()
-                .map(|(slot, raw)| (slot, display_name(&raw, &format).into_boxed_str()))
-                .collect(),
+            data_slots: named(self.data_slots, data_slot_names),
             data_extents,
-            data_exports: self
-                .export_data
-                .into_iter()
-                .map(|(address, raw)| (address, display_name(&raw, &format).into_boxed_str()))
-                .collect(),
+            data_exports: named(self.export_data, export_names),
             entry_signature: None,
             forwarded_entry: None,
+            other_c_library: false,
             resources: None,
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
@@ -4490,48 +4947,258 @@ fn stored_snapshot_is_verified(root: &Path, binary_id: &str) -> Result<(), Strin
     }
 }
 
+/// Values built once per process for a store and binary, at most
+/// [`MAX_CACHED_IMAGES`] of them.
+type Remembered<T> = Mutex<Vec<(String, Arc<OnceLock<Arc<T>>>)>>;
+
 fn cache() -> &'static Mutex<Vec<(String, Slot)>> {
     static CACHE: OnceLock<Mutex<Vec<(String, Slot)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// The names of a stored binary's call targets, built once per process.
-/// `image` is an open handle of the same binary, when the caller has one.
-/// An image that cannot be opened has no names.
-pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<CalleeNames> {
-    // Keyed by store and binary: one process (the MCP server, a test run)
-    // may hold several stores.
-    let key = format!("{}\0{binary_id}", root.display());
-    let slot: Slot = {
-        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+/// Keyed by store and binary: one process (the MCP server, a test run) may
+/// hold several stores.
+fn binary_key(root: &Path, binary_id: &str) -> String {
+    format!("{}\0{binary_id}", root.display())
+}
+
+/// The value `cache` holds for `key`, built by `build` on first use. A
+/// value `build` reports as not opened is not remembered.
+fn remembered<T>(cache: &Remembered<T>, key: String, build: impl FnOnce() -> (T, bool)) -> Arc<T> {
+    let slot = {
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
         match cache.iter().find(|(id, _)| *id == key) {
             Some((_, slot)) => slot.clone(),
             None => {
                 if cache.len() >= MAX_CACHED_IMAGES {
                     cache.remove(0);
                 }
-                let slot: Slot = Arc::default();
+                let slot: Arc<OnceLock<Arc<T>>> = Arc::default();
                 cache.push((key.clone(), slot.clone()));
                 slot
             }
         }
     };
     let mut opened = true;
-    let names = slot
+    let value = slot
         .get_or_init(|| {
-            let (names, ok) = build_stored(root, binary_id, image, None);
+            let (value, ok) = build();
             opened = ok;
-            Arc::new(names)
+            Arc::new(value)
         })
         .clone();
     if !opened {
         // A snapshot or image that could not be opened (a transient I/O
         // error, a binary stored after this call) is not remembered: the
         // next call reads the tables again.
-        let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
         cache.retain(|(id, cached)| !(*id == key && Arc::ptr_eq(cached, &slot)));
     }
-    names
+    value
+}
+
+/// The names of a stored binary's call targets, built once per process.
+/// `image` is an open handle of the same binary, when the caller has one.
+/// An image that cannot be opened has no names.
+pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<CalleeNames> {
+    remembered(cache(), binary_key(root, binary_id), || {
+        build_stored(root, binary_id, image, None)
+    })
+}
+
+/// The answers that choose the semantic profile of a Mach-O AArch64 graph
+/// from its image's callees (`profile::for_graph_with_callees`): the call
+/// targets that are verified libobjc ARC import stubs (`objc_arc_register`)
+/// and the verified Darwin stack-check slots (`darwin_stack_check_slot`).
+/// They are made from the rows [`CalleeNames`] reads them from
+/// (`Builder::go`, `Builder::symbols`) and kept by the same precedence, so
+/// each answer is the one [`CalleeNames`] gives; no name is printed and no
+/// metadata, string or constant data is read.
+#[derive(Debug, Default)]
+pub(crate) struct ProfileCallees {
+    objc_arc_registers: HashMap<u64, ObjcArcRegister>,
+    darwin_stack_checks: BTreeSet<u64>,
+}
+
+impl ProfileCallees {
+    /// As `CalleeNames::build_with_tables` reads a Mach-O image: every row
+    /// that can rank at or above an import stub comes from these readers.
+    fn build(image: &Image, tables: CalleeTables<'_>) -> Self {
+        let mut builder = Builder {
+            format: image.info.format.clone(),
+            ..Builder::default()
+        };
+        builder.go(image);
+        builder.symbols(image, tables);
+        builder.profile_callees()
+    }
+}
+
+impl CalleeSource for ProfileCallees {
+    fn darwin_stack_check_slot(&self, slot: u64) -> bool {
+        self.darwin_stack_checks.contains(&slot)
+    }
+
+    fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
+        self.objc_arc_registers.get(&address).copied()
+    }
+}
+
+/// Whether `Builder::macho_stubs` verifies any stub the indirect symbol
+/// table binds as a libobjc ARC entry. Read without the symbol table, which
+/// only decides whether the names keep such a stub.
+fn any_verified_arc_stub(image: &Image, tables: CalleeTables<'_>) -> bool {
+    image.info.format == "macho"
+        && crate::aarch64::is_aarch64(&image.info.architecture)
+        && matches!(
+            macho_indirect_bindings(tables),
+            Ok(Some((bindings, _))) if bindings.iter().any(|binding| {
+                binding.stub
+                    && verified_objc_arc_stub(image, binding.address, &binding.name).is_some()
+            })
+        )
+}
+
+/// Whether `Builder::symbols` reads any stack-check slot from the image's
+/// binds. Read without the other slot rows, which only decide whether the
+/// names keep such a slot.
+fn any_stack_check_slot(image: &Image, _: CalleeTables<'_>) -> bool {
+    image.info.format == "macho"
+        && image.macho_fixups().is_some_and(|fixups| {
+            let bindings = crate::macho_fixups::bound_slots(&fixups, MAX_BINDINGS);
+            !darwin_stack_check_slots(image, &fixups, &bindings).is_empty()
+        })
+}
+
+/// What profile selection has learned of a stored binary's callees, kept
+/// once per process. Each part is read when a selection first asks for it:
+/// no graph without a stack-check call reads the image's binds.
+#[derive(Debug, Default)]
+pub(crate) struct ProfileParts {
+    /// Whether any stub is a verified ARC entry (`any_verified_arc_stub`).
+    arc_stubs: OnceLock<bool>,
+    /// Whether any slot is the stack check (`any_stack_check_slot`).
+    stack_checks: OnceLock<bool>,
+    /// The answers the names keep, read only once a part found a fact.
+    kept: OnceLock<ProfileCallees>,
+}
+
+fn profile_cache() -> &'static Remembered<ProfileParts> {
+    static CACHE: OnceLock<Remembered<ProfileParts>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// The callee answers that select the semantic profile of a stored
+/// binary's graph (`pipeline::current_profile_for_graph`). It answers
+/// nothing else: a decompilation is rendered with the image's
+/// [`CalleeNames`].
+pub(crate) enum ProfileSource<'a> {
+    /// The image's names, when this process has built them.
+    Names(Arc<CalleeNames>),
+    /// The same answers, read as they are asked for.
+    Parts {
+        root: &'a Path,
+        binary_id: &'a str,
+        parts: Arc<ProfileParts>,
+        /// The stored snapshot and its image, opened on first need; `None`
+        /// when they cannot be: then nothing is found and nothing is
+        /// remembered, as names that cannot be built hold none.
+        image: std::cell::OnceCell<Option<(PathBuf, Box<Image>)>>,
+    },
+}
+
+/// See [`ProfileSource`].
+pub(crate) fn for_profile<'a>(root: &'a Path, binary_id: &'a str) -> ProfileSource<'a> {
+    let key = binary_key(root, binary_id);
+    let built = {
+        let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+        cache
+            .iter()
+            .find(|(id, _)| *id == key)
+            .and_then(|(_, slot)| slot.get().cloned())
+    };
+    match built {
+        Some(names) => ProfileSource::Names(names),
+        None => ProfileSource::Parts {
+            root,
+            binary_id,
+            parts: remembered(profile_cache(), key, || (ProfileParts::default(), true)),
+            image: std::cell::OnceCell::new(),
+        },
+    }
+}
+
+impl ProfileSource<'_> {
+    /// The kept answers, when the part `found` (which `check` reads) holds
+    /// a fact; `None` when it holds none or the image cannot be opened.
+    fn kept(
+        &self,
+        found: impl Fn(&ProfileParts) -> &OnceLock<bool>,
+        check: fn(&Image, CalleeTables<'_>) -> bool,
+    ) -> Option<&ProfileCallees> {
+        let Self::Parts {
+            root,
+            binary_id,
+            parts,
+            image,
+        } = self
+        else {
+            return None;
+        };
+        let opened = || {
+            image
+                .get_or_init(|| {
+                    // Opened as `build_stored` opens a binary without a handle.
+                    let snapshot = crate::store::open_snapshot(root, binary_id).ok()?;
+                    match crate::lookup::open_image(&snapshot, |path| {
+                        crate::native_view::ImageSource::resolve_in_store(root, path)
+                    }) {
+                        Ok(crate::lookup::OpenedImage::Image(image)) => Some((snapshot, image)),
+                        _ => None,
+                    }
+                })
+                .as_ref()
+                .map(|(snapshot, image)| (&**image, CalleeTables::Stored(root, snapshot)))
+        };
+        let found = found(parts);
+        let any = match found.get() {
+            Some(&any) => any,
+            None => {
+                let (image, tables) = opened()?;
+                let any = check(image, tables);
+                let _ = found.set(any);
+                any
+            }
+        };
+        if !any {
+            return None;
+        }
+        if parts.kept.get().is_none() {
+            let (image, tables) = opened()?;
+            let _ = parts.kept.set(ProfileCallees::build(image, tables));
+        }
+        parts.kept.get()
+    }
+}
+
+impl CalleeSource for ProfileSource<'_> {
+    fn darwin_stack_check_slot(&self, slot: u64) -> bool {
+        match self {
+            Self::Names(names) => names.darwin_stack_check_slot(slot),
+            Self::Parts { .. } => self
+                .kept(|parts| &parts.stack_checks, any_stack_check_slot)
+                .is_some_and(|kept| kept.darwin_stack_check_slot(slot)),
+        }
+    }
+
+    fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
+        match self {
+            Self::Names(names) => names.objc_arc_register(address),
+            Self::Parts { .. } => self
+                .kept(|parts| &parts.arc_stubs, any_verified_arc_stub)?
+                .objc_arc_register(address),
+        }
+    }
 }
 
 /// The names of a stored binary, and whether its snapshot and image opened.
@@ -4601,12 +5268,12 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
     };
     names.functions.insert(
         address,
-        Entry {
-            name: display_name(symbol, "macho").into_boxed_str(),
-            raw: symbol.into(),
-            library: Some("/usr/lib/libobjc.A.dylib".into()),
-            source: NameSource::ImportStub,
-        },
+        Entry::new(
+            &display_name(symbol, "macho"),
+            symbol,
+            Some("/usr/lib/libobjc.A.dylib".into()),
+            NameSource::ImportStub,
+        ),
     );
     names.objc_arc_registers.insert(address, contract);
     let slot: Slot = Arc::default();
@@ -4615,6 +5282,26 @@ pub(crate) fn prime_macho_arc_stub_for_tests(
     let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
     cache.retain(|(id, _)| *id != key);
     cache.push((key, slot));
+}
+
+#[cfg(test)]
+pub(super) fn literal_fixture(symbols: &[(u64, &str)], data: &[(u64, u64)]) -> CalleeNames {
+    let image = Image::open_snapshot_bytes(
+        Path::new("symbols.elf"),
+        crate::strings::fixtures::elf64_code(&[0xc3]).into(),
+    )
+    .unwrap();
+    let builder = Builder {
+        format: image.info.format.clone(),
+        candidates: symbols
+            .iter()
+            .map(|&(address, name)| (address, NameSource::Symbol, name.to_owned(), None))
+            .collect(),
+        ..Builder::default()
+    };
+    let mut names = builder.finish(&image);
+    names.address_book = super::names::AddressBook::build(&image, &[], data);
+    names
 }
 
 #[cfg(test)]

@@ -277,6 +277,21 @@ pub(crate) fn infer_all(
             .collect();
         found.extend(shifted);
     }
+    if forms.unguarded && image.info.format == "elf" && !prospero {
+        // Last, so that a jump any other form resolves keeps the rows it
+        // proves.
+        for block in &graph.blocks {
+            let Some(jump) = block.instructions.last() else {
+                continue;
+            };
+            if jump.flow == "indirect_branch"
+                && !found.iter().any(|known| known.jump_address == jump.address)
+                && let Some(dispatch) = unguarded::infer(image, graph, block, &mut facts)
+            {
+                found.push(dispatch);
+            }
+        }
+    }
     found
 }
 
@@ -308,6 +323,12 @@ pub(crate) struct DispatchForms {
     /// `AnalysisProfile::Current` itself (one-function commands, sweeps
     /// v152 and v153).
     pub clamped: bool,
+    /// A table with no guard before its jump whose selector a mask bounds,
+    /// wherever the base of the table is set, every row the mask admits
+    /// leading to a case of the function (`unguarded::infer`, a Rust
+    /// `match`): ELF x86-64 under `AnalysisProfile::Current` itself
+    /// (one-function commands, sweep v191).
+    pub unguarded: bool,
 }
 
 #[path = "jump_table_bounds.rs"]
@@ -322,7 +343,11 @@ pub(crate) mod reentry;
 mod remap;
 #[path = "jump_table_shifted.rs"]
 mod shifted;
+#[path = "jump_table_unguarded.rs"]
+mod unguarded;
 pub use reentry::ReentryGuardEvidence;
+#[cfg(test)]
+pub(crate) use unguarded::tests::elf_fixture as unguarded_elf_fixture;
 
 pub(crate) fn replays_guarded_setup(graph: &FunctionGraph, table: &Dispatch) -> bool {
     general::replay_from_guard(graph, table).is_some()

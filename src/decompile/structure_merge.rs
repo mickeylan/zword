@@ -508,6 +508,7 @@ pub(crate) fn hoist_shared_void_exit(
     };
     if super::emit::returned(function, values).is_some()
         || super::emit::pac_lr_return_target(function, *target).is_some()
+        || !super::m68k_results::left_at(function, values).is_empty()
     {
         return;
     }

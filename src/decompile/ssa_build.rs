@@ -65,6 +65,10 @@ pub struct BuildOptions {
     /// exactly the immediate NZCV (readable-structure layer). Without it
     /// the instruction is an intrinsic.
     pub aarch64_ccmp_flags: bool,
+    /// An ARM32 supervisor call reads R4 to R7 and R12 besides R0 to R3
+    /// (`Arm32SystemOp::more_reads`, semantic profile bit 86): the write
+    /// of the call number to R7 before `svc 0` is an input of the call.
+    pub arm32_svc_registers: bool,
 }
 
 impl Default for BuildOptions {
@@ -75,6 +79,7 @@ impl Default for BuildOptions {
             observe_all_exits: false,
             call_results: false,
             aarch64_ccmp_flags: false,
+            arm32_svc_registers: false,
         }
     }
 }
@@ -369,6 +374,7 @@ fn unknowns_of(instruction: &InstructionIr) -> Unknowns {
         && !crate::ir::r5900_float_memory_partial(instruction)
         && !crate::ir::power_defined_domain_partial(instruction)
         && !crate::mips64_ir::defined_domain_partial(instruction)
+        && !crate::m68k_ir::defined_domain_partial(instruction)
     {
         return Unknowns::All;
     }
@@ -872,6 +878,8 @@ struct Lower<'s, S: Sink> {
     darwin_stack_check: Option<u64>,
     /// `BuildOptions::aarch64_ccmp_flags`.
     ccmp_flags: bool,
+    /// `BuildOptions::arm32_svc_registers`.
+    svc_registers: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -2016,12 +2024,13 @@ impl<S: Sink> Lower<'_, S> {
             self.memory()?.1
         };
         let assumption = convention.map(|convention| {
-            self.sink
-                .issue(if convention == CallConvention::GoUnresolved {
-                    IssueKind::UnresolvedCallAbi
-                } else {
-                    IssueKind::InferredCallAbi
-                });
+            self.sink.issue(match convention {
+                CallConvention::GoUnresolved => IssueKind::UnresolvedCallAbi,
+                CallConvention::I386(call) if call.basis == crate::ir::I386Basis::CalleeReturns => {
+                    IssueKind::UnprovenI386Stack
+                }
+                _ => IssueKind::InferredCallAbi,
+            });
             let kind = self
                 .darwin_stack_check
                 .map_or(AssumptionKind::CallAbi { convention }, |slot| {
@@ -2338,7 +2347,14 @@ impl<S: Sink> Lower<'_, S> {
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
     fn intrinsic_effect(&mut self, effect: &Effect, schema_version: u32) -> Result<(), Stop> {
-        let (reads, writes) = effect_access(effect, schema_version)?;
+        let (mut reads, writes) = effect_access(effect, schema_version)?;
+        if self.svc_registers
+            && let Effect::Arm32System { op, .. } = effect
+        {
+            reads.extend(op.more_reads().iter().map(|root| Variable::Register {
+                root: (*root).to_owned(),
+            }));
+        }
         let retained_reads = if S::KEEPS_INTRINSICS { reads.len() } else { 0 };
         let mut read_vars = Vec::with_capacity(retained_reads);
         let mut args = Vec::with_capacity(retained_reads);
@@ -4747,6 +4763,7 @@ impl<'a> Builder<'a> {
                         objc_arc_call: self.objc_arc_calls.get(&instruction.address).copied(),
                         darwin_stack_check: plan.darwin_stack_check,
                         ccmp_flags: self.options.aarch64_ccmp_flags,
+                        svc_registers: self.options.arm32_svc_registers,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -4775,6 +4792,7 @@ impl<'a> Builder<'a> {
                         objc_arc_call: None,
                         darwin_stack_check: None,
                         ccmp_flags: false,
+                        svc_registers: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -5059,7 +5077,8 @@ impl<'a> Builder<'a> {
                         .or_else(|| lookup("avr_w24"))
                         .or_else(|| lookup("xt_a2"))
                         .or_else(|| lookup("mips32_r2"))
-                        .or_else(|| lookup("mips64_r2")),
+                        .or_else(|| lookup("mips64_r2"))
+                        .or_else(|| lookup("m68k_d0")),
                 };
                 if let Some(var) = integer {
                     result.push((RetLoc::Integer(var), var));
@@ -5081,6 +5100,22 @@ impl<'a> Builder<'a> {
                     && !result.iter().any(|(_, seen)| *seen == var)
                 {
                     result.push((RetLoc::Second(var), var));
+                }
+                // 68000 family: the registers and condition codes a return
+                // is reached with holding a value the function wrote
+                // (`m68k_results`).
+                if let Some(roots) = self
+                    .instructions(block)
+                    .last()
+                    .and_then(|last| self.float_sites.left_returns.get(&last.address))
+                {
+                    for root in roots {
+                        if let Some(var) = lookup(root)
+                            && !result.iter().any(|(_, seen)| *seen == var)
+                        {
+                            result.push((RetLoc::Left(var), var));
+                        }
+                    }
                 }
                 // V0 at an AArch64 return that a floating-point value
                 // reaches unshown (`FloatSites`), under the AAPCS64
@@ -5649,6 +5684,7 @@ impl<'a> Builder<'a> {
                 }]
             );
             let ccmp_flags = self.options.aarch64_ccmp_flags;
+            let svc_registers = self.options.arm32_svc_registers;
             let values = if unknowns != Unknowns::All {
                 Lower {
                     sink: self,
@@ -5658,6 +5694,7 @@ impl<'a> Builder<'a> {
                     objc_arc_call,
                     darwin_stack_check,
                     ccmp_flags,
+                    svc_registers,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -5669,6 +5706,7 @@ impl<'a> Builder<'a> {
                     objc_arc_call: None,
                     darwin_stack_check: None,
                     ccmp_flags: false,
+                    svc_registers: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -5681,6 +5719,7 @@ impl<'a> Builder<'a> {
                     objc_arc_call: None,
                     darwin_stack_check: None,
                     ccmp_flags: false,
+                    svc_registers: false,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };
@@ -6333,6 +6372,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         CallConvention::Sparc32 => Some("sparc32_o0"),
         CallConvention::Sparc64 => Some("sparc_o0"),
         CallConvention::AvrGcc => Some("avr_w24"),
+        CallConvention::M68kGcc => Some("m68k_d0"),
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r0"),
         CallConvention::XtensaCall0 | CallConvention::XtensaWindowed => Some("xt_a2"),
         CallConvention::XtensaCall4 => Some("xt_a6"),

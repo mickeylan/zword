@@ -482,13 +482,22 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     graph.format = "elf".to_owned();
     let elf = profile::for_graph(current, &graph);
     assert!(!elf.renders_objc_messages());
+    let previous = profile::for_graph(profile::before_code_addresses(), &graph);
+    // An AArch64 graph: the ARM operand layers apply over bits 77 to 79,
+    // the tail jump bits over them, and the slot types over those.
+    assert_eq!(
+        elf,
+        profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
+            profile::with_expressions(previous)
+        )))
+    );
     // The other lazy twins of `current()` (constant literals, library
     // types, readable text, inferred types, readable structure, readable
     // declarations, named types, exact casts, struct types, propagated
     // types, callee types, array types, cast types, names, return types) apply to every
     // format.
     assert_eq!(
-        profile::without_arm32_tail_entries(elf),
+        profile::without_arm32_tail_entries(previous),
         profile::with_same_callee_answers(profile::with_source_conditions(profile::with_floats_and_saves(profile::with_current_signature_reads(profile::with_call_boundaries(profile::with_unwind_parts(profile::with_source_expressions(profile::with_entry_spill_types(profile::with_called_starts(profile::with_explicit_operands(profile::with_loads_read_once(profile::with_mba_carry_add(
             profile::with_unoptimized_switches(profile::with_source_returns(
                 profile::with_source_structure(profile::with_valid_c(profile::with_pair_results(

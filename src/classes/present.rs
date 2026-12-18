@@ -1288,16 +1288,19 @@ fn calls_record(
     let applied = virtual_calls::applied_parameter_types(session, entry);
     let applied_text = serde_json::to_string(&applied).ok()?;
     let refs_state = persist::refs_state(session.root, session.binary_id);
-    let key = CallsKey {
-        binary_id: session.binary_id,
-        index_id: &index_state,
-        refs_state: &refs_state,
-        entry,
-        decompilation: &decompilation,
-        graph: &graph,
-        applied: &applied_text,
-    }
-    .digest();
+    let key_for = |index_state: &str| {
+        CallsKey {
+            binary_id: session.binary_id,
+            index_id: index_state,
+            refs_state: &refs_state,
+            entry,
+            decompilation: &decompilation,
+            graph: &graph,
+            applied: &applied_text,
+        }
+        .digest()
+    };
+    let mut key = key_for(&index_state);
     if let Some((_, record)) = records()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1309,7 +1312,30 @@ fn calls_record(
     let record = match persist::load_calls(session.root, session.binary_id, &key) {
         Ok(Some(record)) => Arc::new(record),
         _ => {
-            let record = Arc::new(compute_record(session, entry, &decompilation)?);
+            let (record, index) = compute_record(session, entry, &decompilation)?;
+            let record = Arc::new(record);
+            // Resolving the calls built and stored the function index when
+            // the store had none (a decompile from a declared start does
+            // not build it). The record is a function of that index, so it
+            // is named by the index file as stored now: the key the next
+            // call computes. Named by the index's absence, it would never
+            // be read again: the next call would resolve the calls again
+            // and store a second copy. An index stored with the same
+            // function definitions has the same content; when the
+            // definitions changed meanwhile, the absent key is kept.
+            if index_state == persist::ABSENT {
+                let stored = persist::index_state(session.root, session.binary_id);
+                if stored != persist::ABSENT
+                    && crate::function_index::definitions_current(
+                        session.root,
+                        session.binary_id,
+                        &index.header,
+                    )
+                    .unwrap_or(false)
+                {
+                    key = key_for(&stored);
+                }
+            }
             // A store that cannot be written still gets its answer.
             let _ = persist::save_calls(session.root, session.binary_id, &key, &record);
             record
@@ -1347,13 +1373,22 @@ fn stored_decompilation(
     }
 }
 
-fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Option<CallsRecord> {
+/// The record of the function at `entry`, and the function index it was
+/// resolved with.
+fn compute_record(
+    session: &Session<'_>,
+    entry: u64,
+    decompilation: &str,
+) -> Option<(CallsRecord, Arc<FunctionIndex>)> {
     let (index, model) = super::tools::prepared(session, false).ok()?.ok()?;
     if model.is_empty() {
-        return Some(CallsRecord {
-            empty_model: true,
-            ..CallsRecord::default()
-        });
+        return Some((
+            CallsRecord {
+                empty_model: true,
+                ..CallsRecord::default()
+            },
+            index,
+        ));
     }
     let resolution = virtual_calls::resolve(session, &index, &model, entry)
         .ok()?
@@ -1423,13 +1458,16 @@ fn compute_record(session: &Session<'_>, entry: u64, decompilation: &str) -> Opt
             _ => break,
         }
     }
-    Some(CallsRecord {
-        empty_model: false,
-        calls,
-        unresolved: resolution.unresolved.clone(),
-        truncated: resolution.truncated,
-        slot_names: slot_names.into_iter().collect(),
-    })
+    Some((
+        CallsRecord {
+            empty_model: false,
+            calls,
+            unresolved: resolution.unresolved.clone(),
+            truncated: resolution.truncated,
+            slot_names: slot_names.into_iter().collect(),
+        },
+        index,
+    ))
 }
 
 fn decompile(session: &Session<'_>, answer: &Value) -> Option<Addition> {

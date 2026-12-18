@@ -25,8 +25,13 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: every method passes the caller's pointer and layout on to the system
+// allocator unchanged. Around that it only does atomic arithmetic on byte
+// counts, which neither allocates nor unwinds: `LIVE` counts the bytes of live
+// blocks, so the sums fit.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller guarantees a layout of nonzero size.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
@@ -36,9 +41,13 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller guarantees that `pointer` is a live block of this
+        // allocator with this layout, and all its blocks are the system's.
         unsafe { System.dealloc(pointer, layout) }
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as for `dealloc`, and the caller guarantees that `new_size`
+        // is valid for the layout's alignment.
         let new = unsafe { System.realloc(pointer, layout, new_size) };
         if !new.is_null() {
             if new_size >= layout.size() {

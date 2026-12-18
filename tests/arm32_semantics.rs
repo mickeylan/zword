@@ -268,8 +268,14 @@ fn an_elf_supervisor_call_returns_to_the_next_instruction() {
     let text = reply["pseudocode"]
         .as_str()
         .unwrap_or_else(|| panic!("{reply}"));
-    has(text, "__svc_0x2__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1,");
-    has(text, "arm_r3=arm_r3) + 1;");
+    // The call may read R0 to R7 and R12 (semantic bit 86; earlier
+    // profiles list R0 to R3 only, which `decompile::arm_semantics_tests`
+    // keeps).
+    has(
+        text,
+        "__svc_0x2__arm_r0(arm_r0=arm_r0, arm_r1=arm_r1, arm_r12=arm_r12, arm_r2=arm_r2, \
+         arm_r3=arm_r3, arm_r4=arm_r4, arm_r5=arm_r5, arm_r6=arm_r6, arm_r7=arm_r7) + 1;",
+    );
     lacks(text, "__unknown_continuation");
     let _ = fs::remove_dir_all(&root);
     let flash = Flash::select("svc-raw", "system-O2");

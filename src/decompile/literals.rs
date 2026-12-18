@@ -63,8 +63,25 @@ pub struct StringWindow {
     pub wide: bool,
 }
 
+/// How a table name may be used when its address is an operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionValue {
+    /// The spelling uniquely identifies the function.
+    Exact,
+    /// A rewritten or ambiguous symbol needs the numeric address.
+    Address,
+    /// A symbol in a data section cannot supply a function designator.
+    Data,
+}
+
 /// The image's read-only strings and named data.
 pub trait LiteralSource {
+    /// A source that rewrites names or admits aliases supplies the
+    /// original symbol evidence here, independently of direct-call names.
+    fn function_value(&self, _address: u64) -> FunctionValue {
+        FunctionValue::Exact
+    }
+
     /// Up to `max` bytes of a read-only string section from `address` on.
     fn string_window(&self, address: u64, max: usize) -> Option<StringWindow>;
     /// As `string_window`, for the readable-structure layer: also the
@@ -115,6 +132,9 @@ pub enum Shape {
     String,
     /// A data symbol's name (observed name).
     Name,
+    /// A code address with a symbol annotation. The value stands alone
+    /// even when two symbols have the same display name.
+    CodeAddress,
 }
 
 /// One rendered constant.
@@ -185,6 +205,15 @@ impl LiteralSource for ImportSlots {
 }
 
 impl Constants {
+    /// A data or function symbol already occupying a generated prefix.
+    pub(super) fn names_with_prefix(&self, prefix: &str) -> bool {
+        self.shown
+            .values()
+            .chain(self.places.values())
+            .chain(self.slot_values.values())
+            .any(|shown| shown.shape == Shape::Name && shown.text.contains(prefix))
+    }
+
     pub fn get(&self, value: ValueId) -> Option<&Shown> {
         self.shown.get(&value)
     }
@@ -328,7 +357,7 @@ impl Constants {
 pub fn token_of(shown: &Shown) -> (super::tokens::TokenKind, Option<super::tokens::EntityRef>) {
     let kind = match shown.shape {
         Shape::String => super::tokens::TokenKind::String,
-        Shape::Name => super::tokens::TokenKind::Global,
+        Shape::Name | Shape::CodeAddress => super::tokens::TokenKind::Global,
     };
     (
         kind,
@@ -411,7 +440,7 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_layered(function, callees, function_starts, hook, false)
+    resolve_layered(function, callees, function_starts, hook, false, false)
 }
 
 /// As `resolve_hooked`; with `import_slots` (the use-types layer) the loads
@@ -422,6 +451,7 @@ pub(crate) fn resolve_layered(
     function_starts: bool,
     hook: Option<Hook<'_>>,
     import_slots: bool,
+    code_addresses: bool,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -515,7 +545,14 @@ pub(crate) fn resolve_layered(
             if function_starts
                 && !uses.address
                 && !uses.offset
-                && let Some(shown) = function_name(callees, address, bits, uses.value, &reserved)
+                && let Some(shown) = function_name(
+                    callees,
+                    address,
+                    bits,
+                    uses.value,
+                    &reserved,
+                    code_addresses.then_some(source),
+                )
             {
                 out.stats.names += 1;
                 out.shown.insert(id, shown);
@@ -524,7 +561,7 @@ pub(crate) fn resolve_layered(
             {
                 match shown.shape {
                     Shape::String => out.stats.strings += 1,
-                    Shape::Name => out.stats.names += 1,
+                    Shape::Name | Shape::CodeAddress => out.stats.names += 1,
                 }
                 out.hooked.insert(id);
                 out.shown.insert(id, shown);
@@ -570,14 +607,30 @@ fn function_name(
     bits: u16,
     value: bool,
     reserved: &Reserved<'_>,
+    symbols: Option<&dyn LiteralSource>,
 ) -> Option<Shown> {
     let (name, inferred) = callees.function_start(address)?;
     let generated = format!("sub_{address:x}");
-    let name = if identifier(&name) && !reserved.contains(&name) {
-        name
-    } else {
-        generated.clone()
-    };
+    let usable = identifier(&name) && !reserved.contains(&name);
+    if let Some(symbol) = symbols.map(|s| s.function_value(address))
+        && !inferred
+        && (!usable || symbol != FunctionValue::Exact)
+    {
+        // Use the display spelling for the annotation only. In particular,
+        // a section-defined data symbol must not infer a code pointer.
+        let label = super::callees::c_identifier(&name);
+        return Some(Shown {
+            text: format!("(uint{bits}_t){address:#x}"),
+            shape: if symbol == FunctionValue::Data {
+                Shape::Name
+            } else {
+                Shape::CodeAddress
+            },
+            address,
+            comment: format!(" /* {label} */"),
+        });
+    }
+    let name = if usable { name } else { generated.clone() };
     let text = if value {
         format!("(uint{bits}_t){name}")
     } else {

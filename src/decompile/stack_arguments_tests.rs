@@ -279,6 +279,7 @@ impl CalleeSource for Answers {
                 calls: vec![0x4000],
                 jumps: Vec::new(),
                 float_handed_on: false,
+                reached_calls: Default::default(),
                 vector: None,
                 handed_on: Vec::new(),
             })

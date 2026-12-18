@@ -426,6 +426,18 @@ pub trait CalleeSource {
         self.unwind_entry(entry)
     }
 
+    /// As `unwind_entry_for`; with `branch_owner`, an x86-64 ELF part also
+    /// says which function row's direct jumps enter it (the unwind-owners
+    /// rules, profile bit 110). Replay already holds the selected answer.
+    fn unwind_entry_with(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        _branch_owner: bool,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.unwind_entry_for(entry, x64_evidence)
+    }
+
     /// The ELF unwind row that covers `address`, when it is not itself a
     /// part of another function (`unwind_parts`): the function a part's
     /// jump out of it continues in. Only the unwind-parts layer asks.
@@ -543,6 +555,22 @@ pub trait CalleeSource {
         None
     }
 
+    /// Pointer evidence from calls for the function at `address` (bit 123).
+    /// The low byte marks its pointer parameters in x86-64 integer argument
+    /// register order. The high byte marks the subset known to address
+    /// bytes. An unset bit makes no claim about the parameter.
+    fn call_pointers(&self, _address: u64) -> u16 {
+        0
+    }
+
+    /// How much of each integer argument register the function at
+    /// `address` and the functions it hands the register to read (bit 124):
+    /// two bits per x86-64 argument position, 1, 2 and 3 for at most the
+    /// low 8, 16 and 32 bits. Zero makes no claim.
+    fn call_widths(&self, _address: u64) -> u16 {
+        0
+    }
+
     /// The signature the text of the function of the image at `address`
     /// gives itself when it is decompiled on its own under `profile`: the
     /// library types of its parameters and result, and whether it is
@@ -603,12 +631,40 @@ pub trait CalleeSource {
         None
     }
 
+    /// `unread_result` with the parts of the answer that `view` reads
+    /// (`return_uses::UnreadView`, semantic profile bits 91 and up). Asked
+    /// in place of `unread_result` by a profile that reads any of them; a
+    /// source that keeps the image's caller index overrides it, since its
+    /// `unread_result` answers as it did before those parts existed.
+    fn unread_result_viewed(
+        &self,
+        address: u64,
+        _view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.unread_result(address)
+    }
+
+    /// `unread_result_handed_on`, as `unread_result_viewed`.
+    fn unread_result_handed_on_viewed(
+        &self,
+        address: u64,
+        _view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.unread_result_handed_on(address)
+    }
+
     /// The NUL-terminated string a read-only string section of the image
     /// holds starting at `address` (observed bytes), and whether it is
     /// UTF-16. A call argument equal to the address is printed as the
     /// string's literal.
     fn string_at(&self, _address: u64) -> Option<(String, bool)> {
         None
+    }
+
+    /// Whether [`string_at`](Self::string_at) finds a string that is not
+    /// UTF-16 at `address`, for a caller that needs no text.
+    fn byte_string_at(&self, address: u64) -> bool {
+        self.string_at(address).is_some_and(|(_, wide)| !wide)
     }
 
     /// The name a symbol table gives the data object at `address`, shown
@@ -712,6 +768,11 @@ pub fn convention_for_image(format: &str, architecture: &str) -> Option<CallConv
                 crate::mips64::Variant::for_architecture(architecture)
                     .map(crate::mips64_ir::convention)
             }),
+        ("raw_firmware", architecture)
+            if crate::m68k::Abi::for_architecture(architecture) == Some(crate::m68k::Abi::Gcc) =>
+        {
+            Some(CallConvention::M68kGcc)
+        }
         _ => None,
     }
 }
@@ -1209,6 +1270,8 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         | CallConvention::GoWriteBarrierAmd64
         | CallConvention::GoWriteBarrierArm64 => &[],
         CallConvention::I386(call) => call.kind.argument_registers(),
+        // 68000 family, GCC: every argument is on the stack.
+        CallConvention::M68kGcc => &[],
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => {
             &["arm_r0", "arm_r1", "arm_r2", "arm_r3"]
         }
@@ -1228,6 +1291,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         CallConvention::Sparc32 => Some(super::abi::SPARC32.stack_pointer),
         CallConvention::Sparc64 => Some(super::abi::SPARC64.stack_pointer),
         CallConvention::AvrGcc => Some("avr_sp"),
+        CallConvention::M68kGcc => Some("m68k_sp"),
         CallConvention::XtensaCall0
         | CallConvention::XtensaWindowed
         | CallConvention::XtensaCall4
@@ -1275,6 +1339,8 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         | CallConvention::MipsN64Be => Some(0),
         // i386: the arguments start at the stack pointer of the call.
         CallConvention::I386(_) => Some(0),
+        // 68000 family: likewise.
+        CallConvention::M68kGcc => Some(0),
         // AAPCS32: a call pushes nothing; the first stack argument is at SP.
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
         _ => None,
@@ -1313,6 +1379,8 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         | CallConvention::MipsN64Be => Some(0),
         // i386: above the four-byte return address.
         CallConvention::I386(_) => Some(4),
+        // 68000 family: likewise.
+        CallConvention::M68kGcc => Some(4),
         // AAPCS32: the return address is in LR, so the first stack
         // parameter is at the entry SP.
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
@@ -1350,7 +1418,10 @@ pub(crate) fn stack_argument_slot_bytes(convention: CallConvention) -> i64 {
         CallConvention::Mips32O32 | CallConvention::Mips32O32Be => {
             i64::from(super::abi::MIPS32_O32.stack_slot)
         }
-        CallConvention::I386(_) | CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => 4,
+        CallConvention::I386(_)
+        | CallConvention::Aapcs32
+        | CallConvention::Aapcs32Vfp
+        | CallConvention::M68kGcc => 4,
         _ => 8,
     }
 }
@@ -1903,6 +1974,11 @@ impl RecoveredCall {
 #[derive(Debug, Clone, Default)]
 pub struct CallTable {
     pub calls: Vec<RecoveredCall>,
+    /// Graph architecture evidence shared by the printer and its recorded
+    /// reprint. Several architectures lift division to the same effect.
+    pub(super) aarch64: bool,
+    /// The graph is ARM32: its SDIV and UDIV are that same effect.
+    pub(super) arm32: bool,
     /// The function's own name as the name source gives it for its entry,
     /// and whether it is inferred (a vtable slot) rather than read from a
     /// table. Printed above the definition unless the definition carries
@@ -2092,9 +2168,45 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 /// `schema` is the IR schema of the function's lift: from schema 61 an
 /// ARM32 graph's tail calls are AAPCS32 calls ([`image_convention`]).
 pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u32) -> u32 {
+    prepare_with(function, side, schema, false, false)
+}
+
+/// [`prepare`], and with `repeated` (semantic profile bit 100,
+/// `PassSet::REPEATED_TAIL_JUMPS`) every jump of a function is judged
+/// against the function as it was built.
+///
+/// Converting a jump names the convention's input registers the function
+/// never named, the stack pointer among them, with their entry values
+/// ([`entry_value`]). Such a register was named by no instruction: it
+/// holds its entry value at every jump, and no jump's observed values list
+/// it. Without `repeated` the second jump of a function that never names
+/// the stack pointer finds the register named, finds no value for it, and
+/// is refused; and a jump converted after the first is given none of the
+/// entry values the first was given.
+///
+/// A jump accepted only by this rule must also leave the registers its
+/// convention preserves unchanged (`tail_entry`); a jump the
+/// rule before it accepted is judged as it was.
+///
+/// With `mixed` as well (semantic profile bit 101,
+/// `PassSet::MIXED_TAIL_JUMPS`) the memory is judged the same way: an
+/// x86-64 jump through a register of a function no instruction of which
+/// reads or writes memory (`mov rax, rdi; mov edi, esi; jmp rax`) lists no
+/// memory state, and is given the memory as it was at entry
+/// ([`memory_as_at_entry`]), as a direct jump of such a function is.
+pub fn prepare_with(
+    function: &mut Function,
+    side: Option<&GraphSideInfo>,
+    schema: u32,
+    repeated: bool,
+    mixed: bool,
+) -> u32 {
     let Some(image_convention) = side.and_then(|side| image_convention(schema, side)) else {
         return 0;
     };
+    // The variables the builder named. One past them is named by this
+    // pass, with its entry value.
+    let built = repeated.then_some(function.vars.len());
     // A jump to a function start is a tail call under the convention of
     // the function's own calls when those are Go's, under the image's
     // otherwise.
@@ -2154,7 +2266,15 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
             } if targets.is_empty()
                 && x86_64
                 && code_pointer(function, *target)
-                && in_tail_position(function, values, image_convention) =>
+                // Bit 101: not the entry value of a register outside the
+                // convention's parameters (`jmp rax` with RAX untouched).
+                && !(mixed
+                    && super::structure_tail::target_outside_parameters(
+                        function,
+                        *target,
+                        image_convention,
+                    ))
+                && in_tail_position(function, values, image_convention, built) =>
             {
                 (
                     Target::Indirect { value: *target },
@@ -2172,7 +2292,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
                 values,
             } if targets.is_empty()
                 && (tail_jumps.contains(&insn.address) || tail_targets.contains(destination))
-                && in_tail_position(function, values, image_convention) =>
+                && in_tail_position(function, values, image_convention, built) =>
             {
                 (
                     Target::Direct {
@@ -2188,6 +2308,18 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
             }
             _ => continue,
         };
+        // Bit 100: a function without a frame restores a register from
+        // nowhere, so each of its jumps, whichever is converted first,
+        // must leave the registers its convention preserves as the
+        // function received them (`tail_entry`).
+        if fresh
+            && let Some(built) = built
+            && super::tail_entry::EntryState::new(function, image_convention, built).frameless()
+            && !super::tail_entry::EntryState::new(function, image_convention, built)
+                .preserved_kept(values, convention)
+        {
+            continue;
+        }
         let address = insn.address;
         // Without the memory state the call has nothing to read memory
         // through; such a jump through a slot stays as it is (decided
@@ -2195,7 +2327,13 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
         let has_memory = values
             .iter()
             .any(|(loc, _)| matches!(loc, RetLoc::Memory(_)));
-        if !has_memory && !matches!(target, Target::Direct { .. }) {
+        // Bit 101: a jump through a code pointer, in tail position, of a
+        // function that names no memory hands on the memory it received.
+        let entry_memory_holds = matches!(target, Target::Direct { .. })
+            || (mixed
+                && fresh
+                && built.is_some_and(|built| memory_as_at_entry(function, index, built)));
+        if !has_memory && !entry_memory_holds {
             continue;
         }
         let mut values = values.clone();
@@ -2246,7 +2384,10 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
             // unmodeled instruction it is not known to (see
             // `unnamed_may_change`).
             for root in convention.input_registers() {
-                if register(function, root).is_none() {
+                // Unnamed, or named only by an earlier jump of this pass.
+                let unnamed = register(function, root)
+                    .is_none_or(|var| built.is_some_and(|built| usize::from(var) >= built));
+                if unnamed {
                     let (var, value) = entry_value(
                         function,
                         Variable::Register {
@@ -2255,8 +2396,12 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
                         64,
                         Class::Int,
                     );
-                    values.push((RetLoc::Live(var), value));
-                    inputs.push(var);
+                    if !values.iter().any(|(loc, _)| loc.var() == var) {
+                        values.push((RetLoc::Live(var), value));
+                    }
+                    if !inputs.contains(&var) {
+                        inputs.push(var);
+                    }
                 }
             }
         }
@@ -2267,7 +2412,7 @@ pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u3
             .find(|(loc, _)| matches!(loc, RetLoc::Memory(_)))
         {
             Some(&(_, mem)) => mem,
-            None if matches!(target, Target::Direct { .. }) => {
+            None if entry_memory_holds => {
                 let (var, mem) = entry_memory(function);
                 values.push((RetLoc::Memory(var), mem));
                 mem
@@ -2526,24 +2671,53 @@ pub(crate) fn unnamed_may_change(function: &Function, index: usize) -> bool {
 /// where the return address is a register (AAPCS64's X30) that register
 /// still holds the caller's return address (see
 /// `structure_tail::link_is_the_callers`). A function that never names
-/// the stack pointer leaves it as it was.
+/// the stack pointer leaves it as it was. `built` is the number of
+/// variables the builder named, where the caller has named more since
+/// (semantic profile bit 100): a stack pointer past them was named by no
+/// instruction either. Under that bit the stack pointer may also reach the
+/// jump through a join of paths that all bring its entry value
+/// (`structure_tail::joined_entry_offset`), when every register the
+/// convention preserves is proven to hold its entry value there, and the
+/// link register must hold its entry value, not merely something that is
+/// no constant and no call result (`tail_entry`).
 pub(crate) fn in_tail_position(
     function: &Function,
     values: &[(RetLoc, ValueId)],
     convention: CallConvention,
+    built: Option<usize>,
 ) -> bool {
-    let sp = stack_pointer(convention).and_then(|root| register(function, root));
+    let sp = stack_pointer(convention)
+        .and_then(|root| register(function, root))
+        .filter(|&sp| built.is_none_or(|built| usize::from(sp) < built));
+    let Some(built) = built else {
+        let stack = match sp {
+            None => true,
+            Some(sp) => {
+                values
+                    .iter()
+                    .find(|(loc, _)| loc.var() == sp)
+                    .and_then(|&(_, value)| sp_entry_offset(function, value, sp))
+                    == Some(0)
+            }
+        };
+        return stack && super::structure_tail::link_is_the_callers(function, values, convention);
+    };
+    let state = super::tail_entry::EntryState::new(function, convention, built);
     let stack = match sp {
         None => true,
         Some(sp) => {
-            values
-                .iter()
-                .find(|(loc, _)| loc.var() == sp)
-                .and_then(|&(_, value)| sp_entry_offset(function, value, sp))
-                == Some(0)
+            let at_jump = values.iter().find(|(loc, _)| loc.var() == sp);
+            at_jump.and_then(|&(_, value)| sp_entry_offset(function, value, sp)) == Some(0)
+                // Paths that each bring the entry stack pointer meet
+                // before the jump (one that never had a frame and one that
+                // released its own), and each brings every preserved
+                // register as the function received it.
+                || (at_jump.is_some_and(|&(_, value)| {
+                    super::structure_tail::joined_entry_offset(function, value, sp) == Some(0)
+                }) && state.preserved_kept(values, convention))
         }
     };
-    stack && super::structure_tail::link_is_the_callers(function, values, convention)
+    stack && state.link_kept(values)
 }
 
 /// The starts the decompiler left out of the function
@@ -2603,9 +2777,26 @@ fn code_pointer(function: &Function, target: ValueId) -> bool {
     }
 }
 
+/// Whether the memory at the end of block `index` is the memory the
+/// function was entered with, for a jump whose observed values list no
+/// memory state: none of the `built` variables the builder named is the
+/// memory, so no instruction of the function reads or writes it (a load, a
+/// store, a push, a return through the stack and an effect on memory each
+/// name it), and no call or unmodeled instruction, whose changes the
+/// builder shows only over the variables the function names, lies on a
+/// path from the entry to the jump ([`unnamed_may_change`]).
+pub(super) fn memory_as_at_entry(function: &Function, index: usize, built: usize) -> bool {
+    !function
+        .vars
+        .iter()
+        .take(built)
+        .any(|var| var.variable == Variable::Memory)
+        && !unnamed_may_change(function, index)
+}
+
 /// The memory variable and its value at entry, added when the function has
 /// neither.
-fn entry_memory(function: &mut Function) -> (VarId, ValueId) {
+pub(super) fn entry_memory(function: &mut Function) -> (VarId, ValueId) {
     entry_value(function, Variable::Memory, 0, Class::Mem)
 }
 
@@ -2660,7 +2851,7 @@ const MAX_STACK_CHAIN: usize = 256;
 /// `value`, a value of the stack pointer `sp`, as an offset from its value
 /// at function entry: a chain of additions and subtractions of constants
 /// (pushes, pops, frame allocation and release) ending at the entry value.
-fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option<i64> {
+pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId) -> Option<i64> {
     let mut offset: i64 = 0;
     for _ in 0..MAX_STACK_CHAIN {
         let current = function.values.get(value as usize)?;
@@ -2785,6 +2976,12 @@ impl Frame {
             }
         }
         frame
+    }
+
+    /// Whether the function reads nothing at the slot and uses no frame
+    /// address as a value, so that nothing else can read the slot either.
+    pub(crate) fn never_read(&self, offset: i64, bytes: i64) -> bool {
+        self.escaped.is_empty() && self.is_outgoing(offset, bytes)
     }
 
     /// Whether this slot is free of loads and escapes.
@@ -3839,7 +4036,22 @@ fn outgoing_slots(
                             slots.truncate(slot);
                             break;
                         }
-                        slots[slot] = Some(*v);
+                        if convention == CallConvention::M68kGcc {
+                            // Big-endian memory: the store writes the swap
+                            // of the argument, and only a whole slot is an
+                            // argument (a narrower store at the slot's
+                            // first byte writes its high bytes).
+                            let Some(inner) = (bits == 32)
+                                .then(|| super::emit::whole_byte_swap(function, *v))
+                                .flatten()
+                            else {
+                                slots.truncate(slot);
+                                break;
+                            };
+                            slots[slot] = Some(inner);
+                        } else {
+                            slots[slot] = Some(*v);
+                        }
                     } else {
                         // The latest write is unaligned, too wide to show
                         // as one argument, or to a local.

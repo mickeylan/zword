@@ -254,11 +254,18 @@ fn test_hook(
                     .ok();
                 return;
             }
-            "sleep" => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            // "preparing": answers as a call whose preparation ran out of
+            // budget, after the same sleep.
+            "sleep" | "preparing" => std::thread::sleep(std::time::Duration::from_millis(ms)),
             _ => {}
         }
+        let status = if action == "preparing" {
+            "preparing"
+        } else {
+            "complete"
+        };
         let result = text_result(
-            json!({"status": "complete", "action": action, "pid": std::process::id()}),
+            json!({"status": status, "action": action, "pid": std::process::id()}),
             false,
         );
         output

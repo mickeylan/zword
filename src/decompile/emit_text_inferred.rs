@@ -151,6 +151,20 @@ impl Printer<'_> {
         self.inferred_types
     }
 
+    /// Whether C computes `side / other` in the unsigned type of `bits` bits
+    /// as both print at their low bits, or, without `other`, whether `side`
+    /// is converted to that type beside an operand already of it.
+    pub(super) fn computes_unsigned(
+        &self,
+        side: ValueId,
+        other: Option<ValueId>,
+        bits: u16,
+    ) -> bool {
+        let ty = self.low(side, bits, false).1;
+        let other = other.map_or(CTy::U(bits), |other| self.low(other, bits, false).1);
+        usual(ty, other) == CTy::U(bits)
+    }
+
     /// Whether the profile below prints `id`'s operation as an infix
     /// operator (`binary`), rather than as a helper.
     fn infix_binary(&self, id: ValueId) -> bool {
@@ -181,7 +195,7 @@ impl Printer<'_> {
         if !self.readable_text {
             return false;
         }
-        if self.types.and_then(|types| types.buffer(id)).is_some() {
+        if self.frame_address(id) {
             return true;
         }
         let tree = self.tree;
@@ -230,7 +244,9 @@ impl Printer<'_> {
             return match self.decls.var(var) {
                 Some(Decl::Uint(width)) => promoted(width),
                 Some(Decl::Bool) => CTy::S(32),
-                Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::String) => CTy::Other,
+                Some(Decl::Pointer(_) | Decl::VoidPointer | Decl::Struct(_) | Decl::String) => {
+                    CTy::Other
+                }
                 Some(Decl::Int32) => CTy::I(32),
                 Some(Decl::Int64) => CTy::I(64),
                 None => promoted(bits),
@@ -261,7 +277,9 @@ impl Printer<'_> {
                     CTy::I(32)
                 } else if let Some(Decl::Int64) = self.decls.param(var) {
                     CTy::I(64)
-                } else if let Some(Decl::Pointer(_) | Decl::Struct(_)) = self.decls.param(var) {
+                } else if let Some(Decl::Pointer(_) | Decl::VoidPointer | Decl::Struct(_)) =
+                    self.decls.param(var)
+                {
                     CTy::Other
                 } else {
                     promoted(bits)
@@ -269,7 +287,7 @@ impl Printer<'_> {
             }
             _ if self.decls.step(id).is_some() => CTy::Other,
             _ if self.readable_idiom(id) => {
-                if self.types.and_then(|types| types.buffer(id)).is_some() {
+                if self.frame_address(id) {
                     CTy::Other
                 } else {
                     promoted(bits)
@@ -341,15 +359,23 @@ impl Printer<'_> {
                     CTy::Other
                 }
             }
+            // The slot-types layer: a slot declared a library pointer.
+            Op::Load { .. } if self.slot_types && self.library_load(id).is_some() => CTy::Other,
             // The use-types layer: a global declared `int32_t`.
             Op::Load { .. } if self.use_types && self.named_slot_load(id) == Some(Decl::Int32) => {
                 CTy::I(32)
             }
             Op::Load { addr, .. } => {
-                let field = self
-                    .types
-                    .and_then(|types| types.field(addr, bits))
-                    .is_some();
+                // The argument-slots layer: a stack argument of its own
+                // type.
+                if let Some((slot, false)) = self.decls.argument_access(addr, bits) {
+                    return match slot.decl {
+                        None => promoted(bits),
+                        Some(Decl::Uint(width)) => promoted(width),
+                        Some(_) => CTy::Other,
+                    };
+                }
+                let field = self.library_field(addr, bits).is_some();
                 if field
                     || !is_standard(bits)
                     || (bits > 8 && emit::big_endian_memory(self.summary.convention))
@@ -745,6 +771,23 @@ impl Printer<'_> {
         }
     }
 
+    /// The argument-slots layer: whether `id` loads a stack argument or a
+    /// frame slot declared a pointer, in code with 32-bit addresses.
+    pub(super) fn word_pointer_load(&self, id: ValueId) -> bool {
+        if !self.decls.word32 {
+            return false;
+        }
+        let value = self.function.value(id);
+        let Op::Load { addr, .. } = value.op else {
+            return false;
+        };
+        let decl = match self.decls.argument_access(addr, value.bits) {
+            Some((slot, low)) => slot.decl.filter(|_| !low),
+            None => self.named_slot_load(id),
+        };
+        matches!(decl, Some(Decl::Pointer(_)))
+    }
+
     /// The declaration of the variable or parameter `id` prints as, unless
     /// it is printed as its own expression instead.
     fn pointer_decl(&self, id: ValueId) -> Option<Decl> {
@@ -762,7 +805,24 @@ impl Printer<'_> {
             None => match self.function.value(id).op {
                 Op::LiveIn(register) => self.decls.param(register),
                 // The cast-types layer: a load of a slot declared a pointer.
-                Op::Load { .. } => self.named_slot_load(id),
+                Op::Load { .. } => {
+                    if let Some(&entry) = self.decls.forwarded.get(&id)
+                        && let Op::LiveIn(register) = self.function.value(entry).op
+                        && let Some(decl @ (Decl::Pointer(_) | Decl::VoidPointer)) =
+                            self.decls.param(register)
+                    {
+                        return Some(decl);
+                    }
+                    // The argument-slots layer: a stack argument.
+                    if let Op::Load { addr, .. } = self.function.value(id).op
+                        && let Some((slot, false)) = self
+                            .decls
+                            .argument_access(addr, self.function.value(id).bits)
+                    {
+                        return slot.decl;
+                    }
+                    self.named_slot_load(id)
+                }
                 _ => None,
             },
         }
@@ -865,8 +925,22 @@ impl Printer<'_> {
         if !store && !self.reads_bits_alike(id, bits) {
             return false;
         }
+        // The slot-types layer: nothing is assigned through `const char *`.
+        if store && self.pointer_values {
+            let spelling = match (self.tree.var(address), &self.function.value(address).op) {
+                (Some(var), _) => types.var_type(var),
+                (None, &Op::LiveIn(register)) => types.param_type(register),
+                _ => None,
+            };
+            if spelling.is_some_and(|ty| ty.starts_with("const ") && !ty.ends_with("**")) {
+                return false;
+            }
+        }
         let value = self.function.value(id);
         self.token(line, "*", TokenKind::Operator, value.origin, value.basis);
+        if self.slot_types {
+            self.pointer_ok = Some(address);
+        }
         self.operand(line, address, UNARY);
         true
     }
@@ -983,10 +1057,13 @@ impl Printer<'_> {
     }
 
     pub(super) fn pointer_expression(&self, id: ValueId) -> bool {
-        if self.typed_pointer(id).is_some()
-            || self.struct_pointer(id).is_some()
-            || self.decls.taken_slot(id).is_some()
+        if matches!(
+            self.pointer_decl(id),
+            Some(Decl::Pointer(_) | Decl::Struct(_) | Decl::VoidPointer)
+        ) || self.decls.taken_slot(id).is_some()
+            || self.object_address(id).is_some()
             || self.string_var(id)
+            || self.library_pointer(id).is_some()
         {
             return true;
         }
@@ -1243,6 +1320,9 @@ impl Printer<'_> {
     /// expression whose low 32 bits are the value's, which C reads as the
     /// signed number those bits stand for. The cast is then not printed.
     pub(super) fn signed_already(&self, id: ValueId, bits: u16) -> bool {
+        if self.signed_member(id) == Some(bits) {
+            return true;
+        }
         match self.low(id, bits, false).1 {
             CTy::I(width) => width == bits,
             CTy::S(width) => width == bits && bits == 32,

@@ -14,6 +14,7 @@ use object::{
 use crate::{
     go_moduledata, go_pclntab,
     image::{GoImageFunctions, Segment, input::ImageInput},
+    pe_metadata::Layout,
 };
 
 const BUILD_INFO_MAGIC: &[u8] = b"\xff Go buildinf:";
@@ -60,10 +61,13 @@ impl Section {
     }
 }
 
+/// `layout` sizes the sections (see [`Layout`]). The Go tables feed
+/// discovery, graphs and names, so analysis reads [`Layout::Declared`].
 pub(crate) fn parse(
     file: ImageInput,
     segments: &[Segment],
     limit: usize,
+    layout: Layout,
 ) -> Result<Option<GoImageFunctions>> {
     let length = file.len()?;
     // The module search streams the section through its own reader, so the
@@ -72,10 +76,10 @@ pub(crate) fn parse(
     let cache = ReadCache::new(file);
     match FileKind::parse(&cache).ok() {
         Some(FileKind::Pe32) => {
-            parse_image::<pe::ImageNtHeaders32>(&cache, scan, length, segments, limit)
+            parse_image::<pe::ImageNtHeaders32>(&cache, scan, length, segments, limit, layout)
         }
         Some(FileKind::Pe64) => {
-            parse_image::<pe::ImageNtHeaders64>(&cache, scan, length, segments, limit)
+            parse_image::<pe::ImageNtHeaders64>(&cache, scan, length, segments, limit, layout)
         }
         _ => Ok(None),
     }
@@ -87,6 +91,7 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
     length: u64,
     segments: &[Segment],
     limit: usize,
+    layout: Layout,
 ) -> Result<Option<GoImageFunctions>> {
     let dos = pe::ImageDosHeader::parse(data)?;
     let mut offset = u64::from(dos.nt_headers_offset());
@@ -119,7 +124,14 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
         let virtual_size = u64::from(section.virtual_size.get(endian));
         let raw_start = u64::from(section.pointer_to_raw_data.get(endian));
         let raw_size = u64::from(section.size_of_raw_data.get(endian));
-        let mapped_size = virtual_size.max(raw_size);
+        let mapped_size = match layout {
+            Layout::Declared => virtual_size.max(raw_size),
+            // Sized as the loader maps the section (see `pe_metadata`): raw
+            // data longer than VirtualSize, as in an image dumped from
+            // memory, is not part of it and cannot overlap the next section.
+            Layout::Loaded if virtual_size == 0 => raw_size,
+            Layout::Loaded => virtual_size,
+        };
         if mapped_size == 0 {
             continue;
         }
@@ -138,7 +150,7 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
         mapped.push(Section {
             name: section.name,
             vm: vm_start..vm_end,
-            raw: raw_start..raw_start + raw_size,
+            raw: raw_start..raw_start + raw_size.min(mapped_size),
             backed: virtual_size.min(raw_size),
             flags: section.characteristics.get(endian),
         });
@@ -628,8 +640,16 @@ mod tests {
     }
 
     fn parse_fixture(fixture: GoPeFixture, limit: usize) -> Result<Option<GoImageFunctions>> {
+        parse_fixture_as(fixture, limit, Layout::Declared)
+    }
+
+    fn parse_fixture_as(
+        fixture: GoPeFixture,
+        limit: usize,
+        layout: Layout,
+    ) -> Result<Option<GoImageFunctions>> {
         let input = ImageInput::from_bytes(std::sync::Arc::from(fixture.bytes));
-        parse(input, &fixture.segments, limit)
+        parse(input, &fixture.segments, limit, layout)
     }
 
     /// H5: a fixed 20,000-function cap hid every later Go function from
@@ -650,6 +670,46 @@ mod tests {
         );
         assert_eq!(last.end, last.address + 0x10);
         assert_eq!(last.name.as_deref(), Some("foo"));
+        Ok(())
+    }
+
+    /// An image dumped from memory: raw data longer than VirtualSize is not
+    /// part of the section, in memory or in the file.
+    #[test]
+    fn raw_data_past_virtual_size_does_not_overlap_the_next_section() -> Result<()> {
+        const TEXT: usize = 0x188;
+        let loaded =
+            |fixture| parse_fixture_as(fixture, crate::image::MAX_GO_FUNCTIONS, Layout::Loaded);
+        let mut fixture = go_pe_fixture(2, 0x100, 0x1000);
+        // `.text` (VirtualSize 0x1000 at RVA 0x1000, file 0x200) declares
+        // 0x40 more raw bytes: past `.rdata`'s RVA and into its file bytes.
+        put32(&mut fixture.bytes, TEXT + 16, 0x1040);
+        let parsed = loaded(fixture)?.context("missing Go image")?;
+        assert_eq!(parsed.table.total, 2);
+        // Analysis reads the section table as 0.2.2 did and finds no tables.
+        let mut fixture = go_pe_fixture(2, 0x100, 0x1000);
+        put32(&mut fixture.bytes, TEXT + 16, 0x1040);
+        let error = parse_fixture(fixture, crate::image::MAX_GO_FUNCTIONS)
+            .err()
+            .context("accepted the image")?;
+        assert_eq!(error.to_string(), "overlapping PE virtual sections");
+
+        // Sections whose VirtualSize overlaps are still refused.
+        let mut fixture = go_pe_fixture(2, 0x100, 0x1000);
+        put32(&mut fixture.bytes, TEXT + 8, 0x1001);
+        let error = loaded(fixture).err().context("accepted the image")?;
+        assert!(
+            error
+                .to_string()
+                .contains("overlapping PE virtual sections")
+        );
+
+        // And so is raw data past the end of the file, clipped or not.
+        let mut fixture = go_pe_fixture(2, 0x100, 0x1000);
+        let length = fixture.bytes.len() as u32;
+        put32(&mut fixture.bytes, TEXT + 16, length);
+        let error = loaded(fixture).err().context("accepted the image")?;
+        assert!(error.to_string().contains("invalid PE section bounds"));
         Ok(())
     }
 

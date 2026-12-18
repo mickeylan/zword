@@ -3,14 +3,17 @@
 
 use super::IdMap;
 
-use super::super::calls::CallTable;
+use super::super::calls::{ArgPlace, CallTable, Frame, Source, entry_stack_offset};
 use super::super::emit::{self, Node, VarIx};
-use super::super::hir::{Class, Op, Pred, Terminator, ValueId};
+use super::super::hir::{ArgLoc, Class, Op, Pred, Target, Terminator, ValueId, VarId};
+use super::super::library_types::Rendered;
 use super::{Inferred, Owner, Pass, Step, Stepped, User, find};
 use crate::ir::BinaryOp;
 
 /// Steps of the 0-or-1 search per variable.
 const MAX_BOOL_STEPS: usize = 64;
+/// Readers looked at for the width of one forwarded parameter.
+const MAX_LOW_READS: usize = 256;
 
 /// What one variable or parameter says about its pointer type.
 #[derive(Debug, Default, Clone)]
@@ -61,6 +64,262 @@ impl Pass<'_> {
             }
         }
         (widest > 0 && widest < bits).then_some(widest)
+    }
+
+    /// A whole argument register passed to a known 32-bit integer
+    /// parameter contributes only its low 32 bits. Keep the unsigned carrier
+    /// for those bits, regardless of how the callee interprets them.
+    pub(super) fn prototype_low32(
+        &self,
+        calls: &CallTable,
+        types: &Rendered<'_>,
+        values: &[ValueId],
+    ) -> bool {
+        let &[entry] = values else {
+            return false;
+        };
+        let printed = self.printed.of(entry);
+        if calls.calls.is_empty()
+            || !printed.contains(&User::Argument)
+            || printed.iter().any(|user| matches!(user, User::Whole(_)))
+        {
+            return false;
+        }
+        let mut occurrences = 0;
+        for &user in self.users(entry) {
+            let reader = match user {
+                User::Argument => continue,
+                // The return records registers the text never reads.
+                User::Whole(block)
+                    if self
+                        .function
+                        .blocks
+                        .get(block as usize)
+                        .is_some_and(|block| matches!(block.term, Terminator::Return { .. })) =>
+                {
+                    continue;
+                }
+                User::Value(reader) => reader,
+                _ => return false,
+            };
+            let value = self.function.value(reader);
+            match &value.op {
+                Op::Extract { lo: 0, v } if *v == entry && matches!(value.bits, 8 | 16 | 32) => {}
+                Op::Call(site) => {
+                    let Target::Direct { address } = site.target else {
+                        return false;
+                    };
+                    let Some(call) = calls.of_value(reader) else {
+                        return false;
+                    };
+                    if call.target != Some(address)
+                        || call.arity != Source::Prototype
+                        || call.tail
+                        || call.inferred.is_some()
+                        || call.via.is_some()
+                        || call.hide_arguments
+                        || call.incomplete_arguments
+                        || call.float_withheld != 0
+                    {
+                        return false;
+                    }
+                    // User::Argument is shared by every occurrence. Check
+                    // the individual call and the actual register it read.
+                    let mut matches = call.args.iter().filter(|arg| arg.value == entry);
+                    let Some(arg) = matches.next() else {
+                        return false;
+                    };
+                    let ArgPlace::Register(register) = arg.place else {
+                        return false;
+                    };
+                    if arg.float.is_some()
+                        || matches.next().is_some()
+                        || !site.args.iter().any(|held| {
+                            held.loc == ArgLoc::Register(register) && held.value == entry
+                        })
+                    {
+                        return false;
+                    }
+                    occurrences += 1;
+                }
+                _ => return false,
+            }
+        }
+        // A tail call has no Op::Call reader. Its use could otherwise
+        // disappear beside a conventional call of the same value.
+        occurrences != 0
+            && types.fixed_int32_argument(entry, occurrences)
+            && !calls
+                .calls
+                .iter()
+                .any(|call| call.tail && call.args.iter().any(|arg| arg.value == entry))
+    }
+
+    /// Bit 127. The width of an x86-64 argument register whose entry value
+    /// the entry block stores to its frame slot at fewer than 64 bits, as
+    /// code built without optimization spills every parameter at its
+    /// declared width. Every other read of the entry value must take at
+    /// most its low 32 bits, or be the unchanged register handed to an
+    /// ordinary call whose argument list was inferred rather than declared,
+    /// in the register it arrived in. Such code reloads each argument it
+    /// passes from its slot, so the entry value a call is given there is a
+    /// stale register, not evidence of a 64-bit use. A tail call, a call
+    /// with a declared prototype, a move to another register, a store of
+    /// the whole register or a returned register keeps the full width.
+    pub(super) fn spill_width(
+        &self,
+        calls: &CallTable,
+        register: VarId,
+        values: &[ValueId],
+        sp: VarId,
+    ) -> Option<u16> {
+        let &[entry] = values else {
+            return None;
+        };
+        let function = self.function;
+        let entry_block = function.blocks.first()?;
+        let printed = self.printed.of(entry);
+        let mut widest = 0u16;
+        let mut spilled = false;
+        let mut stale = 0usize;
+        let mut frame = None;
+        for &user in self.users(entry) {
+            let reader = match user {
+                User::Argument => continue,
+                // A return records the registers it leaves for the caller;
+                // the text does not read them.
+                User::Whole(block)
+                    if !printed.contains(&user)
+                        && function.blocks.get(block as usize).is_some_and(|block| {
+                            matches!(block.term, Terminator::Return { .. })
+                        }) =>
+                {
+                    continue;
+                }
+                User::Whole(_) => return None,
+                User::Value(reader) => reader,
+            };
+            let value = function.value(reader);
+            match &value.op {
+                Op::Extract { lo: 0, v } if *v == entry && matches!(value.bits, 8 | 16 | 32) => {
+                    widest = widest.max(value.bits);
+                    let bits = value.bits;
+                    // A spill: a store to a slot below the entry stack
+                    // pointer in the entry block, read back at its width.
+                    // An unused parameter is spilled and never read; its
+                    // store counts where no frame address is used as a
+                    // value, as it could otherwise fill a field of an
+                    // object that another function reads.
+                    spilled |= self.users(reader).iter().any(|&user| {
+                        let User::Value(store) = user else {
+                            return false;
+                        };
+                        let Op::Store { addr, v, .. } = function.value(store).op else {
+                            return false;
+                        };
+                        let Some(offset) = entry_stack_offset(function, addr, sp) else {
+                            return false;
+                        };
+                        v == reader
+                            && offset < 0
+                            && entry_block.body.contains(&store)
+                            && (function.values.iter().any(|load| {
+                                load.bits == bits
+                                    && matches!(load.op, Op::Load { addr, .. }
+                                        if entry_stack_offset(function, addr, sp) == Some(offset))
+                            }) || frame
+                                .get_or_insert_with(|| Frame::new(function, sp))
+                                .never_read(offset, i64::from(bits / 8)))
+                    });
+                }
+                Op::Call(site) => {
+                    if matches!(site.target, Target::Indirect { value } if value == entry)
+                        || site.args.iter().any(|held| {
+                            held.value == entry && held.loc != ArgLoc::Register(register)
+                        })
+                    {
+                        return None;
+                    }
+                    let call = calls.of_value(reader)?;
+                    if call.tail
+                        || call.arity == Source::Prototype
+                        || call.signature_evidence.is_some()
+                        || call.carried.is_some_and(|arg| arg.value == entry)
+                        || call.args.iter().any(|arg| {
+                            arg.value == entry
+                                && (arg.place != ArgPlace::Register(register)
+                                    || arg.float.is_some())
+                        })
+                    {
+                        return None;
+                    }
+                    stale += call.args.iter().filter(|arg| arg.value == entry).count();
+                }
+                _ => return None,
+            }
+        }
+        // Each argument occurrence must belong to one of the calls checked
+        // above: a tail call has no call value of its own.
+        let passed: usize = calls
+            .calls
+            .iter()
+            .map(|call| call.args.iter().filter(|arg| arg.value == entry).count())
+            .sum();
+        (spilled && stale != 0 && passed == stale && widest < 64).then_some(widest)
+    }
+
+    /// Bit 124. Whether the text stays right with the entry value of an
+    /// argument register declared at its low `width` bits. The walk of the
+    /// code (`call_pointers::widths`) has shown that this function, and
+    /// every one it hands the register to, reads no more of it. So a copy
+    /// of the whole value, an argument or a join, may hold zeros above.
+    /// Arithmetic may then be computed in fewer bits, and counts only where
+    /// each of its reads is a cut to bits that do not depend on that.
+    pub(super) fn forwarded_width(&self, values: &[ValueId], width: u16) -> bool {
+        let &[entry] = values else {
+            return false;
+        };
+        self.low_reads(entry, width, true, &mut { MAX_LOW_READS })
+    }
+
+    fn low_reads(&self, id: ValueId, width: u16, entry: bool, budget: &mut usize) -> bool {
+        let users = self.printed.of(id);
+        !users.is_empty()
+            && users.iter().all(|&user| {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let reader = match user {
+                    User::Argument => return entry,
+                    User::Whole(_) => return false,
+                    User::Value(reader) => reader,
+                };
+                let value = self.function.value(reader);
+                match &value.op {
+                    Op::Extract { lo, .. } => u16::from(*lo) + value.bits <= width,
+                    Op::Phi { .. } => entry,
+                    Op::Call(site) => {
+                        entry && !matches!(site.target, Target::Indirect { value } if value == id)
+                    }
+                    Op::Bin(
+                        BinaryOp::Add
+                        | BinaryOp::Subtract
+                        | BinaryOp::Multiply
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                        | BinaryOp::Xor,
+                        ..,
+                    )
+                    | Op::Not(_)
+                    | Op::Neg(_) => {
+                        value.bits == 64
+                            && self.tree.var(reader).is_none()
+                            && self.low_reads(reader, width, false, budget)
+                    }
+                    _ => false,
+                }
+            })
     }
 
     /// Whether `var` (`width` bits, or cut to them at every read) reads

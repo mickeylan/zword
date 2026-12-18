@@ -523,7 +523,7 @@ fn string_arguments_of_objects_print_as_literals() {
         let text = decompiled["pseudocode"].as_str().unwrap_or_default();
         assert!(
             text.contains("puts(\"hello from demo\""),
-            "{object}: {text}"
+            "{object}: {decompiled}"
         );
     }
 }

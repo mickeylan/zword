@@ -437,8 +437,18 @@ fn a_test_that_assigns_first_prints_in_one_condition() {
     ));
     let printed = layered(&ir);
     // The assignment prints where the test reads it, as C writes it.
+    let prior = text(&run_profile(
+        &ir,
+        Some(side("elf", "x86_64")),
+        profile::before_frame_types(),
+    ));
     assert!(
-        printed.contains("rdi == 0 || (local_18 = sub_9000(/* unknown arguments */)) == 0"),
+        prior.contains("rdi == 0 || (local_18 = sub_9000(/* unknown arguments */)) == 0"),
+        "{prior}"
+    );
+    assert_eq!(printed, prior.replace("local_18", "var_10"));
+    assert!(
+        printed.contains("rdi == 0 || (var_10 = sub_9000(/* unknown arguments */)) == 0"),
         "{printed}"
     );
     assert_eq!(

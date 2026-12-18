@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::analysis::{AnalysisStatus, Block, FunctionGraph, InstructionRecord};
+use crate::decompile::callees::literal_fixture;
 use crate::decompile::calls::{CalleeSource, NoCallees};
 use crate::decompile::pipeline::{self, Context};
 use crate::decompile::profile;
@@ -34,6 +35,10 @@ impl CalleeSource for Image {
             .iter()
             .find(|(start, _)| *start == address)
             .map(|(_, name)| (*name).to_owned())
+    }
+
+    fn function_start(&self, address: u64) -> Option<(String, bool)> {
+        self.name(address).map(|name| (name, false))
     }
 
     fn constant_literals(&self) -> Option<&dyn LiteralSource> {
@@ -239,6 +244,126 @@ fn macho_arm64_adrp_add_pairs_print_a_string_and_an_interior_name() {
     assert_eq!(replayed.provenance, output.provenance);
     // Without a source of strings the profile prints addresses too.
     assert!(!text(&run(&graph, &NoCallees)).contains('"'));
+}
+
+#[test]
+fn distinct_code_addresses_do_not_depend_on_unique_or_declared_symbol_names() {
+    let image = literal_fixture(
+        &[
+            (0x2000, "consume_pair"),
+            (0x5000, "callback"),
+            (0x6000, "callback"),
+        ],
+        &[],
+    );
+    let graph = graph(
+        "elf",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d3df93f0000", "next"), // lea rdi, [rip + 0x3ff9] -> 0x5000
+            ("488d35f24f0000", "next"), // lea rsi, [rip + 0x4ff2] -> 0x6000
+            ("e8ed0f0000", "call"),
+            ("488d05e63f0000", "next"), // lea rax, [rip + 0x3fe6] -> 0x5000
+            ("c3", "return"),
+        ],
+    );
+    let old = pipeline::run_with(
+        &graph,
+        &Context::for_profile(profile::before_code_addresses()),
+        &image,
+    );
+    let before = text(&old);
+    assert!(
+        before.contains("callback /* 0x5000 */, callback /* 0x6000 */"),
+        "{before}"
+    );
+    let new = run(&graph, &image);
+    let after = text(&new);
+    assert!(
+        after.contains(
+            "consume_pair((uint64_t)0x5000 /* callback */, (uint64_t)0x6000 /* callback */"
+        ),
+        "{after}"
+    );
+    assert!(
+        after.contains("return (uint64_t)0x5000 /* callback */;"),
+        "{after}"
+    );
+    assert_eq!(
+        token(&new, "(uint64_t)0x6000").entity,
+        Some(EntityRef::Address { address: 0x6000 })
+    );
+}
+
+#[test]
+fn exact_unique_code_names_remain_designators_in_arguments_and_values() {
+    let image = literal_fixture(&[(0x2000, "consume"), (0x5000, "compare")], &[]);
+    let graph = graph(
+        "elf",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d3df93f0000", "next"), // lea rdi, [rip + 0x3ff9] -> 0x5000
+            ("e8f40f0000", "call"),     // call 0x2000
+            ("488d05ed3f0000", "next"), // lea rax, [rip + 0x3fed] -> 0x5000
+            ("c3", "return"),
+        ],
+    );
+    let old = pipeline::run_with(
+        &graph,
+        &Context::for_profile(profile::before_code_addresses()),
+        &image,
+    );
+    let shown = text(&run(&graph, &image));
+    assert_eq!(shown, text(&old));
+    assert!(shown.contains("consume(compare /* 0x5000 */"), "{shown}");
+    assert!(
+        shown.contains("return (uint64_t)compare /* 0x5000 */;"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_named_code_address_keeps_the_inferred_code_pointer_type() {
+    let image = literal_fixture(&[(0x5000, "on.ready")], &[]);
+    let graph = graph(
+        "elf",
+        "x86_64",
+        0x1000,
+        &[
+            ("488d05f93f0000", "next"), // lea rax, [rip + 0x3ff9] -> 0x5000
+            ("488905f25f0000", "next"), // mov [rip + 0x5ff2], rax -> 0x7000
+            ("31c0", "next"),
+            ("c3", "return"),
+        ],
+    );
+    let output = run(&graph, &image);
+    let shown = text(&output);
+    assert!(shown.contains("extern code_ptr_t g_7000;"), "{shown}");
+    assert!(
+        shown.contains("g_7000 = (code_ptr_t)0x5000 /* on_ready */;"),
+        "{shown}"
+    );
+    assert_eq!(
+        token(&output, "(code_ptr_t)0x5000").entity,
+        Some(EntityRef::Address { address: 0x5000 })
+    );
+
+    // A section symbol is not proof of a code pointer if the bytes are
+    // in data, even in an executable segment.
+    let data = literal_fixture(&[(0x5000, "table")], &[(0x5000, 0x5100)]);
+    let shown = text(&run(&graph, &data));
+    assert!(
+        shown.contains("g_7000 = (uint64_t)0x5000 /* table */;"),
+        "{shown}"
+    );
+    assert!(!shown.contains("code_ptr_t"), "{shown}");
+
+    let exact = literal_fixture(&[(0x5000, "on_ready")], &[]);
+    let shown = text(&run(&graph, &exact));
+    assert!(shown.contains("extern code_ptr_t g_7000;"), "{shown}");
+    assert!(shown.contains("g_7000 = on_ready /* 0x5000 */;"), "{shown}");
 }
 
 #[test]

@@ -679,6 +679,75 @@ class DialectFairness(unittest.TestCase):
             done = subprocess.run([cc, "-std=gnu11", "-fsyntax-only", path], capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_library_types_are_compiled_from_the_definition_in_the_text(self):
+        # The named-objects layer: the text defines each library type it
+        # declares a local of, in the function's scope, so the shim's
+        # definition of the same type, complete or not, is another.
+        types = ["    typedef struct __sigset_t {",
+                 "        uint8_t pad_0[0x80];",
+                 "    } sigset_t;",
+                 "    struct timespec {",
+                 "        int64_t tv_sec;",
+                 "        int64_t tv_nsec;",
+                 "    };",
+                 "    struct termios {",
+                 "        uint32_t c_iflag;",
+                 "        uint8_t pad_4[0xd];",
+                 "        uint8_t c_cc[0x20];",
+                 "        uint8_t pad_31[0xb];",
+                 "    };",
+                 "    typedef struct __jmp_buf_tag {",
+                 "        uint8_t pad_0[0xc8];",
+                 "    } jmp_buf[1];",
+                 "    typedef __builtin_va_list va_list;"]
+        lines = ["uint64_t sub_1000(struct timespec *rdi) {",
+                 *types,
+                 "    sigset_t local_a8;",
+                 "    struct timespec local_28;",
+                 "    struct termios local_68;",
+                 "    local_28.tv_sec = rdi->tv_sec;",
+                 "    sub_2000(&local_a8, \"sigset_t\");",
+                 "    return local_68.c_cc[2];",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set())
+        for line in types:
+            self.assertIn(line + "\n", unit.source)
+        for check in ["sizeof(struct __sigset_t) == 0x80", "sizeof(struct __jmp_buf_tag) == 0xc8",
+                      "__builtin_offsetof(struct termios, pad_31) == 0x31", "sizeof(struct termios) == 0x3c"]:
+            self.assertIn(f"    _Static_assert({check},", unit.source)
+        cc = shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no C compiler")
+        text, found = T.zword_library_types("\n".join(lines[:-4]))
+        self.assertEqual(found, 4)
+        # A type the header names stands above the function, under a name of
+        # the unit's own.
+        above = ["struct tm {",
+                 "    int32_t tm_sec;",
+                 "    uint8_t pad_4[0x34];",
+                 "};",
+                 "typedef struct _RECT {",
+                 "    int32_t left;",
+                 "} RECT;",
+                 "struct tm *sub_2000(const RECT *rdi) {",
+                 "    static struct tm local_48;",
+                 "    local_48.tm_sec = rdi->left;",
+                 "    return &local_48;",
+                 "}"]
+        other, found = T.zword_library_types("\n".join(above))
+        self.assertEqual(found, 2)
+        self.assertIn("\n_Static_assert(sizeof(struct zt_tm) == 0x38,", other)
+        self.assertIn("\nstruct zt_tm *sub_2000(const zt_RECT *rdi) {\n    static struct zt_tm local_48;", other)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "unit.c")
+            with open(path, "w") as f:
+                f.write("#include <stdint.h>\nstruct timespec { int64_t tv_sec; int64_t tv_nsec; };\n"
+                        "typedef struct { int other; } sigset_t;\nstruct tm { int x; };\ntypedef int RECT;\n" +
+                        text + "\n    return rdi->tv_sec;\n}\n" + other + "\n")
+            done = subprocess.run([cc, "-std=gnu11", "-Werror=incompatible-pointer-types", "-fsyntax-only", path],
+                                  capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_destructor_callee_is_spelled_as_one_identifier(self):
         # A nested destructor name stays one callee during C lowering.
         lines = ["uint64_t SampleStore::ViewError::~ViewError(uint64_t x0) {",
@@ -705,6 +774,60 @@ class DialectFairness(unittest.TestCase):
         lines[1] = "    uint64_t v2 = __aarch64_pointer_auth_ia_authenticate(x9=x1, x0).x9;"
         with self.assertRaises(T.TranslationError):
             T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+
+    def test_arm_effect_operands_by_role_are_fields_of_the_state(self):
+        # Semantic bit 84: the operands of an ARM effect in instruction order
+        # (`fdiv d0, d2, d1`), each a whole register that may be a vector, and
+        # the value and address of an exclusive store. zword.h has the fields.
+        lines = ["uint64_t sub_1000(uint128_t v1, uint128_t v2) {",
+                 "    return (uint64_t)__aarch64_float_bits64_divide__v0(src1=v2, src2=v1, fpcr=fpcr);",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        self.assertIn('zw_effect("aarch64_float_bits64_divide", (zw_state){.src1 = (zw_u128)(v2), '
+                      '.src2 = (zw_u128)(v1), .fpcr = (zr_u64)(fpcr), '
+                      '.set = ZW_HAS(src1) | ZW_HAS(src2) | ZW_HAS(fpcr)})', unit.source)
+        lines = ["uint64_t sub_1000(uint64_t x0, uint64_t x1) {",
+                 "    return (uint32_t)__aarch64_store_exclusive_bits64__x2(value=x0, address=x1);",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        self.assertIn('zw_effect("aarch64_store_exclusive_bits64", (zw_state){.value = (zr_u64)(x0), '
+                      '.address = (zr_u64)(x1), .set = ZW_HAS(value) | ZW_HAS(address)})', unit.source)
+        header = (Path(__file__).resolve().parents[3] / "include" / "zword.h").read_text()
+        for field in ("src1", "src2", "src3", "src4", "value", "address"):
+            self.assertRegex(header, r"\bZW_%s\b" % field)
+        self.assertIn("zw_u128 src1, src2, src3, src4;", header)
+        self.assertIn("uint64_t value, address;", header)
+
+    def test_arm_division_helpers_are_the_header_s(self):
+        # Semantic bits 79 and 84: a quotient whose divisor may be zero is a call of a
+        # function zword.h defines. It is compiled as it stands, never recorded as a callee.
+        lines = ["uint64_t sub_1000(uint64_t x0, uint64_t x1) {",
+                 "    return zw_arm_udiv64(x0, zw_arm_sdiv32(x1, 0)) + x0 / 0xa;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        self.assertIn("    return zw_arm_udiv64(x0, zw_arm_sdiv32(x1, 0)) + x0 / 0xa;", unit.source)
+        self.assertEqual(unit.callees, {})
+        self.assertNotIn("#define zw_arm", unit.source)
+        header = (Path(__file__).resolve().parents[3] / "include" / "zword.h").read_text()
+        for name in ("udiv32", "sdiv32", "udiv64", "sdiv64"):
+            self.assertRegex(header, rf"static inline uint{name[-2:]}_t zw_arm_{name}\(")
+
+    def test_lane_store_stops_under_either_operand_spelling(self):
+        # macho-arm64-BootabilityBrain 0x11a380 (ST4 after LD4): the effect has no
+        # architecture prefix. By role its operands are no registers; the unit must
+        # still compile, and the replay stops at the store when it reaches it.
+        name = "__store_memory_lanes_lane_bits32_register_bits128"
+        for operands in ("src1=v1, src2=v2, src3=v3, src4=v4, address=x1",
+                         "v22=v1, v23=v2, v24=v3, v25=v4, x1=x1"):
+            lines = ["void sub_1000(uint64_t x0, uint64_t x1) {",
+                     "    uint128_t v1 = 0, v2 = 0, v3 = 0, v4 = 0;",
+                     f"    {name}({operands});",
+                     "}"]
+            unit = T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+            self.assertIn(f'#define {name}(...) (zr_stop("intrinsic {name[2:]}"), (zw_u128)0)',
+                          unit.source)
+            self.assertIn(f"    {name}({operands});", unit.source)
+            self.assertNotIn(name, unit.callees.values())
 
     def test_valid_c_effect_spelling_is_the_member_and_result_spelling(self):
         # The valid-C layer names an effect's results after its name instead
@@ -1062,6 +1185,59 @@ int main(int argc, char **argv) {
                 out = subprocess.run([str(tmp / "t"), name], capture_output=True, text=True)
                 self.assertEqual(out.returncode, 3, name + out.stdout)
                 self.assertIn("stop x86 bit count", out.stdout, name)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(TOOLS, "needs clang on Linux x86-64")
+class ZwordHeaderDivision(unittest.TestCase):
+    """The ARM quotients of include/zword.h, compiled with the undefined-behaviour
+    checks: the expected values are worked by hand from the Arm ARM (UDIV, SDIV;
+    a zero divisor gives 0, SDIV truncates toward zero and keeps the low bits)."""
+
+    PROGRAM = r"""
+#include "zr_runtime.h"
+#include "zword.h"
+int printf(const char *, ...);
+void exit(int);
+struct zr_regs zr_entry;
+void zr_stop(const char *reason) { printf("stop %s\n", reason); exit(3); }
+#define P(v) printf("%llx\n", (unsigned long long)(v))
+int main(void) {
+    volatile uint32_t min = 0x80000000u, ones = 0xffffffffu, zero = 0;
+    volatile uint64_t wide = 0x8000000000000000ull, all = 0xffffffffffffffffull, none = 0;
+    P(zw_arm_udiv32(100, 7)); P(zw_arm_udiv32(min, ones)); P(zw_arm_udiv32(5, zero));
+    P(zw_arm_udiv32(all, 0x100000002ull));
+    P(zw_arm_sdiv32(-100, 7)); P(zw_arm_sdiv32(100, -7)); P(zw_arm_sdiv32(-100, -7));
+    P(zw_arm_sdiv32(min, ones)); P(zw_arm_sdiv32(7, ones)); P(zw_arm_sdiv32(min, zero));
+    P(zw_arm_sdiv32(min, 1)); P((uint64_t)zw_arm_sdiv32(-1, 1));
+    P(zw_arm_udiv64(wide, all)); P(zw_arm_udiv64(all, 16)); P(zw_arm_udiv64(all, none));
+    P(zw_arm_sdiv64(-100, 7)); P(zw_arm_sdiv64(wide, all)); P(zw_arm_sdiv64(7, all));
+    P(zw_arm_sdiv64(wide, none)); P(zw_arm_sdiv64(wide, 2));
+    return 0;
+}
+"""
+    EXPECTED = ["e", "0", "0",
+                # Only the low 32 bits of each operand are read: 0xffffffff / 2.
+                "7fffffff",
+                "fffffff2", "fffffff2", "e",
+                "80000000", "fffffff9", "0",
+                "80000000", "ffffffff",
+                "0", "fffffffffffffff", "0",
+                "fffffffffffffff2", "8000000000000000", "fffffffffffffff9",
+                "0", "c000000000000000"]
+
+    def test_quotients_of_the_boundary_operands(self):
+        tmp = Path(tempfile.mkdtemp(prefix="zword-header-test-"))
+        try:
+            (tmp / "t.c").write_text(self.PROGRAM)
+            repo = HERE.parents[2]
+            for flags in (["-O0", "-fsanitize=undefined", "-fno-sanitize-recover=all"], ["-O2"]):
+                subprocess.run(["clang", *flags, "-w", "-std=gnu11", "-I", str(repo / "include"), "-I",
+                                str(HERE / "harness"), str(tmp / "t.c"), "-o", str(tmp / "t")], check=True)
+                out = subprocess.run([str(tmp / "t")], capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.split(), self.EXPECTED, flags)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

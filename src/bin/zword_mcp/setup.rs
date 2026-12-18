@@ -1,5 +1,5 @@
 //! `zword-mcp setup`: add zword-mcp to the MCP configuration of Claude Code,
-//! Claude Desktop, Cursor, Pi and OpenCode in one step.
+//! Claude Desktop, Cursor, Pi, OpenCode and Antigravity in one step.
 //!
 //! The entry names this executable, a store and an import root by absolute
 //! path; setup creates both directories. An entry that already exists under
@@ -75,15 +75,17 @@ pub enum Client {
     Pi,
     #[value(name = "opencode")]
     OpenCode,
+    Antigravity,
 }
 
 impl Client {
-    const ALL: [Client; 5] = [
+    const ALL: [Client; 6] = [
         Client::ClaudeCode,
         Client::ClaudeDesktop,
         Client::Cursor,
         Client::Pi,
         Client::OpenCode,
+        Client::Antigravity,
     ];
 
     fn label(self) -> &'static str {
@@ -93,6 +95,7 @@ impl Client {
             Client::Cursor => "Cursor",
             Client::Pi => "Pi",
             Client::OpenCode => "OpenCode",
+            Client::Antigravity => "Antigravity",
         }
     }
 }
@@ -226,6 +229,14 @@ impl Environment {
                     .unwrap_or_else(|| directory.join(OPENCODE_FILES[0]));
                 (directory, file, ConfigScope::User)
             }
+            // The global file, which applies to every project and is the
+            // one `agy mcp add` writes. A workspace's own
+            // .agents/mcp_config.json is left alone.
+            Client::Antigravity => {
+                let directory = self.home.join(".gemini").join("config");
+                let file = directory.join("mcp_config.json");
+                (directory, file, ConfigScope::User)
+            }
         }
     }
 
@@ -243,6 +254,16 @@ impl Environment {
             Client::OpenCode => {
                 self.config(client, &self.current_dir).0.is_dir()
                     || self.opencode_config_dir.is_some()
+            }
+            // The configuration directory, or the directory the App and IDE
+            // (antigravity) or the CLI (antigravity-cli) keep their MCP
+            // state in. ~/.gemini alone is not enough: other Gemini tools
+            // create it.
+            Client::Antigravity => {
+                let gemini = self.home.join(".gemini");
+                ["config", "antigravity", "antigravity-cli"]
+                    .iter()
+                    .any(|name| gemini.join(name).is_dir())
             }
             _ => self.config(client, &self.current_dir).0.is_dir(),
         }
@@ -1020,9 +1041,9 @@ pub fn run(
     if clients.is_empty() {
         writeln!(
             out,
-            "No Claude Code, Claude Desktop, Cursor, Pi or OpenCode configuration directory was \
-             found, so no file was changed. Add this entry under \"mcpServers\" in your client's \
-             MCP configuration, or rerun with --client:"
+            "No Claude Code, Claude Desktop, Cursor, Pi, OpenCode or Antigravity configuration \
+             directory was found, so no file was changed. Add this entry under \"mcpServers\" in \
+             your client's MCP configuration, or rerun with --client:"
         )?;
         writeln!(
             out,
@@ -1098,6 +1119,15 @@ pub fn run(
                  OpenCode 1.19 and later read entries under mcp.servers; for an earlier version, \
                  move the entry directly under mcp. `opencode mcp list` shows whether the server \
                  connected.",
+                file.display()
+            )?;
+        }
+        if client == Client::Antigravity {
+            writeln!(
+                out,
+                "  Antigravity reads {} in every project. For one workspace only, add the same \
+                 entry to .agents/mcp_config.json there. In the Antigravity CLI, `agy mcp list` \
+                 or /mcp shows whether the server connected.",
                 file.display()
             )?;
         }
@@ -1613,10 +1643,11 @@ mod tests {
                     Client::Cursor,
                     Client::Pi,
                     Client::OpenCode,
+                    Client::Antigravity,
                 ]),
                 &environment,
             );
-            assert_eq!(outcomes.len(), 5, "{report}");
+            assert_eq!(outcomes.len(), 6, "{report}");
             assert!(
                 outcomes
                     .iter()
@@ -1688,7 +1719,122 @@ mod tests {
                 report.contains("OpenCode reads") && report.contains("opencode mcp list"),
                 "{report}"
             );
+            // Antigravity: ~/.gemini/config on every system, no "type".
+            assert_eq!(
+                read(&antigravity_file(&environment)),
+                json!({"mcpServers": {"zword": {"command": command, "args": arguments}}})
+            );
+            assert!(
+                report.contains("Antigravity reads")
+                    && report.contains(".agents/mcp_config.json")
+                    && report.contains("agy mcp list"),
+                "{report}"
+            );
         }
+    }
+
+    fn antigravity_file(environment: &Environment) -> PathBuf {
+        environment
+            .home
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json")
+    }
+
+    /// Antigravity is found by ~/.gemini/config, ~/.gemini/antigravity or
+    /// ~/.gemini/antigravity-cli, never by ~/.gemini alone, which other
+    /// Gemini tools create. Its global file gets an entry with no "type".
+    #[test]
+    fn antigravity_uses_its_global_file_and_ignores_a_bare_gemini_directory() {
+        let bare = Scratch::new("antigravity-bare");
+        let environment = super::tests::environment(&bare.0, "linux");
+        fs::create_dir_all(environment.home.join(".gemini").join("tmp")).unwrap();
+        fs::write(
+            environment.home.join(".gemini").join("settings.json"),
+            b"{}",
+        )
+        .unwrap();
+        let (outcomes, report) = run_quiet(&args(&[]), &environment);
+        assert!(outcomes.is_empty(), "{report}");
+        assert!(report.contains("or Antigravity configuration"), "{report}");
+        assert!(!environment.home.join(".gemini").join("config").exists());
+
+        for marker in ["config", "antigravity", "antigravity-cli"] {
+            let scratch = Scratch::new(&format!("antigravity-{marker}"));
+            let environment = super::tests::environment(&scratch.0, "windows");
+            fs::create_dir_all(environment.home.join(".gemini").join(marker)).unwrap();
+            let (outcomes, report) = run_quiet(&args(&[]), &environment);
+            assert_eq!(
+                outcomes,
+                [(Client::Antigravity, Outcome::Written)],
+                "{marker}: {report}"
+            );
+            let entry = &read(&antigravity_file(&environment))["mcpServers"]["zword"];
+            assert_eq!(
+                entry["command"],
+                json!(environment.executable.to_string_lossy())
+            );
+            assert!(entry.get("type").is_none(), "{entry}");
+        }
+    }
+
+    /// Antigravity's other servers stay; a second run changes nothing; an
+    /// entry that differs is kept without --force and replaced with it,
+    /// with the previous file backed up; --print and invalid JSON change
+    /// nothing.
+    #[test]
+    fn antigravity_keeps_other_servers_and_a_differing_entry() {
+        let scratch = Scratch::new("antigravity-existing");
+        let environment = super::tests::environment(&scratch.0, "linux");
+        let file = antigravity_file(&environment);
+        let backup = file.with_file_name("mcp_config.json.zword-backup");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let before = br#"{"mcpServers": {"other": {"serverUrl": "https://example.com/mcp"}, "zword": {"command": "old"}}}"#;
+        fs::write(&file, before).unwrap();
+
+        let mut dry = args(&[Client::Antigravity]);
+        dry.print = true;
+        dry.force = true;
+        let (outcomes, report) = run_quiet(&dry, &environment);
+        assert_eq!(outcomes, [(Client::Antigravity, Outcome::Written)]);
+        assert!(report.contains("would replace entry zword"), "{report}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(!backup.exists());
+
+        let (outcomes, report) = run_quiet(&args(&[]), &environment);
+        assert_eq!(outcomes, [(Client::Antigravity, Outcome::Kept)], "{report}");
+        assert!(report.contains("--force"), "{report}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(!backup.exists());
+
+        let mut forced = args(&[Client::Antigravity]);
+        forced.force = true;
+        let (outcomes, report) = run_quiet(&forced, &environment);
+        assert_eq!(
+            outcomes,
+            [(Client::Antigravity, Outcome::Written)],
+            "{report}"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        let now = read(&file);
+        assert_eq!(
+            now["mcpServers"]["other"],
+            json!({"serverUrl": "https://example.com/mcp"})
+        );
+        assert_eq!(
+            now["mcpServers"]["zword"]["command"],
+            json!(environment.executable.to_string_lossy())
+        );
+        let (outcomes, _) = run_quiet(&forced, &environment);
+        assert_eq!(outcomes, [(Client::Antigravity, Outcome::Unchanged)]);
+
+        fs::write(&file, b"{ // not json").unwrap();
+        let (outcomes, report) = run_quiet(&forced, &environment);
+        assert!(
+            matches!(outcomes[0], (Client::Antigravity, Outcome::Failed(_))),
+            "{report}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"{ // not json");
     }
 
     /// Pi writes to the agent directory from PI_CODING_AGENT_DIR or
@@ -1805,6 +1951,7 @@ mod tests {
             Client::Cursor,
             Client::Pi,
             Client::OpenCode,
+            Client::Antigravity,
         ]);
         dry.print = true;
         dry.tools = Some("core".to_owned());

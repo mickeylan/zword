@@ -2,9 +2,11 @@
 //! analysis of `Pass::named_memory`.
 
 use super::super::calls::{self, CallTable};
-use super::super::hir::{Class, Op, ValueId, VarId};
+use super::super::hir::{Class, IntrinsicDef, Op, Pred, ValueId, VarId};
 use super::structs::StructField;
-use super::{Inferred, Pass, User};
+use super::{BinaryOp, Decl, Inferred, Pass, User};
+use crate::ir::{Effect, Location, Value as IrValue};
+use crate::ssa::Variable;
 
 /// A frame slot or a fixed-address global the text names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,11 @@ pub struct Named {
     /// at, every load of which reads the store of its own width; named
     /// with the width (`local_28_32`).
     pub split: bool,
+    /// Display a negative displacement from the established x86-64
+    /// frame pointer. Analysis always uses the entry stack pointer.
+    pub rbp_relative: bool,
+    /// The slot holds an inferred byte pointer advanced one byte at a time.
+    pub byte_cursor: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,8 +35,8 @@ pub enum Place {
 }
 
 impl Named {
-    /// `local_<hex>` (the bytes below the entry stack pointer) or
-    /// `g_<hex>` (the address).
+    /// `var_<hex>` below RBP, `local_<hex>` below the entry stack
+    /// pointer or `g_<hex>` at a fixed address.
     pub fn name(&self) -> String {
         match self.place {
             // A slot of the Microsoft x64 home space, above the return
@@ -38,6 +45,14 @@ impl Named {
                 format!("local_res{offset:x}_{}", self.bits)
             }
             Place::Frame(offset) if offset > 0 => format!("local_res{offset:x}"),
+            Place::Frame(offset) if self.rbp_relative && offset < -8 => {
+                let displacement = (offset + 8).unsigned_abs();
+                if self.split {
+                    format!("var_{displacement:x}_{}", self.bits)
+                } else {
+                    format!("var_{displacement:x}")
+                }
+            }
             Place::Frame(offset) if self.split => {
                 format!("local_{:x}_{}", offset.unsigned_abs(), self.bits)
             }
@@ -66,6 +81,9 @@ pub struct FrameInputs<'a> {
     pub in_buffer: &'a dyn Fn(ValueId) -> bool,
     /// The declared stack buffers: offset and size.
     pub buffers: Vec<(i64, u64)>,
+    /// The named-objects layer: where the frame objects of a library type
+    /// start and end. An object of unknown size below one ends there.
+    pub objects: Vec<(i64, i64)>,
     /// The width a typed pointer argument gives a stack slot.
     pub typed_slot: &'a dyn Fn(i64) -> Option<u16>,
     /// The use-types layer: the unsigned library type a typed pointer
@@ -78,6 +96,10 @@ pub struct FrameInputs<'a> {
     /// Whether the entry value of a register prints as a plain integer of
     /// its width: no library type or name of a parameter replaces it.
     pub plain_entry: &'a dyn Fn(VarId) -> bool,
+    /// A header parameter eligible for type inference through a spill.
+    pub infer_spill: Option<&'a dyn Fn(VarId) -> bool>,
+    /// A header parameter eligible for inference through a byte cursor.
+    pub infer_cursor: Option<&'a dyn Fn(VarId) -> bool>,
     /// The entry-spill-types layer: whether a load of a spill slot of the
     /// entry value of a parameter register has the parameter's library
     /// type (`library_types::Rendered::spill_joined`).
@@ -91,6 +113,30 @@ pub struct FrameInputs<'a> {
     /// entry stack pointer `arm_r13`, as an x86 or AArch64 frame is from
     /// `rsp`, `esp` or `sp`. Earlier rows leave ARM32 frame slots unnamed.
     pub arm32_stack: bool,
+    /// The slot-types layer: the library pointer type of the values a
+    /// frame slot at an entry offset holds.
+    pub library_slot: Option<&'a dyn Fn(i64) -> Option<super::super::library_types::LibrarySlot>>,
+    /// Semantic bit 126: the one memory operand of an x86 divide,
+    /// one-operand multiply or SSE scalar operation at a constant frame
+    /// offset is a read of that frame slot (`EffectRead`).
+    pub effect_operands: bool,
+}
+
+/// Semantic bit 126: the frame bytes an x86 effect reads through its one
+/// memory operand, `[base + displacement]`, where the base register holds a
+/// frame address (`div qword [rbp - 0x10]`, `cvtsi2sd xmm0, [rbp - 8]`).
+/// The effect writes no memory, so the operand is a load of those bytes as
+/// any other, made by the instruction itself.
+#[derive(Debug, Clone, Copy)]
+struct EffectRead {
+    /// The effect, an intrinsic value.
+    id: ValueId,
+    /// The base register's value, a frame address.
+    base: ValueId,
+    displacement: i64,
+    /// Bytes from the entry stack pointer.
+    offset: i64,
+    bits: u16,
 }
 
 /// The end of the Microsoft x64 home space, from the entry stack pointer.
@@ -99,14 +145,6 @@ const HOME_END: i64 = 0x28;
 /// Whether the `bytes` at entry offset `offset` lie in the home space.
 fn in_home(offset: i64, bytes: i64) -> bool {
     offset >= 8 && offset + bytes <= HOME_END
-}
-
-/// A sort key of a place.
-fn place_key(place: Place) -> (u8, i128) {
-    match place {
-        Place::Frame(offset) => (0, i128::from(offset)),
-        Place::Global(address) => (1, i128::from(address)),
-    }
 }
 
 /// One load or store of the frame.
@@ -401,6 +439,78 @@ impl Inferred {
 }
 
 impl Pass<'_> {
+    /// Semantic bit 126: the frame read of effect `id`, when it is an x86
+    /// divide, one-operand multiply or SSE scalar operation whose explicit
+    /// operand is memory at a frame address plus a constant, and it writes
+    /// no memory.
+    fn effect_read(&self, id: ValueId, sp: VarId) -> Option<EffectRead> {
+        let function = self.function;
+        let Op::Intrinsic { name, ref args } = function.value(id).op else {
+            return None;
+        };
+        let Some(IntrinsicDef::Effect {
+            effect,
+            reads,
+            writes,
+            ..
+        }) = function.intrinsics.get(name as usize)
+        else {
+            return None;
+        };
+        let memory = |var: &VarId| {
+            function
+                .vars
+                .get(usize::from(*var))
+                .is_some_and(|var| var.class == Class::Mem)
+        };
+        if writes.iter().any(memory) {
+            return None;
+        }
+        let operand = match effect.as_ref() {
+            Effect::X86Divide { divisor, .. } => divisor,
+            Effect::X86WideMultiply { multiplier, .. } => multiplier,
+            Effect::X86Float { source, .. } => source,
+            _ => return None,
+        };
+        let IrValue::Read { location } = operand else {
+            return None;
+        };
+        let Location::Memory { address, bits } = location.as_ref() else {
+            return None;
+        };
+        let slice = address.base.as_ref()?;
+        if address.segment.is_some()
+            || address.linear_bits.is_some()
+            || address.index.is_some()
+            || address.absolute.is_some()
+            || address.address_bits != 64
+            || slice.low_bit != 0
+            || slice.bits != 64
+            || !matches!(bits, 8 | 16 | 32 | 64 | 128)
+        {
+            return None;
+        }
+        let base = reads.iter().zip(args.iter()).find_map(|(&var, &arg)| {
+            let var = function.vars.get(usize::from(var))?;
+            matches!(&var.variable, Variable::Register { root } if root.as_str() == slice.root.as_str())
+                .then_some(arg)
+        })?;
+        // The frame address is the operand's base and nothing else the
+        // effect reads.
+        if args.iter().filter(|&&arg| arg == base).count() != 1 {
+            return None;
+        }
+        let offset =
+            calls::entry_stack_offset(function, base, sp)?.checked_add(address.displacement)?;
+        Some(EffectRead {
+            id,
+            base,
+            displacement: address.displacement,
+            offset,
+            bits: *bits,
+        })
+    }
+
     /// The frame slots and fixed-address globals the text can name, and
     /// the address values that name them.
     ///
@@ -433,7 +543,35 @@ impl Pass<'_> {
         structs: Option<u64>,
         inferred: &mut Inferred,
     ) {
+        let effects = frame.is_some_and(|frame| frame.effect_operands);
+        let assumed = inferred.escapes_assumed;
+        if !self.named_memory_with(
+            calls, sp, frame, exact, use_types, structs, effects, inferred,
+        ) {
+            // Semantic bit 126: an effect's frame operand that is no whole
+            // named slot of its width leaves the frame as it was before.
+            inferred.escapes_assumed = assumed;
+            self.named_memory_with(calls, sp, frame, exact, use_types, structs, false, inferred);
+        }
+    }
+
+    /// `named_memory`, with the frame reads of effects (`EffectRead`) when
+    /// `effects`. `false`, with nothing decided, when some such read is not
+    /// of a whole named slot of its width.
+    #[allow(clippy::too_many_arguments)]
+    fn named_memory_with(
+        &self,
+        calls: &CallTable,
+        sp: Option<VarId>,
+        frame: Option<&FrameInputs<'_>>,
+        exact: bool,
+        use_types: bool,
+        structs: Option<u64>,
+        effects: bool,
+        inferred: &mut Inferred,
+    ) -> bool {
         let function = self.function;
+        let mut effect_reads: Vec<EffectRead> = Vec::new();
         // (place, width, address value) of each access.
         let mut accesses: Vec<(Place, u16, ValueId)> = Vec::new();
         // The use-types layer: every load and store of the frame, for the
@@ -450,7 +588,6 @@ impl Pass<'_> {
         // Frame addresses passed to calls: the offset and the value.
         let mut escapes: Vec<(i64, ValueId)> = Vec::new();
         let mut frame_ok = sp.is_some() && frame.is_some();
-        let mut seen: super::IdMap<ValueId, ()> = Default::default();
         // The use-types layer: the Microsoft x64 home space is this
         // function's own frame too.
         let home_space = use_types && frame.is_some_and(|frame| frame.home_space);
@@ -481,16 +618,22 @@ impl Pass<'_> {
                 }
             }
         }
-        // Every frame address and how it is used.
+        // Every frame address and how it is used. The address of a library
+        // type's object passed on is no plan here, but what the other names
+        // of the frame assume of the callee.
+        let mut object_passed = false;
         if let (Some(sp), Some(frame)) = (sp, frame) {
+            let in_object = |offset: i64| {
+                frame
+                    .objects
+                    .iter()
+                    .any(|&(start, end)| start <= offset && offset < end)
+            };
             for (index, _) in function.values.iter().enumerate() {
                 let id = index as ValueId;
                 let Some(offset) = calls::entry_stack_offset(function, id, sp) else {
                     continue;
                 };
-                if seen.insert(id, ()).is_some() {
-                    continue;
-                }
                 for &user in self.printed.of(id) {
                     match user {
                         User::Value(reader) => {
@@ -538,11 +681,32 @@ impl Pass<'_> {
                                         piece: 0,
                                     });
                                 }
-                                if matches!(bits, 8 | 16 | 32 | 64) {
-                                    accesses.push((Place::Frame(offset), bits, id));
-                                } else {
-                                    // A vector access: the slot stays memory.
-                                    accesses.push((Place::Frame(offset), bits, id));
+                                accesses.push((Place::Frame(offset), bits, id));
+                                continue;
+                            }
+                            // Semantic bit 126: the memory operand of an
+                            // effect, read at a frame offset.
+                            if effects
+                                && let Some(read) = self.effect_read(reader, sp)
+                                && read.base == id
+                            {
+                                read_places.push(read.offset);
+                                if with_objects {
+                                    touches.push(FrameAccess {
+                                        offset: read.offset,
+                                        bits: read.bits,
+                                        store: false,
+                                        silent: false,
+                                        address: reader,
+                                        id: reader,
+                                        zero: false,
+                                        pointer: false,
+                                        piece: 0,
+                                    });
+                                }
+                                accesses.push((Place::Frame(read.offset), read.bits, reader));
+                                if !effect_reads.iter().any(|known| known.id == reader) {
+                                    effect_reads.push(read);
                                 }
                                 continue;
                             }
@@ -576,6 +740,8 @@ impl Pass<'_> {
                                     if !self.passes(reader, id) {
                                         integer_uses.push(offset);
                                     }
+                                } else {
+                                    object_passed |= in_object(offset);
                                 }
                                 continue;
                             }
@@ -584,6 +750,8 @@ impl Pass<'_> {
                         User::Argument => {
                             if !(frame.in_buffer)(id) {
                                 escapes.push((offset, id));
+                            } else {
+                                object_passed |= in_object(offset);
                             }
                         }
                         User::Whole(_) => frame_ok = false,
@@ -600,10 +768,14 @@ impl Pass<'_> {
                 frame_ok = false;
             }
         }
+        if frame_ok && object_passed {
+            inferred.escapes_assumed = true;
+        }
         if !frame_ok {
             accesses.retain(|(place, ..)| matches!(place, Place::Global(_)));
             escapes.clear();
             touches.clear();
+            effect_reads.clear();
         }
         // The use-types layer over the struct-types layer: the objects of
         // several fields, and the single slots read at their low bits.
@@ -653,6 +825,13 @@ impl Pass<'_> {
                     outer_of(offset).map(|(outer, _)| (outer, offset, address))
                 })
                 .collect();
+            // Semantic bit 126: the integer width a prototype gives the
+            // object at a frame address (`int *`, `size_t *`).
+            let typed_bits = |offset: i64| {
+                frame
+                    .and_then(|frame| (frame.typed_slot)(offset))
+                    .filter(|&bits| matches!(bits, 32 | 64))
+            };
             let object_end = |offset: i64| {
                 // The use-types layer: a pointer to a character (`char *`,
                 // `WCHAR *`) is the start of a string buffer the callee may
@@ -696,6 +875,15 @@ impl Pass<'_> {
                         .min(top),
                 }
             };
+            let object_end = |offset: i64| {
+                let end = object_end(offset);
+                frame
+                    .map_or(&[][..], |frame| frame.objects.as_slice())
+                    .iter()
+                    .map(|&(start, _)| start)
+                    .filter(|&start| start > offset)
+                    .fold(end, i64::min)
+            };
             // The use-types layer over the struct-types layer: stores of 0
             // that write several fields or objects, as their pieces.
             if use_types && structs.is_some() {
@@ -733,6 +921,19 @@ impl Pass<'_> {
                         .flat_map(|split| split.pieces.iter().copied()),
                 )
                 .collect();
+            // Semantic bit 126: whether another object starts at a frame
+            // offset: a store of the function's own (a saved register
+            // too), the stack cookie, another address let go of, or the
+            // return address.
+            let cookies = refused.clone();
+            let starts_object = |at: i64| {
+                at == 0
+                    || lets_go.binary_search(&at).is_ok()
+                    || touches
+                        .iter()
+                        .any(|touch| touch.store && touch.offset == at)
+                    || cookies.iter().any(|slot| slot.0 == i128::from(at))
+            };
             for &(offset, address) in &escapes {
                 // An address inside a sized object is let go of with it.
                 if outer_of(offset).is_some() {
@@ -744,25 +945,39 @@ impl Pass<'_> {
                     .filter(|&&(outer, ..)| outer == offset)
                     .map(|&(_, at, _)| at)
                     .collect();
-                let mut widths: Vec<u16> = Vec::new();
+                let mut width = None;
                 let mut elsewhere = false;
                 for &(at, bits) in &frame_accesses {
                     let last = at + i64::from(bits / 8);
                     if at == offset {
-                        widths.push(bits);
+                        elsewhere |= width.is_some_and(|known| known != bits);
+                        width = Some(bits);
                     } else if at < end && last > offset {
                         elsewhere = true;
                     }
                 }
-                widths.sort_unstable();
-                widths.dedup();
-                match widths[..] {
+                match width {
                     // The slot is the whole object: C passes the address
                     // of an object of exactly the bytes the callee may use.
-                    [bits]
+                    Some(bits)
                         if !elsewhere
                             && offset + i64::from(bits / 8) == end
                             && inner.is_empty() =>
+                    {
+                        taken.push((offset, bits, address));
+                    }
+                    // Semantic bit 126: an object the function never reads
+                    // or writes itself, whose bytes a prototype's pointer
+                    // to an integer sizes (`int *wstatus`): that integer,
+                    // `&var_c`, which the callee writes. The pointer may
+                    // also be the start of an array (`int pipefd[2]`), so
+                    // something else has to start where the integer ends.
+                    None if effects
+                        && !elsewhere
+                        && inner.is_empty()
+                        && let Some(bits) = typed_bits(offset)
+                        && offset + i64::from(bits / 8) == end
+                        && starts_object(end) =>
                     {
                         taken.push((offset, bits, address));
                     }
@@ -837,7 +1052,8 @@ impl Pass<'_> {
         }
         // The candidate places, each with one width.
         let mut named: Vec<Named> = Vec::new();
-        // Further widths of frame places (exact casts).
+        // Further widths of frame places (exact casts). Each accepted
+        // width is a distinct power of two, so it is also its own bit.
         let mut multi: Vec<(Place, u16)> = Vec::new();
         // Places whose narrower loads read the low bits of one wide object.
         let mut narrowed: Vec<Place> = Vec::new();
@@ -849,23 +1065,26 @@ impl Pass<'_> {
                     bits,
                     taken: true,
                     split: false,
+                    rbp_relative: false,
+                    byte_cursor: false,
                 });
                 narrowed.push(Place::Frame(offset));
             }
         }
-        let low_bits = narrowed.clone();
         let mut add = |place: Place, bits: u16, is_taken: bool| {
             let candidate = Named {
                 place,
                 bits,
                 taken: is_taken,
                 split: false,
+                rbp_relative: false,
+                byte_cursor: false,
             };
             match named.iter_mut().find(|known| known.place == place) {
                 Some(known) if known.bits == bits => known.taken |= is_taken,
                 // A narrower load of such a slot (`frame_object` saw that
                 // every narrower access is a load).
-                Some(known) if bits < known.bits && low_bits.contains(&place) => {}
+                Some(known) if bits < known.bits && narrowed.contains(&place) => {}
                 Some(known) => {
                     // The exact-casts layer: a frame slot reused at several
                     // integer widths is decided below, by what each load
@@ -877,7 +1096,10 @@ impl Pass<'_> {
                         && matches!(bits, 8 | 16 | 32 | 64)
                         && matches!(known.bits, 8 | 16 | 32 | 64);
                     if reused {
-                        multi.push((place, bits));
+                        match multi.iter_mut().find(|(at, _)| *at == place) {
+                            Some((_, widths)) => *widths |= bits,
+                            None => multi.push((place, bits)),
+                        }
                     } else {
                         refused.push(known.bytes());
                         refused.push(candidate.bytes());
@@ -895,21 +1117,18 @@ impl Pass<'_> {
         // A place reused at several widths: each width is a slot of its
         // own, provided no access of it is taken and every load reads the
         // store of its own width (`reads_other_writes`, below).
-        multi.sort_unstable_by_key(|&(place, bits)| (place_key(place), bits));
-        multi.dedup();
         let mut splits: Vec<Named> = Vec::new();
         for known in named.iter_mut() {
-            let extra: Vec<u16> = multi
-                .iter()
-                .filter(|&&(place, bits)| place == known.place && bits != known.bits)
-                .map(|&(_, bits)| bits)
-                .collect();
-            if extra.is_empty() {
+            let Some(&(_, widths)) = multi.iter().find(|(place, _)| *place == known.place) else {
                 continue;
-            }
+            };
+            // Width suffixes and overflow refusals follow the same ascending order.
+            let extra = [8u16, 16, 32, 64]
+                .into_iter()
+                .filter(|bits| widths & bits != 0);
             if known.taken {
                 refused.push(known.bytes());
-                for &bits in &extra {
+                for bits in extra {
                     refused.push(Named { bits, ..*known }.bytes());
                 }
                 continue;
@@ -919,10 +1138,10 @@ impl Pass<'_> {
             // object of that width; a narrower load reads its low bits
             // (little-endian, the only order `named_memory` runs for),
             // `(uint32_t)local_208`.
-            let wide = extra.iter().copied().fold(known.bits, u16::max);
+            let wide = extra.clone().fold(known.bits, u16::max);
             if use_types
                 && let (Some(sp), Place::Frame(offset)) = (sp, known.place)
-                && self.stores_only_at(sp, offset, wide)
+                && self.stores_only_at(sp, offset, wide, effects)
             {
                 known.bits = wide;
                 narrowed.push(known.place);
@@ -935,6 +1154,8 @@ impl Pass<'_> {
                     bits,
                     taken: false,
                     split: true,
+                    rbp_relative: false,
+                    byte_cursor: false,
                 });
             }
         }
@@ -974,12 +1195,13 @@ impl Pass<'_> {
                         && overlaps(bytes, other.bytes())
                 })
         });
+        drop(all);
         // Every load of a slot whose address is not taken is preceded on
         // every path by a store to it.
         let uninitialised = if exact {
-            self.reads_other_writes(&named, sp)
+            self.reads_other_writes(&named, sp, effects)
         } else {
-            self.read_before_written(&named, sp)
+            self.read_before_written(&named, sp, effects)
         };
         named.retain(|candidate| candidate.taken || !uninitialised.contains(&candidate.place));
         // The use-types layer: the objects that overlap nothing else, and
@@ -1021,8 +1243,34 @@ impl Pass<'_> {
             });
             objects.retain(|object| !written(object.offset, object.end));
         }
+        // Semantic bit 126: every effect's frame read is a whole named slot
+        // of its width, outside the frame objects; otherwise the frame is
+        // decided without them.
+        let effect_slot = |read: &EffectRead| {
+            let end = read.offset + i64::from(read.bits / 8);
+            named
+                .iter()
+                .position(|slot| {
+                    slot.place == Place::Frame(read.offset) && slot.bits == read.bits && !slot.split
+                })
+                .filter(|_| {
+                    !objects
+                        .iter()
+                        .any(|object| read.offset < object.end && object.offset < end)
+                })
+        };
+        let mut effect_indices: Vec<(EffectRead, usize)> = Vec::with_capacity(effect_reads.len());
+        for read in &effect_reads {
+            match effect_slot(read) {
+                Some(index) => effect_indices.push((*read, index)),
+                None => return false,
+            }
+        }
         for (index, candidate) in named.iter().enumerate() {
             for &(place, bits, address) in &accesses {
+                if effect_reads.iter().any(|read| read.id == address) {
+                    continue;
+                }
                 if place == candidate.place && bits == candidate.bits {
                     if candidate.split {
                         inferred.split_at.insert((address, bits), index);
@@ -1056,6 +1304,11 @@ impl Pass<'_> {
             }
         }
         inferred.named = named;
+        for (read, index) in effect_indices {
+            inferred
+                .effect_slots
+                .insert((read.base, read.displacement, read.bits), index);
+        }
         // The use-types layer: a frame address the text compares, at a
         // taken slot's start, is the slot's address there too.
         if use_types {
@@ -1087,7 +1340,27 @@ impl Pass<'_> {
         }
         if use_types && let Some(frame) = frame {
             self.forward_spills(frame, &narrowed, inferred);
+            if let Some(library_slot) = frame.library_slot {
+                for index in 0..inferred.named.len() {
+                    let named = inferred.named[index];
+                    let Place::Frame(offset) = named.place else {
+                        continue;
+                    };
+                    if named.split
+                        || !matches!(named.bits, 32 | 64)
+                        || narrowed.contains(&named.place)
+                        || inferred.named_types.contains_key(&index)
+                    {
+                        continue;
+                    }
+                    if let Some(slot) = library_slot(offset) {
+                        inferred.named_types.insert(index, slot.spelling.clone());
+                        inferred.library_slots.insert(index, slot);
+                    }
+                }
+            }
         }
+        true
     }
 
     /// The use-types layer over the struct-types layer: the planned frame
@@ -1162,6 +1435,8 @@ impl Pass<'_> {
                 bits: 0,
                 taken: true,
                 split: false,
+                rbp_relative: false,
+                byte_cursor: false,
             });
             inferred.named_types.insert(index, format!("struct {name}"));
             inferred.objects.insert(index, structure);
@@ -1216,7 +1491,8 @@ impl Pass<'_> {
     /// width is used, so the readers see the type they saw.
     fn forward_spills(&self, frame: &FrameInputs<'_>, narrowed: &[Place], inferred: &mut Inferred) {
         let function = self.function;
-        for (index, named) in inferred.named.iter().enumerate() {
+        for index in 0..inferred.named.len() {
+            let named = inferred.named[index];
             if !matches!(named.place, Place::Frame(_))
                 || named.taken
                 || named.bits > 64
@@ -1224,12 +1500,14 @@ impl Pass<'_> {
                 || narrowed.contains(&named.place)
                 || inferred.named_types.contains_key(&index)
                 || inferred.named_decls.contains_key(&index)
+                || inferred.effect_slots.values().any(|&slot| slot == index)
             {
                 continue;
             }
             let mut store: Option<(ValueId, ValueId)> = None;
             let mut loads: Vec<ValueId> = Vec::new();
             let mut refused = false;
+            let mut advancing = false;
             for (id, value) in function.values.iter().enumerate() {
                 let id = id as ValueId;
                 let (address, bits) = match value.op {
@@ -1247,6 +1525,16 @@ impl Pass<'_> {
                 match value.op {
                     Op::Load { .. } => loads.push(id),
                     Op::Store { v, .. } if store.is_none() => store = Some((id, v)),
+                    Op::Store { v, .. }
+                        if named.bits == 64
+                            && frame.infer_cursor.is_some()
+                            && store.is_some_and(|(_, first)| {
+                                matches!(function.value(first).op, Op::LiveIn(_))
+                            })
+                            && self.cursor_update(index, id, v, inferred) =>
+                    {
+                        advancing = true;
+                    }
                     _ => {
                         refused = true;
                         break;
@@ -1271,11 +1559,239 @@ impl Pass<'_> {
             {
                 continue;
             }
+            // An advancing spill is mutable. Even when the declaration
+            // proof fails, never forward its loads or remove its stores.
+            if advancing {
+                if let Some(infer) = frame.infer_cursor
+                    && self.printed.of(entry) == [User::Value(store)]
+                    && infer(register)
+                    && self.byte_cursor(index, &loads, inferred)
+                    && !function.values.iter().enumerate().any(|(id, value)| {
+                        id as ValueId != entry && matches!(value.op, Op::LiveIn(r) if r == register)
+                    })
+                {
+                    let decl = Decl::Pointer(8);
+                    inferred.params.insert(register, decl);
+                    // A reload assigned to an integer temporary must
+                    // still read integer storage. Inline reloads use
+                    // the normal pointer-to-word cast for arithmetic.
+                    if loads.iter().all(|&load| {
+                        self.tree.var(load).is_none_or(|var| {
+                            inferred.var(var) == Some(decl)
+                                && inferred.pointer_loads.get(&load) == Some(&8)
+                        })
+                    }) {
+                        inferred.named_types.insert(index, decl.spelling());
+                        inferred.named_decls.insert(index, decl);
+                        inferred.named[index].byte_cursor = true;
+                        inferred.named_pointers.extend(
+                            loads
+                                .into_iter()
+                                .filter(|load| inferred.pointer_loads.contains_key(load)),
+                        );
+                    }
+                }
+                continue;
+            }
+            // Forwarding proved every reload reads this entry value. Carry
+            // its use as an address back to the parameter as well.
+            if named.bits == 64
+                && let Some(infer) = frame.infer_spill
+                && self.printed.of(entry) == [User::Value(store)]
+                && infer(register)
+                && let Some(decl) = self.spill_pointee(&loads)
+                && !function.values.iter().enumerate().any(|(id, value)| {
+                    id as ValueId != entry && matches!(value.op, Op::LiveIn(r) if r == register)
+                })
+            {
+                inferred.params.insert(register, decl);
+            }
             for load in loads {
                 inferred.forwarded.insert(load, entry);
             }
             inferred.forwarded_stores.push(store);
         }
+    }
+
+    /// The only permitted replacement for an initial argument spill is
+    /// a full-width load of that slot plus one, stored back to it. The
+    /// increment itself cannot also escape to another reader.
+    fn cursor_update(
+        &self,
+        slot: usize,
+        store: ValueId,
+        step: ValueId,
+        inferred: &Inferred,
+    ) -> bool {
+        let Op::Bin(BinaryOp::Add, a, b) = self.function.value(step).op else {
+            return false;
+        };
+        let load = if self.constant(b) == Some(1) {
+            a
+        } else if self.constant(a) == Some(1) {
+            b
+        } else {
+            return false;
+        };
+        self.integer(step)
+            && self.integer(load)
+            && matches!(self.function.value(load).op, Op::Load { addr, .. }
+                if inferred.named_at.get(&addr) == Some(&slot))
+            && self.printed.of(step) == [User::Value(store)]
+    }
+
+    /// Named, non-escaping slots have a reaching store on every path.
+    /// With one seed and only self-increments, every load is therefore
+    /// derived from that seed. Require byte access in addition to the
+    /// stride. Counting, escaping or accessing another width vetoes it.
+    #[cold]
+    fn byte_cursor(&self, slot: usize, loads: &[ValueId], inferred: &Inferred) -> bool {
+        let mut accessed = false;
+        for &load in loads {
+            if !self.integer(load) || self.printed.of(load).is_empty() {
+                return false;
+            }
+            for &user in self.printed.of(load) {
+                let User::Value(reader) = user else {
+                    return false;
+                };
+                match self.function.value(reader).op {
+                    Op::Cmp {
+                        pred: Pred::Eq | Pred::Ne,
+                        a,
+                        b,
+                    } if self.constant(if a == load { b } else { a }) == Some(0) => {}
+                    // All stores after initialization passed cursor_update.
+                    Op::Bin(BinaryOp::Add, ..) => {
+                        let [User::Value(store)] = self.printed.of(reader) else {
+                            return false;
+                        };
+                        let Op::Store { addr, v, .. } = self.function.value(*store).op else {
+                            return false;
+                        };
+                        if v != reader || inferred.named_at.get(&addr) != Some(&slot) {
+                            return false;
+                        }
+                    }
+                    _ if self.spill_access(reader, load) == Some(8) => accessed = true,
+                    _ => return false,
+                }
+            }
+        }
+        accessed
+    }
+
+    /// A direct load or store through a reloaded argument gives a
+    /// candidate element width. A null check is compatible but never
+    /// sufficient. Joins and integer consumers invalidate the proof.
+    #[cold]
+    #[inline(never)]
+    fn spill_pointee(&self, loads: &[ValueId]) -> Option<Decl> {
+        let mut widths = 0u16;
+        let mut field = false;
+        for &load in loads {
+            if self.tree.var(load).is_some() || self.function.value(load).class != Class::Int {
+                return None;
+            }
+            for &user in self.printed.of(load) {
+                let User::Value(reader) = user else {
+                    return None;
+                };
+                if let Op::Cmp {
+                    pred: Pred::Eq | Pred::Ne,
+                    a,
+                    b,
+                } = self.function.value(reader).op
+                    && self.constant(if a == load { b } else { a }) == Some(0)
+                {
+                    continue;
+                }
+                if let Op::Bin(BinaryOp::Add, a, b) = self.function.value(reader).op
+                    && (a == load) != (b == load)
+                {
+                    let offset = if a == load { b } else { a };
+                    match self.spill_address(reader, offset)? {
+                        Decl::Pointer(bits) => widths |= bits,
+                        Decl::VoidPointer => field = true,
+                        _ => return None,
+                    }
+                } else {
+                    widths |= self.spill_access(reader, load)?;
+                }
+            }
+        }
+        if field {
+            Some(Decl::VoidPointer)
+        } else if widths.is_power_of_two() {
+            Some(Decl::Pointer(widths))
+        } else {
+            None
+        }
+    }
+
+    /// Require the actual memory address, excluding a stored value that
+    /// happens to be another operand of the same instruction.
+    pub(super) fn spill_access(&self, reader: ValueId, address: ValueId) -> Option<u16> {
+        let bits = self.access_width(reader, address)?;
+        let access = self.function.value(reader);
+        let class = match access.op {
+            Op::Store { v, .. } => self.function.value(v).class,
+            _ => access.class,
+        };
+        (class == Class::Int && matches!(bits, 8 | 16 | 32 | 64)).then_some(bits)
+    }
+
+    /// A small positive field displacement proves only the address of
+    /// an object. Exclude constants that could themselves name globals.
+    /// An extended integer index can also establish an element width
+    /// when its byte stride matches every access at that address.
+    fn spill_address(&self, address: ValueId, offset: ValueId) -> Option<Decl> {
+        if !self.integer(address) || self.tree.var(address).is_some() {
+            return None;
+        }
+        let decl = if let Some(displacement) = self.constant(offset) {
+            if displacement <= 0 || displacement as u128 >= super::globals::MIN_GLOBAL {
+                return None;
+            }
+            Decl::VoidPointer
+        } else {
+            // A pair of word-sized operands is ambiguous. Require an
+            // explicit extension from a narrow integer before scaling.
+            let (index, stride) = self.scaled_index(offset).unwrap_or((offset, 1));
+            let value = self.function.value(index);
+            let (v, bits) = match value.op {
+                Op::Ext { v, .. } => (v, self.function.value(v).bits),
+                _ => super::super::readable_text::sign_extension(self.function, index, |id| {
+                    self.tree.var(id).is_some()
+                })?,
+            };
+            // A zero-extended value can itself be a low address. It must
+            // be consumed solely by this index calculation.
+            let consumer = if stride == 1 { address } else { offset };
+            if value.bits != 64
+                || !matches!(bits, 8 | 16 | 32)
+                || self.function.value(v).class != Class::Int
+                || self.library_pointer.is_some_and(|typed| typed(index))
+                || self.printed.of(index) != [User::Value(consumer)]
+            {
+                return None;
+            }
+            Decl::Pointer(8 * stride as u16)
+        };
+        let readers = self.printed.of(address);
+        if readers.is_empty() {
+            return None;
+        }
+        for &user in readers {
+            let User::Value(reader) = user else {
+                return None;
+            };
+            let bits = self.spill_access(reader, address)?;
+            if matches!(decl, Decl::Pointer(width) if width != bits) {
+                return None;
+            }
+        }
+        Some(decl)
     }
 
     /// The exact-casts layer's form of [`Pass::read_before_written`]: the
@@ -1284,20 +1800,20 @@ impl Pass<'_> {
     /// passes when every load of each width reads, on every path, a last
     /// store to the place made at that width: its widths then hold the
     /// values of separate objects, one per width.
-    fn reads_other_writes(&self, named: &[Named], sp: Option<VarId>) -> Vec<Place> {
+    fn reads_other_writes(&self, named: &[Named], sp: Option<VarId>, effects: bool) -> Vec<Place> {
         const NONE: u16 = 0;
         const CONFLICT: u16 = u16::MAX;
         let Some(sp) = sp else {
             return Vec::new();
         };
         let function = self.function;
-        // The places, each with its widths.
-        let mut places: Vec<(i64, Vec<u16>)> = Vec::new();
+        // Filtering above kept only power-of-two widths through 128.
+        let mut places: Vec<(i64, u16)> = Vec::new();
         for candidate in named.iter().filter(|candidate| !candidate.taken) {
             if let Place::Frame(offset) = candidate.place {
                 match places.iter_mut().find(|(at, _)| *at == offset) {
-                    Some((_, widths)) => widths.push(candidate.bits),
-                    None => places.push((offset, vec![candidate.bits])),
+                    Some((_, widths)) => *widths |= candidate.bits,
+                    None => places.push((offset, candidate.bits)),
                 }
             }
         }
@@ -1305,10 +1821,13 @@ impl Pass<'_> {
             return Vec::new();
         }
         let place_of = |address: ValueId, bits: u16| {
+            if !bits.is_power_of_two() {
+                return None;
+            }
             let offset = calls::entry_stack_offset(function, address, sp)?;
             places
                 .iter()
-                .position(|(at, widths)| *at == offset && widths.contains(&bits))
+                .position(|(at, widths)| *at == offset && widths & bits != 0)
         };
         // The width of the last store to each place, NONE before any, and
         // CONFLICT where paths disagree.
@@ -1360,6 +1879,18 @@ impl Pass<'_> {
                                 bad[place] = true;
                             }
                         }
+                        // Semantic bit 126: an effect's frame operand.
+                        Op::Intrinsic { .. } if effects && round > 0 => {
+                            if let Some(read) = self.effect_read(id, sp)
+                                && read.bits.is_power_of_two()
+                                && let Some(place) = places.iter().position(|(at, widths)| {
+                                    *at == read.offset && widths & read.bits != 0
+                                })
+                                && current[place] != read.bits
+                            {
+                                bad[place] = true;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1388,7 +1919,7 @@ impl Pass<'_> {
     /// of `wide` bits or fewer, reads on every path a store made there
     /// before it: the narrower loads then read the low bits of the value
     /// the last store wrote.
-    fn stores_only_at(&self, sp: VarId, offset: i64, wide: u16) -> bool {
+    fn stores_only_at(&self, sp: VarId, offset: i64, wide: u16, effects: bool) -> bool {
         let function = self.function;
         let bytes = i64::from(wide / 8);
         let overlapping = |address: ValueId, width: u16| {
@@ -1397,7 +1928,7 @@ impl Pass<'_> {
                 (at, at < offset + bytes && offset < end)
             })
         };
-        for value in &function.values {
+        for (id, value) in function.values.iter().enumerate() {
             match value.op {
                 Op::Store { addr, v, .. } => {
                     let width = function.value(v).bits;
@@ -1410,6 +1941,16 @@ impl Pass<'_> {
                 Op::Load { addr, .. } => {
                     if let Some((at, true)) = overlapping(addr, value.bits)
                         && (at != offset || value.bits > wide)
+                    {
+                        return false;
+                    }
+                }
+                // Semantic bit 126: an effect's frame operand reads the
+                // bytes too; it keeps the slot at one width.
+                Op::Intrinsic { .. } if effects => {
+                    if let Some(read) = self.effect_read(id as ValueId, sp)
+                        && read.offset < offset + bytes
+                        && offset < read.offset + i64::from(read.bits.div_ceil(8))
                     {
                         return false;
                     }
@@ -1462,7 +2003,7 @@ impl Pass<'_> {
 
     /// The frame slots among `named` some load reads on a path that has
     /// not stored them.
-    fn read_before_written(&self, named: &[Named], sp: Option<VarId>) -> Vec<Place> {
+    fn read_before_written(&self, named: &[Named], sp: Option<VarId>, effects: bool) -> Vec<Place> {
         let Some(sp) = sp else {
             return Vec::new();
         };
@@ -1523,6 +2064,17 @@ impl Pass<'_> {
                             if let Some(slot) = slot_of(addr, value.bits)
                                 && !current[slot]
                                 && round > 0
+                            {
+                                bad[slot] = true;
+                            }
+                        }
+                        // Semantic bit 126: an effect's frame operand.
+                        Op::Intrinsic { .. } if effects && round > 0 => {
+                            if let Some(read) = self.effect_read(id, sp)
+                                && let Some(slot) = slots
+                                    .iter()
+                                    .position(|&slot| slot == (read.offset, read.bits))
+                                && !current[slot]
                             {
                                 bad[slot] = true;
                             }

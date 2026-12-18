@@ -14,6 +14,12 @@
 //! A tool that is not known here runs in a worker. Background jobs (sweep
 //! jobs, index preparation) run in the worker that started them; their
 //! status and cancel calls are sent to that worker.
+//!
+//! Shared work. The one-call query tools build a binary's indexes on first
+//! use (`PREPARES`): concurrent such calls for a binary the pool has not
+//! seen answered wait for the one that runs, instead of each building the
+//! indexes in a worker of its own. Identical read-only calls in flight
+//! (`COALESCE`) share one run and its reply.
 
 use std::{
     ffi::OsString,
@@ -335,6 +341,98 @@ const LONG: &[&str] = &[
     "patch_write",
 ];
 
+/// One-call tools that agents call side by side: each may build its
+/// binary's function, reference and string indexes when the store has none
+/// (`Call::prepares`).
+const PREPARES: &[&str] = &[
+    "find_function",
+    "metadata",
+    "list_functions",
+    "function_at",
+    "resolve_data",
+    "function_coverage",
+    "decompile",
+    "xrefs",
+    "callers",
+    "callees",
+    "find_string",
+    "prepare_binary",
+    "value_origin",
+    "value_uses",
+    "caller_args",
+    "emulate_function",
+    "emulate_until",
+    "list_classes",
+    "read_class",
+    "search_bytes",
+    "search_instructions",
+    "search_constants",
+];
+
+/// Read-only tools whose reply is a function of their arguments and the
+/// store: identical calls in flight share one run (`Call::coalesce`).
+const COALESCE: &[&str] = &[
+    "find_function",
+    "metadata",
+    "list_functions",
+    "function_at",
+    "resolve_data",
+    "function_coverage",
+    "decompile",
+    "xrefs",
+    "callers",
+    "callees",
+    "find_string",
+    "value_origin",
+    "value_uses",
+    "caller_args",
+    "list_classes",
+    "read_class",
+    "search_bytes",
+    "search_instructions",
+    "search_constants",
+];
+
+/// The tool that runs and its arguments: a compact session names the
+/// canonical tool inside the arguments of its gateway.
+fn canonical<'a>(
+    name: &'a str,
+    arguments: Option<&'a Map<String, Value>>,
+) -> (&'a str, Option<&'a Map<String, Value>>) {
+    if !matches!(name, "invoke_tool" | "invoke_read_tool") {
+        return (name, arguments);
+    }
+    let tool = arguments
+        .and_then(|arguments| arguments.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or(name);
+    if tool == name {
+        return (name, arguments);
+    }
+    let inner = arguments
+        .and_then(|arguments| arguments.get("arguments"))
+        .and_then(Value::as_object);
+    (tool, inner)
+}
+
+/// How the pool schedules a call besides its route: whether it may build
+/// its binary's indexes, and whether identical calls in flight share it.
+fn sharing(name: &str, arguments: Option<&Map<String, Value>>, hooks: bool) -> (bool, bool) {
+    let (tool, inner) = canonical(name, arguments);
+    if tool == TEST_HOOK_TOOL {
+        // A test chooses, so it can run hook calls as either kind.
+        let flag = |key: &str| {
+            hooks
+                && inner
+                    .and_then(|arguments| arguments.get(key))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        };
+        return (flag("prepares"), flag("coalesce"));
+    }
+    (PREPARES.contains(&tool), COALESCE.contains(&tool))
+}
+
 /// Where a call runs: `None` in the server process, otherwise its deadline
 /// class and route in the pool.
 fn routing(
@@ -343,23 +441,7 @@ fn routing(
     hooks: bool,
 ) -> Option<(Class, Route)> {
     // Compact sessions name the canonical tool inside the arguments.
-    let tool = if matches!(name, "invoke_tool" | "invoke_read_tool") {
-        arguments
-            .and_then(|arguments| arguments.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or(name)
-    } else {
-        name
-    };
-    let inner = || {
-        if tool == name {
-            arguments
-        } else {
-            arguments
-                .and_then(|arguments| arguments.get("arguments"))
-                .and_then(Value::as_object)
-        }
-    };
+    let (tool, inner) = canonical(name, arguments);
     if tool == TEST_HOOK_TOOL {
         // The read deadline, so a test can shorten it without shortening
         // the deadline of the real calls it makes.
@@ -369,7 +451,7 @@ fn routing(
         return None;
     }
     let cancel = tool == "run_dex_sweep_slice"
-        && inner()
+        && inner
             .and_then(|arguments| arguments.get("cancel"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -406,6 +488,7 @@ pub(crate) async fn forward(
 ) -> Option<CallToolResponse> {
     let (pool, hooks) = POOL.get()?;
     let (class, route) = routing(&request.name, request.arguments.as_ref(), *hooks)?;
+    let (prepares, coalesce) = sharing(&request.name, request.arguments.as_ref(), *hooks);
     let client = if let Some(id) = local_client_id {
         format!("local:{id}")
     } else {
@@ -436,6 +519,8 @@ pub(crate) async fn forward(
         subject,
         class,
         route,
+        prepares,
+        coalesce,
     };
     let call = if use_compact_gateway && call.subject.is_none() {
         via_compact_gateway(call, "invoke_tool")
@@ -485,6 +570,8 @@ pub(super) async fn local_sweep_status(
         subject: None,
         class: Class::Read,
         route: Route::Attached,
+        prepares: false,
+        coalesce: false,
     };
     let call = if compact_worker {
         via_compact_gateway(call, "invoke_read_tool")
@@ -596,6 +683,56 @@ mod tests {
         assert_eq!(
             route("some_future_tool", json!({})),
             Some((Class::Analysis, Route::Analysis))
+        );
+    }
+
+    #[test]
+    fn index_building_and_read_only_tools_share_work() {
+        let share = |name: &str, arguments: Value| sharing(name, arguments.as_object(), false);
+        // A query that builds indexes, read-only: both.
+        assert_eq!(share("decompile", json!({"path": "a"})), (true, true));
+        assert_eq!(share("xrefs", json!({"binary_id": "a"})), (true, true));
+        assert_eq!(share("find_string", json!({"path": "a"})), (true, true));
+        // Builds indexes but writes the store or runs long: never one run
+        // for two calls.
+        assert_eq!(share("prepare_binary", json!({"path": "a"})), (true, false));
+        assert_eq!(
+            share("emulate_function", json!({"path": "a"})),
+            (true, false)
+        );
+        // Neither: imports, writes, sweeps, job reads, local tools.
+        for tool in [
+            "import_artifact",
+            "annotate",
+            "define_function",
+            "start_sweep",
+            "sweep_job_status",
+            "read_decompilation",
+            "list_store",
+        ] {
+            assert_eq!(share(tool, json!({"path": "a"})), (false, false), "{tool}");
+        }
+        // A compact session's gateway is judged by the tool it runs.
+        assert_eq!(
+            share(
+                "invoke_read_tool",
+                json!({"name": "callers", "arguments": {"path": "a"}})
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            share(
+                "invoke_tool",
+                json!({"name": "annotate", "arguments": {"path": "a"}})
+            ),
+            (false, false)
+        );
+        // The test hook chooses, and only with hooks on.
+        let hook = json!({"prepares": true, "coalesce": true});
+        assert_eq!(share(TEST_HOOK_TOOL, hook.clone()), (false, false));
+        assert_eq!(
+            sharing(TEST_HOOK_TOOL, hook.as_object(), true),
+            (true, true)
         );
     }
 

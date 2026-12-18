@@ -658,54 +658,51 @@ fn ne_stub(signature: &[u8; 2]) -> Vec<u8> {
 }
 
 #[test]
-fn ne_le_and_lx_are_recognised_and_unsupported() {
+fn ne_is_recognised_and_decoded_while_le_and_lx_are_unsupported() {
     use crate::pe_header::legacy::{self, LegacyFormat};
     let mut ne = ne_stub(b"NE");
     ne[0x82] = 5;
     ne[0x83] = 10;
     put16(&mut ne, 0x80 + 0x0c, 0x8302);
     put16(&mut ne, 0x80 + 0x1c, 3);
+    put16(&mut ne, 0x80 + 0x22, 0x40);
     put16(&mut ne, 0x80 + 0x26, 0x60);
     ne[0x80 + 0x36] = 2;
     ne[0x80 + 0x3e] = 10;
     ne[0x80 + 0x3f] = 3;
     ne[0xe0] = 6;
     ne[0xe1..0xe7].copy_from_slice(b"SOUNDS");
+    // A segment table of three empty (sector 0) segments at ne+0x40, so the
+    // image opens with a layout zword can analyse.
+    for index in 0..3 {
+        let at = 0x80 + 0x40 + index * 8;
+        put16(&mut ne, at, 0);
+        put16(&mut ne, at + 2, 0);
+        put16(&mut ne, at + 4, 0);
+        put16(&mut ne, at + 6, 0);
+    }
     let path = temp_file("ne16.drv", &ne);
     let mut file = File::open(&path).unwrap();
     let (format, lfanew) = legacy::probe(&mut file).unwrap().unwrap();
     assert_eq!((format, lfanew), (LegacyFormat::Ne, 0x80));
     let header = legacy::read(&mut file, format, lfanew).unwrap();
-    assert_eq!(header.status, "unsupported");
-    assert_eq!(
-        header.reason,
-        "unsupported executable format: 16-bit NE (Windows 3.x / OS/2)"
-    );
+    assert_eq!(header.status, "decoded");
+    assert!(header.reason.contains("16-bit NE"));
     assert_eq!(header.module_name.as_deref(), Some("SOUNDS"));
     assert_eq!(header.target_os, Some("windows"));
     assert_eq!(header.library, Some(true));
     assert_eq!(header.linker_version.as_deref(), Some("5.10"));
     assert_eq!(header.expected_windows_version.as_deref(), Some("3.10"));
     assert_eq!(header.segment_count, Some(3));
-    // The artifact inspection reports the kind and the unsupported state.
+    // The artifact inspection reports the kind and the decoded image.
     let info = crate::artifact::inspect(&path, 16).unwrap();
     assert_eq!(info.kind, crate::artifact::ArtifactKind::Ne);
     let value = serde_json::to_value(&info).unwrap();
     assert_eq!(value["kind"], "ne");
-    assert_eq!(value["image_status"]["status"], "unsupported");
-    assert!(
-        value["image_status"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("16-bit NE")
-    );
+    assert!(value["image_status"].is_null());
     assert_eq!(value["legacy_executable"]["module_name"], "SOUNDS");
     assert!(info.pe_header.is_none());
-    assert!(
-        crate::sweep::unsupported_input(&path)
-            .unwrap()
-            .contains("16-bit NE")
-    );
+    assert!(crate::sweep::unsupported_input(&path).is_none());
     // LE: a virtual device driver.
     let mut le = ne_stub(b"LE");
     put16(&mut le, 0x80 + 0x08, 2);

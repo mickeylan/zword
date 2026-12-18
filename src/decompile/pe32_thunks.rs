@@ -170,6 +170,16 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.unwind_entry_for(entry, x64_evidence)
     }
 
+    fn unwind_entry_with(
+        &self,
+        entry: u64,
+        x64_evidence: bool,
+        branch_owner: bool,
+    ) -> Option<std::sync::Arc<super::unwind_parts::UnwindEntry>> {
+        self.inner
+            .unwind_entry_with(entry, x64_evidence, branch_owner)
+    }
+
     fn unwind_owner(&self, address: u64) -> Option<super::unwind_parts::OwnerRow> {
         self.inner.unwind_owner(address)
     }
@@ -235,6 +245,14 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.closed_argument_reads(address, convention)
     }
 
+    fn call_pointers(&self, address: u64) -> u16 {
+        self.inner.call_pointers(address)
+    }
+
+    fn call_widths(&self, address: u64) -> u16 {
+        self.inner.call_widths(address)
+    }
+
     fn body_signature(
         &self,
         address: u64,
@@ -250,6 +268,14 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.unread_result(address)
     }
 
+    fn unread_result_viewed(
+        &self,
+        address: u64,
+        view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.inner.unread_result_viewed(address, view)
+    }
+
     fn second_result(
         &self,
         address: u64,
@@ -263,6 +289,14 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         address: u64,
     ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
         self.inner.unread_result_handed_on(address)
+    }
+
+    fn unread_result_handed_on_viewed(
+        &self,
+        address: u64,
+        view: super::return_uses::UnreadView,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.inner.unread_result_handed_on_viewed(address, view)
     }
 
     fn string_at(&self, address: u64) -> Option<(String, bool)> {

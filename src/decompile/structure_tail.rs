@@ -31,7 +31,7 @@ use super::pipeline::GraphSideInfo;
 /// Operations followed when folding an address or a stack offset.
 const MAX_FOLD_DEPTH: u32 = 32;
 
-fn register(function: &Function, root: &str) -> Option<VarId> {
+pub(super) fn register(function: &Function, root: &str) -> Option<VarId> {
     function
         .vars
         .iter()
@@ -42,7 +42,7 @@ fn register(function: &Function, root: &str) -> Option<VarId> {
 /// The register a call leaves the return address in, where it is one: the
 /// AAPCS64 link register X30 (Arm ARM, `BL`/`BLR`: "X30 is set to the
 /// address of the next instruction"). x86-64 calls push it on the stack.
-fn link_register(convention: CallConvention) -> Option<&'static str> {
+pub(super) fn link_register(convention: CallConvention) -> Option<&'static str> {
     match convention {
         CallConvention::Aapcs64 | CallConvention::GoInternalArm64 => Some("x30"),
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some("arm_r14"),
@@ -92,8 +92,24 @@ pub(crate) fn constant(function: &Function, id: ValueId, depth: u32) -> Option<u
 }
 
 /// The value as the entry value of `sp` plus a constant offset.
-fn entry_offset(function: &Function, id: ValueId, sp: VarId, depth: u32) -> Option<i128> {
+pub(super) fn entry_offset(
+    function: &Function,
+    id: ValueId,
+    sp: VarId,
+    depth: u32,
+) -> Option<i128> {
     entry_offset_with(function, id, sp, depth, None)
+}
+
+/// [`entry_offset`] through joins of paths at one offset (see
+/// [`entry_offset_with`]): every path to the value brings the entry value
+/// of `sp` plus the same constant.
+pub(crate) fn joined_entry_offset(function: &Function, id: ValueId, sp: VarId) -> Option<i128> {
+    let mut joins = Joins {
+        assumed: Vec::new(),
+        budget: MAX_STACK_JOINS,
+    };
+    entry_offset_with(function, id, sp, 0, Some(&mut joins))
 }
 
 /// The joins [`entry_offset_with`] reads: those it assumes an offset for
@@ -395,6 +411,201 @@ fn tail_target(function: &Function, mut target: ValueId, pointers: bool) -> bool
     false
 }
 
+/// A jump's target as a constant address, folded through zero and sign
+/// extension, narrowing and sums of constants (`mov eax, 0x401000; jmp
+/// rax` targets the zero-extended constant, `adrp x27, page; add x27, x27,
+/// #0x700; br x27` a sum): a jump to a fixed address, not one through a
+/// code pointer. Semantic profile bit 101; before it [`tail_target`]
+/// refused only a target that was itself a constant.
+pub(super) fn constant_address(function: &Function, id: ValueId, depth: u32) -> Option<u64> {
+    if depth > MAX_FOLD_DEPTH {
+        return None;
+    }
+    let value = function.values.get(id as usize)?;
+    let mask = |bits: u16| {
+        if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        }
+    };
+    if value.bits == 0 || value.bits > 64 {
+        return None;
+    }
+    let result = match &value.op {
+        Op::Const(constant) => constant.get() as u64,
+        Op::Ext { signed, v } => {
+            let bits = function.values.get(*v as usize)?.bits;
+            let inner = constant_address(function, *v, depth + 1)?;
+            if *signed && bits > 0 && bits < 64 && inner & (1u64 << (bits - 1)) != 0 {
+                inner | !mask(bits)
+            } else {
+                inner
+            }
+        }
+        Op::Extract { lo, v } => {
+            let inner = constant_address(function, *v, depth + 1)?;
+            inner.checked_shr(u32::from(*lo)).unwrap_or(0)
+        }
+        Op::Bin(op @ (BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Or), a, b) => {
+            let (a, b) = (
+                constant_address(function, *a, depth + 1)?,
+                constant_address(function, *b, depth + 1)?,
+            );
+            match op {
+                BinaryOp::Add => a.wrapping_add(b),
+                BinaryOp::Subtract => a.wrapping_sub(b),
+                _ => a | b,
+            }
+        }
+        _ => return None,
+    };
+    Some(result & mask(value.bits))
+}
+
+/// A register jump that was made a direct jump for `calls::prepare` to
+/// judge ([`constant_jumps`]): the block and the jump it was.
+pub struct ConstantJump {
+    block: usize,
+    /// The address of the jump instruction.
+    pub jump: u64,
+    /// The constant it jumps to.
+    pub target: u64,
+    /// Go's function table lists the target.
+    pub go: bool,
+    was: Terminator,
+}
+
+/// Make each register jump to a constant address that a name table
+/// declares a function start the direct jump it is (semantic profile bit
+/// 101): `adrp x27, page; add x27, x27, #0x700; br x27` and `mov eax,
+/// 0x401000; jmp rax` jump where `b 0x...` and `jmp 0x...` would. The
+/// evidence is that of a direct jump the decompiler leaves out
+/// (`tailcall::trim`): `CalleeSource::start` names the address a function
+/// or a Go function, not a split-off fragment. A constant that is the
+/// address of an instruction of the function itself, or that no table
+/// names, is left as it is. `calls::prepare` then judges the jump by the
+/// rules of a direct tail jump; [`restore_constant_jumps`] puts back those
+/// it refuses.
+pub fn constant_jumps(
+    function: &mut Function,
+    callees: &dyn super::calls::CalleeSource,
+) -> Vec<ConstantJump> {
+    use super::calls::Start;
+    let mut found = Vec::new();
+    for index in 0..function.blocks.len() {
+        let block = &function.blocks[index];
+        let Terminator::IndirectJump {
+            target,
+            targets,
+            values,
+        } = &block.term
+        else {
+            continue;
+        };
+        if !targets.is_empty() || block.insn_count == 0 {
+            continue;
+        }
+        let Some(address) = constant_address(function, *target, 0) else {
+            continue;
+        };
+        let last = block.first_insn + block.insn_count - 1;
+        let Some(jump) = function.insns.get(last as usize).map(|insn| insn.address) else {
+            continue;
+        };
+        if function.insns.iter().any(|insn| insn.address == address) {
+            continue;
+        }
+        let go = match callees.start(address) {
+            Some(Start::Function) => false,
+            Some(Start::Go) => true,
+            Some(Start::Fragment) | None => continue,
+        };
+        let direct = Terminator::Unrecovered {
+            target: Some(address),
+            targets: Vec::new(),
+            values: values.clone(),
+        };
+        let was = std::mem::replace(&mut function.blocks[index].term, direct);
+        found.push(ConstantJump {
+            block: index,
+            jump,
+            target: address,
+            go,
+            was,
+        });
+    }
+    found
+}
+
+/// Put back the register jumps of [`constant_jumps`] that
+/// `calls::prepare` did not make tail calls: each is the indirect jump it
+/// was, with the unresolved continuation it had.
+pub fn restore_constant_jumps(function: &mut Function, jumps: Vec<ConstantJump>) {
+    for jump in jumps {
+        if let Some(block) = function.blocks.get_mut(jump.block)
+            && matches!(block.term, Terminator::Unrecovered { .. })
+        {
+            block.term = jump.was;
+        }
+    }
+}
+
+/// Whether a jump's target is what a register outside the convention's
+/// parameters held when the function was entered (semantic profile bit
+/// 101): `mov rsi, rdx; jmp rax`, `br x9`, `br x16` with the register
+/// untouched. A caller defines the argument registers; RAX, R10 and R11,
+/// or X8 to X17 (the veneer registers X16 and X17 among them, which a
+/// real thunk loads first), hold nothing it promised, so such a jump is
+/// most likely a part of another function entered with that function's
+/// state. The target is read through copies (`x | 0`, `x + 0`), pointer
+/// authentications and joins; a join counts when any of its paths brings
+/// such a value. A convention whose argument registers are not listed is
+/// not judged.
+pub(super) fn target_outside_parameters(
+    function: &Function,
+    target: ValueId,
+    convention: CallConvention,
+) -> bool {
+    let arguments = super::calls::argument_registers(convention);
+    if arguments.is_empty() {
+        return false;
+    }
+    fn walk(
+        function: &Function,
+        id: ValueId,
+        arguments: &[&str],
+        seen: &mut Vec<ValueId>,
+        budget: &mut u32,
+    ) -> bool {
+        if *budget == 0 || seen.contains(&id) {
+            return false;
+        }
+        *budget -= 1;
+        seen.push(id);
+        let zero = |id: ValueId| matches!(&function.value(id).op, Op::Const(c) if c.get() == 0);
+        match function.values.get(id as usize).map(|value| &value.op) {
+            Some(Op::LiveIn(var)) => matches!(
+                function.vars.get(usize::from(*var)).map(|var| &var.variable),
+                Some(Variable::Register { root }) if !arguments.contains(&root.as_ref())
+            ),
+            Some(Op::Bin(BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add, a, b)) if zero(*a) => {
+                walk(function, *b, arguments, seen, budget)
+            }
+            Some(Op::Bin(BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add, a, b)) if zero(*b) => {
+                walk(function, *a, arguments, seen, budget)
+            }
+            Some(Op::Result { of, index: 0 }) => authenticated_pointer(function, *of)
+                .is_some_and(|pointer| walk(function, pointer, arguments, seen, budget)),
+            Some(Op::Phi { inputs, .. }) => inputs
+                .iter()
+                .any(|&(_, input)| walk(function, input, arguments, seen, budget)),
+            _ => false,
+        }
+    }
+    walk(function, target, arguments, &mut Vec::new(), &mut 64)
+}
+
 /// Most pointer authentications followed from a jump's target to the pointer
 /// they check. Compilers authenticate a pointer once before jumping through
 /// it (`braa` is one authentication); sixteen leaves room for hand-written
@@ -511,11 +722,28 @@ fn given_no_frame_address(function: &Function, site: &CallSite, sp: VarId) -> bo
 /// `condense_alias` and the stack-save rules rest on. Above the callee's
 /// home space lie its stack arguments, of which the call's inferred
 /// arguments (an assumption the header prints) hold none.
-fn spilled_entry_value(
+pub(crate) fn spilled_entry_value(
     function: &Function,
     value: ValueId,
     var: VarId,
     sp: VarId,
+) -> Option<ValueId> {
+    spilled_entry_value_with(function, value, var, sp, false)
+}
+
+/// [`spilled_entry_value`], and with `clear` (semantic profile bit 102) a
+/// slot in the function's own home space is held to the same condition at
+/// every call between as a slot of its frame: the 32 bytes of home space
+/// that call gives its callee (from the call's stack pointer up) end at or
+/// below the slot. A call made with the stack pointer less than 0x20 below
+/// the slot (`push rbx; call g` with a save at `[rsp+0x10]`) hands the
+/// callee a home space that covers it.
+pub(crate) fn spilled_entry_value_with(
+    function: &Function,
+    value: ValueId,
+    var: VarId,
+    sp: VarId,
+    clear: bool,
 ) -> Option<ValueId> {
     let reload = function.values.get(value as usize)?;
     let (mut memory, addr) = match reload.op {
@@ -553,7 +781,7 @@ fn spilled_entry_value(
                 if !given_no_frame_address(function, site, sp) {
                     return None;
                 }
-                if !home {
+                if !home || clear {
                     let stack = site.args.iter().find_map(|arg| match arg.loc {
                         ArgLoc::Register(at) if at == sp => Some(arg.value),
                         ArgLoc::Register(_) => None,
@@ -623,6 +851,33 @@ pub fn indirect_tail_calls(
     pointers: bool,
     schema: u32,
 ) -> u32 {
+    indirect_tail_calls_after(function, side, resolvers, pointers, schema, None)
+}
+
+/// [`indirect_tail_calls`], and with `built` (semantic profile bit 101,
+/// `PassSet::MIXED_TAIL_JUMPS`) the jumps are judged against the function
+/// as it was built: `built` is the number of variables the builder named.
+///
+/// `calls::prepare` runs first. Where it converts a direct jump to another
+/// function's start, it names the convention's input registers the
+/// function never named, the stack pointer among them, with their entry
+/// values. No instruction named such a register: it holds its entry value
+/// at every jump, and no jump's observed values list it. Without `built`
+/// an indirect jump of the same function finds the stack pointer named,
+/// finds no value for it, and is left as it is (`braaz x2` beside a jump
+/// to a stub, on arm64e). With it such a jump is judged as in a function
+/// that never names the stack pointer, takes the entry values the direct
+/// jump was given, and must also leave the registers the convention
+/// preserves unchanged (`tail_entry`), which a function
+/// without a frame restores from nowhere.
+pub fn indirect_tail_calls_after(
+    function: &mut Function,
+    side: Option<&GraphSideInfo>,
+    resolvers: bool,
+    pointers: bool,
+    schema: u32,
+    built: Option<usize>,
+) -> u32 {
     let Some(convention) = side.and_then(|side| super::calls::image_convention(schema, side))
     else {
         return 0;
@@ -630,8 +885,11 @@ pub fn indirect_tail_calls(
     let Some(sp_root) = stack_pointer(convention) else {
         return 0;
     };
+    // Named by `calls::prepare`, not by an instruction.
+    let later = |var: VarId| built.is_some_and(|built| usize::from(var) >= built);
     // A function that never names the stack pointer leaves it as it was.
-    let sp = register(function, sp_root);
+    let named_sp = register(function, sp_root);
+    let sp = named_sp.filter(|&sp| !later(sp));
     let inputs: Vec<VarId> = convention
         .input_registers()
         .iter()
@@ -651,6 +909,39 @@ pub fn indirect_tail_calls(
         if !targets.is_empty() || block.insn_count == 0 {
             continue;
         }
+        // Bit 101: the return address is the caller's, and a function
+        // without a frame, which restores a register from nowhere, leaves
+        // the registers its convention preserves as it received them
+        // (`tail_entry`).
+        if let Some(built) = built {
+            let state = super::tail_entry::EntryState::new(function, convention, built);
+            if !state.link_kept(values)
+                || (state.frameless() && !state.preserved_kept(values, convention))
+            {
+                continue;
+            }
+        }
+        // The entry values of the registers `calls::prepare` named, as it
+        // gives them to a jump it converts: not after a call or an
+        // unmodeled instruction (`calls::unnamed_may_change`).
+        let extended: Option<Vec<(RetLoc, ValueId)>> = (inputs.iter().any(|&var| later(var))
+            && !super::calls::unnamed_may_change(function, index))
+        .then(|| {
+            let mut values = values.clone();
+            for &var in inputs.iter().filter(|&&var| later(var)) {
+                let entry = function
+                    .values
+                    .iter()
+                    .position(|value| value.op == Op::LiveIn(var));
+                if let Some(entry) = entry
+                    && !values.iter().any(|(loc, _)| loc.var() == var)
+                {
+                    values.push((RetLoc::Live(var), entry as ValueId));
+                }
+            }
+            values
+        });
+        let values: &[(RetLoc, ValueId)] = extended.as_deref().unwrap_or(values);
         let resolver = resolvers
             && convention == CallConvention::MicrosoftX64
             && sp.is_some()
@@ -658,17 +949,35 @@ pub fn indirect_tail_calls(
         if !resolver && !tail_target(function, *target, pointers) {
             continue;
         }
+        // Bit 101: a constant behind an extension is a fixed address, and
+        // the entry value of a register outside the convention's
+        // parameters is no code pointer the caller handed over.
+        if built.is_some()
+            && !resolver
+            && (constant_address(function, *target, 0).is_some()
+                || target_outside_parameters(function, *target, convention))
+        {
+            continue;
+        }
         let last = block.first_insn + block.insn_count - 1;
         let Some(insn) = function.insns.get(last as usize) else {
             continue;
         };
         let address = insn.address;
-        let Some(&(_, mem)) = values
+        // The memory the target reads. Bit 101: where the jump's values
+        // list none because no instruction of the function names memory
+        // (`mov x2, x0; mov w0, w1; br x2`), it is the memory the function
+        // was entered with (`calls::memory_as_at_entry`), named once the
+        // jump is accepted. Without the bit such a jump stays as it is.
+        let listed = values
             .iter()
             .find(|(loc, _)| matches!(loc, RetLoc::Memory(_)))
-        else {
+            .map(|&(_, mem)| mem);
+        if listed.is_none()
+            && !built.is_some_and(|built| super::calls::memory_as_at_entry(function, index, built))
+        {
             continue;
-        };
+        }
         // The frame is the caller's again.
         if let Some(sp) = sp {
             let Some(&(_, stack)) = values.iter().find(|(loc, _)| loc.var() == sp) else {
@@ -683,7 +992,7 @@ pub fn indirect_tail_calls(
                 continue;
             }
         }
-        if !link_is_the_callers(function, values, convention) {
+        if built.is_none() && !link_is_the_callers(function, values, convention) {
             continue;
         }
         // The XMM registers that reach the jump with a floating-point
@@ -732,7 +1041,7 @@ pub fn indirect_tail_calls(
                 })
                 .collect()
         };
-        let kept: Vec<(RetLoc, ValueId)> = values
+        let mut kept: Vec<(RetLoc, ValueId)> = values
             .iter()
             .filter_map(|&(loc, value)| match loc {
                 RetLoc::Memory(_) => Some((loc, value)),
@@ -747,6 +1056,14 @@ pub fn indirect_tail_calls(
             })
             .collect();
         let target = *target;
+        let mem = match listed {
+            Some(mem) => mem,
+            None => {
+                let (var, mem) = super::calls::entry_memory(function);
+                kept.push((RetLoc::Memory(var), mem));
+                mem
+            }
+        };
         let assumption = assumption(function, convention);
         function.blocks[index].term = Terminator::TailCall {
             site: Box::new(CallSite {
@@ -815,6 +1132,64 @@ pub fn function_ends(function: &mut Function, side: Option<&GraphSideInfo>) -> u
     }
     function.function_ends.sort_unstable();
     recorded
+}
+
+/// Drop the unresolved continuation of each jump that cannot run
+/// (semantic profile bit 101): its block was removed because a branch
+/// that leads to it tests a constant (`mov eax, 0; test rax, rax; je L;
+/// mov edi, 1; jmp rax; L: ret`, the shape of `deregister_tm_clones`
+/// linked without the weak symbol), so the instruction's fate is
+/// `NeverExecuted` and no instruction at its address remains in a block.
+/// A jump that never executes continues nowhere. Returns how many issues
+/// were dropped; the status is set again as simplification sets it.
+pub fn never_executed_exits(function: &mut Function) -> u32 {
+    use super::hir::{Elimination, Fate, Status};
+    let dead = |address: u64| {
+        let mut found = false;
+        for insn in function.insns.iter().filter(|insn| insn.address == address) {
+            if insn.fate
+                != (Fate::Eliminated {
+                    reason: Elimination::NeverExecuted,
+                })
+            {
+                return false;
+            }
+            found = true;
+        }
+        found
+    };
+    let dropped: Vec<u64> = function
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::UnresolvedContinuation)
+        .filter_map(|issue| issue.address)
+        .filter(|&address| dead(address))
+        .collect();
+    if dropped.is_empty() {
+        return 0;
+    }
+    function.issues.retain(|issue| {
+        !(issue.kind == IssueKind::UnresolvedContinuation
+            && issue
+                .address
+                .is_some_and(|address| dropped.contains(&address)))
+    });
+    let partial = !function.issues.is_empty()
+        || function.unknown_count() > 0
+        || function.blocks.iter().any(|block| {
+            matches!(
+                block.term,
+                Terminator::Unrecovered { .. } | Terminator::IndirectJump { .. }
+            )
+        });
+    if matches!(function.status, Status::Complete | Status::Partial) {
+        function.status = if partial {
+            Status::Partial
+        } else {
+            Status::Complete
+        };
+    }
+    dropped.len() as u32
 }
 
 pub fn fragment_exits(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {

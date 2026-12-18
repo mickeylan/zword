@@ -540,7 +540,7 @@ fn a_verified_capture_caches_summaries_without_a_copy_of_the_callee() {
             .callee_summaries()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = cache.held(0x1010, NESTED_DEPTH).cloned();
+        let entry = cache.held(0x1010, NESTED_DEPTH);
         (cache.capture, cache.bytes, entry)
     };
     let from_file = summarize(&file_image, key, 0x1010);

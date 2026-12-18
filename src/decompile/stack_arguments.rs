@@ -63,7 +63,7 @@ pub struct StackWidths {
 pub(crate) fn takes_stack_arguments(convention: CallConvention) -> bool {
     matches!(
         convention,
-        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64
+        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64 | CallConvention::M68kGcc
     )
 }
 

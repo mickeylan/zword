@@ -395,6 +395,7 @@ fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
         calls: calls.to_vec(),
         jumps: jumps.to_vec(),
         float_handed_on: false,
+        reached_calls: Default::default(),
         vector: None,
         handed_on: Vec::new(),
     })
@@ -810,7 +811,7 @@ fn a_segment_scanned_in_pieces_gives_the_whole_scan() {
     let mut whole = CodeScan::new(ranges.clone(), base);
     whole.piece(&bytes, base, bytes.len());
     let whole = whole.into_index(Code::default());
-    assert!(!site_rows(&whole.calls).is_empty() && !site_rows(&whole.tail_jumps).is_empty());
+    assert!(!site_rows(&whole.calls).is_empty() && whole.tail_jump_rows().next().is_some());
     assert!(!whole.taken.is_empty());
     for size in [1, 2, 3, 9, 10, 11, 64, 1000, 6000, 10_000] {
         let mut scan = CodeScan::new(ranges.clone(), base);
@@ -826,8 +827,8 @@ fn a_segment_scanned_in_pieces_gives_the_whole_scan() {
         assert_eq!(site_rows(&pieces.calls), site_rows(&whole.calls), "{size}");
         assert_eq!(site_rows(&pieces.jumps), site_rows(&whole.jumps), "{size}");
         assert_eq!(
-            site_rows(&pieces.tail_jumps),
-            site_rows(&whole.tail_jumps),
+            pieces.tail_jump_rows().collect::<Vec<_>>(),
+            whole.tail_jump_rows().collect::<Vec<_>>(),
             "{size}"
         );
         assert_eq!(pieces.taken, whole.taken, "{size}");
@@ -837,7 +838,7 @@ fn a_segment_scanned_in_pieces_gives_the_whole_scan() {
         .into_iter()
         .filter(|&(_, jump)| bytes[(jump - base) as usize] == 0xe9)
         .collect();
-    assert_eq!(site_rows(&whole.tail_jumps), tails);
+    assert_eq!(whole.tail_jump_rows().collect::<Vec<_>>(), tails);
 }
 
 /// An index of an image read from a paged verified capture keeps no copy
@@ -869,8 +870,8 @@ fn an_index_of_a_paged_capture_answers_as_one_holding_the_code() {
         assert_eq!(site_rows(&paged.calls), site_rows(&held.calls), "{name}");
         assert_eq!(site_rows(&paged.jumps), site_rows(&held.jumps), "{name}");
         assert_eq!(
-            site_rows(&paged.tail_jumps),
-            site_rows(&held.tail_jumps),
+            paged.tail_jump_rows().collect::<Vec<_>>(),
+            held.tail_jump_rows().collect::<Vec<_>>(),
             "{name}"
         );
         assert_eq!(paged.taken, held.taken, "{name}");
@@ -964,4 +965,1095 @@ fn an_incomplete_aarch64_code_read_leaves_no_call_order() {
         }
     });
     assert!(order.is_none());
+}
+
+// A result register that reaches a later call (semantic profile bit 91).
+
+/// call f; `between`; call h; xor eax, eax; ret, with h at 0x1180.
+fn then_a_call(between: &[u8]) -> Vec<u8> {
+    let mut caller = between.to_vec();
+    caller.extend(call(0x1005 + between.len() as u64, 0x1180));
+    caller.extend([0x31, 0xc0, 0xc3]);
+    caller
+}
+
+/// h: cvttsd2si eax, xmm0; ret: it reads XMM0, its first argument.
+const READS_XMM0: &[u8] = &[0xf2, 0x0f, 0x2c, 0xc0, 0xc3];
+
+#[test]
+fn a_float_register_that_reaches_a_call_is_recorded() {
+    let h: &[(u64, &[u8])] = &[(0x180, READS_XMM0)];
+    // call f; call h; xor eax, eax; ret: XMM0 is as f left it when h, which
+    // may take it as its argument, is called. No return hands it on.
+    let unread = answer(&then_a_call(&[]), h).expect("unread");
+    assert!(unread.reached_calls.float_read);
+    assert!(!unread.float_handed_on);
+    assert!(unread.reached_calls.float_callees.is_empty());
+    // call rcx: a call through a register may take it too.
+    let unread = answer(&[0xff, 0xd1, 0x31, 0xc0, 0xc3], &[]).expect("unread");
+    assert!(unread.reached_calls.float);
+    // call [rip + 0]: an import slot, listed for its prototype to say.
+    let unread = answer(&[0xff, 0x15, 0, 0, 0, 0, 0x31, 0xc0, 0xc3], &[]).expect("unread");
+    assert!(!unread.reached_calls.float);
+    assert_eq!(
+        unread.reached_calls.float_callees,
+        [ReachedCallee {
+            callee: 0x100b,
+            slot: true,
+            al_zero: false,
+        }]
+    );
+    // h: jmp [rip + 0], an import stub: listed by the stub's address.
+    let stub: &[(u64, &[u8])] = &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])];
+    let unread = answer(&then_a_call(&[]), stub).expect("unread");
+    assert!(!unread.reached_calls.float);
+    assert_eq!(
+        unread.reached_calls.float_callees,
+        [ReachedCallee {
+            callee: 0x1180,
+            slot: false,
+            al_zero: false,
+        }]
+    );
+    // h: mov eax, 1; ret, or h: xorps xmm0, xmm0; xorps xmm1, xmm1; ret:
+    // the body returns, or writes both, before reading either.
+    for body in [
+        &[0xb8, 1, 0, 0, 0, 0xc3][..],
+        &[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xc9, 0xc3][..],
+    ] {
+        let unread = answer(&then_a_call(&[]), &[(0x180, body)]).expect("unread");
+        // (RDX reaches the call too: bit 92's part of the answer.)
+        assert!(!unread.reached_calls.float && unread.reached_calls.float_callees.is_empty());
+    }
+    // h: call g; ret, where g reads XMM0: two levels are followed.
+    let mut nested = call(0x1180, 0x11c0).to_vec();
+    nested.push(0xc3);
+    let unread =
+        answer(&then_a_call(&[]), &[(0x180, &nested), (0x1c0, READS_XMM0)]).expect("unread");
+    assert!(unread.reached_calls.float_read);
+    // h: jmp rcx: a body the walk cannot follow may read it. It is
+    // listed: a prototype, where the image has one, may say.
+    let unread = answer(&then_a_call(&[]), &[(0x180, &[0xff, 0xe1])]).expect("unread");
+    assert!(!unread.reached_calls.float && !unread.reached_calls.float_read);
+    assert_eq!(
+        unread.reached_calls.float_callees,
+        [ReachedCallee {
+            callee: 0x1180,
+            slot: false,
+            al_zero: false,
+        }]
+    );
+    // lea rdi, [rip]; mov eax, 1; call h: the integer registers a variadic
+    // call sets do not touch it (`printf("%f\n", f(x))`).
+    let unread = answer(
+        &then_a_call(&[0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0xb8, 1, 0, 0, 0]),
+        h,
+    )
+    .expect("unread");
+    assert!(unread.reached_calls.float_read);
+    // xorps xmm0, xmm0; call h: XMM1, the second argument register, is
+    // still what f left; this h does not read it, one that does may take
+    // it (cvttsd2si eax, xmm1; ret).
+    let unread = answer(&then_a_call(&[0x0f, 0x57, 0xc0]), h).expect("unread");
+    assert!(!unread.reached_calls.float && unread.reached_calls.float_callees.is_empty());
+    let second: &[(u64, &[u8])] = &[(0x180, &[0xf2, 0x0f, 0x2c, 0xc1, 0xc3])];
+    let unread = answer(&then_a_call(&[0x0f, 0x57, 0xc0]), second).expect("unread");
+    assert!(unread.reached_calls.float_read);
+    // xorps xmm0, xmm0; xorps xmm1, xmm1; call h: both are the caller's.
+    let unread = answer(&then_a_call(&[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xc9]), h).expect("unread");
+    assert!(!unread.reached_calls.float && !unread.reached_calls.float_read);
+    // No call after it: nothing is reached.
+    let unread = answer(&[0x31, 0xc0, 0xeb, 0xfe], &[]).expect("unread");
+    assert!(!unread.reached_calls.float && !unread.reached_calls.float_read);
+    // The answer a profile before bit 91 reads has no such part, and its
+    // JSON is the text it was.
+    let unread = answer(&then_a_call(&[]), h).map(Arc::new);
+    let old = visible_unread_result(unread.clone(), UnreadView::default()).unwrap();
+    assert!(old.reached_calls.is_empty());
+    assert_eq!(serde_json::to_string(&*old).unwrap(), r#"{"calls":[4096]}"#);
+    let view = UnreadView {
+        float_calls: true,
+        ..UnreadView::default()
+    };
+    let new = visible_unread_result(unread.clone(), view).unwrap();
+    assert!(new.reached_calls.float_read);
+    // RDX reaches h as well, which a profile from bit 92 on is told.
+    assert!(!new.reached_calls.second);
+    let both = UnreadView {
+        float_calls: true,
+        second_calls: true,
+    };
+    let newest = visible_unread_result(unread, both).unwrap();
+    assert_eq!(
+        serde_json::to_string(&*newest).unwrap(),
+        r#"{"calls":[4096],"reached_calls":{"float_read":true,"second":true}}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&*new).unwrap(),
+        r#"{"calls":[4096],"reached_calls":{"float_read":true}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<UnreadResult>(r#"{"calls":[4096]}"#).unwrap(),
+        *old
+    );
+}
+
+#[test]
+fn what_a_caller_hands_on_reaches_the_calls_of_its_own_callers() {
+    // g at 0x1000: call f; ret. Its caller at 0x1020: call g; call h; xor
+    // eax, eax; ret: f's XMM0 is still there when h is called.
+    let mut above = call(0x1020, 0x1000).to_vec();
+    above.extend(call(0x1025, 0x1180));
+    above.extend([0x31, 0xc0, 0xc3]);
+    let extra: &[(u64, &[u8])] = &[(0x20, &above), (0x180, READS_XMM0)];
+    let mut index = CallerIndex::scan(code(0x1000, &[0xc3], extra), &[], None, 0);
+    index.set_functions(vec![
+        (0x1000, 0x1006),
+        (0x1020, 0x102d),
+        (0x1100, 0x1101),
+        (0x1180, 0x1185),
+    ]);
+    let unread = index
+        .unread_result_handed_on(0x1000 + CALLEE)
+        .expect("unread");
+    assert_eq!(unread.handed_on, [0x1000]);
+    assert!(unread.reached_calls.float_read);
+}
+
+/// The callers' evidence of a scanned image, as a callee source gives it:
+/// the plain question answers as it did before bit 91. The code at 0x1180
+/// is an import stub of the POSIX function named, when one is.
+struct Scanned(CallerIndex, Option<&'static str>);
+
+impl Scanned {
+    /// The import whose stub is at `address`: the one the test names at
+    /// 0x1180, and `int close(int)` at [`CLOSE_STUB`] (where a test puts
+    /// a stub).
+    fn import_at(&self, address: u64) -> Option<&'static str> {
+        match address {
+            0x1180 => self.1,
+            CLOSE_STUB => Some("close"),
+            _ => None,
+        }
+    }
+}
+
+/// Where a test may put an import stub of `int close(int)`.
+const CLOSE_STUB: u64 = 0x1140;
+
+impl CalleeSource for Scanned {
+    fn name(&self, address: u64) -> Option<String> {
+        self.import_at(address).map(|name| name.to_owned())
+    }
+
+    fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+        let Callee::Address(address) = *callee else {
+            return None;
+        };
+        let name = self.import_at(address)?;
+        let row =
+            crate::decompile::protos::lookup_exact(crate::decompile::protos::Family::Posix, name)?;
+        Some(Prototype {
+            parameters: row.param_count() as u8,
+            variadic: row.is_variadic(),
+            row: row.row_id().0,
+        })
+    }
+
+    fn unread_result(&self, address: u64) -> Option<Arc<UnreadResult>> {
+        self.unread_result_viewed(address, UnreadView::default())
+    }
+
+    fn unread_result_viewed(&self, address: u64, view: UnreadView) -> Option<Arc<UnreadResult>> {
+        visible_unread_result(self.0.unread_result(address).map(Arc::new), view)
+    }
+}
+
+/// The function of `instructions` at `0x1000 + CALLEE` of an image whose
+/// code is `code(0x1000, after, extra)`, under `requested`.
+fn decompile_callee(
+    format: &str,
+    instructions: &[&[u8]],
+    after: &[u8],
+    extra: &[(u64, &[u8])],
+    requested: &'static profile::SemanticProfile,
+) -> Output {
+    decompile_callee_importing(format, instructions, after, extra, None, requested)
+}
+
+/// [`decompile_callee`], where the code at 0x1180 is an import stub of
+/// `import`.
+fn decompile_callee_importing(
+    format: &str,
+    instructions: &[&[u8]],
+    after: &[u8],
+    extra: &[(u64, &[u8])],
+    import: Option<&'static str>,
+    requested: &'static profile::SemanticProfile,
+) -> Output {
+    decompile_units_importing(
+        format,
+        &[(instructions, &[])],
+        after,
+        extra,
+        import,
+        requested,
+    )
+}
+
+/// [`decompile_callee_importing`] for a function of several blocks, each
+/// with the indexes of its successors.
+fn decompile_units_importing(
+    format: &str,
+    units: &[(&[&[u8]], &[usize])],
+    after: &[u8],
+    extra: &[(u64, &[u8])],
+    import: Option<&'static str>,
+    requested: &'static profile::SemanticProfile,
+) -> Output {
+    let body: Vec<u8> = units
+        .iter()
+        .flat_map(|(instructions, _)| instructions.concat())
+        .collect();
+    let mut extra = extra.to_vec();
+    extra.push((CALLEE, &body));
+    let source = Scanned(
+        CallerIndex::scan(code(0x1000, after, &extra), &[], None, 0),
+        import,
+    );
+    let graph = crate::decompile::system_float_values_tests::graph(
+        format,
+        "x86_64",
+        0x1000 + CALLEE,
+        units,
+    );
+    let selected = profile::for_graph(requested, &graph);
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let ir = crate::ir::lift_function_for_schema(&graph, selected.ir_schema);
+    let side = pipeline::GraphSideInfo::for_semantics(&graph, selected, &source);
+    pipeline::native(ir, side, selected, &options, &source)
+}
+
+/// `double f(double x) { return x * x; }`: mulsd xmm0, xmm0; ret.
+const SQUARE: &[&[u8]] = &[&[0xf2, 0x0f, 0x59, 0xc0], &[0xc3]];
+
+#[test]
+fn a_float_result_passed_straight_into_a_call_is_kept() {
+    // main: call f; call h; xor eax, eax; ret (`h(f(x))`): XMM0 is never
+    // named between the calls, and h reads it.
+    let h: &[(u64, &[u8])] = &[(0x180, READS_XMM0)];
+    for format in ["elf", "pe"] {
+        // Before bit 91 the callers' evidence says the result is unread:
+        // the function is `void`, complete, and its multiplication is gone.
+        let before = decompile_callee(
+            format,
+            SQUARE,
+            &then_a_call(&[]),
+            h,
+            profile::before_float_result_calls(),
+        );
+        let old = before.decompilation.text();
+        assert_eq!(
+            before.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete,
+            "{old}"
+        );
+        assert!(old.contains("void sub_1100() {\n}"), "{old}");
+        assert!(old.contains("overwrites the result registers"), "{old}");
+        // From bit 91 the call that XMM0 reaches may read it: the result
+        // is not dropped.
+        let after = decompile_callee(format, SQUARE, &then_a_call(&[]), h, profile::current());
+        let text = after.decompilation.text();
+        assert_eq!(
+            after.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete,
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "/*double*/ uint64_t sub_1100(uint128_t xmm0) {\n    return /*double*/ \
+                 (uint64_t)__x86_float_bits64_multiply__xmm0(mxcsr=mxcsr, xmm0=xmm0, \
+                 src=(uint64_t)xmm0);\n}"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("void sub_1100"), "{text}");
+        assert!(!text.contains("overwrites the result registers"), "{text}");
+        // A caller that makes both registers its own before the next call
+        // leaves the result unread under either profile.
+        let own = then_a_call(&[0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xc9]);
+        for requested in [profile::before_float_result_calls(), profile::current()] {
+            let unread = decompile_callee(format, SQUARE, &own, h, requested);
+            let text = unread.decompilation.text();
+            assert!(text.contains("void sub_1100() {\n}"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn an_import_that_a_float_result_reaches_is_judged_by_its_prototype() {
+    // main: call f; lea rdi, [rip]; mov eax, 1; call h; xor eax, eax; ret,
+    // where h is an import stub (jmp [rip + 0]).
+    let stub: &[(u64, &[u8])] = &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])];
+    let caller = then_a_call(&[0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0xb8, 1, 0, 0, 0]);
+    let run = |import, requested| {
+        decompile_callee_importing("elf", SQUARE, &caller, stub, import, requested)
+            .decompilation
+            .text()
+    };
+    // `printf("%f\n", f(x))`: a variadic callee may take XMM0.
+    let old = run(Some("printf"), profile::before_float_result_calls());
+    assert!(old.contains("void sub_1100() {\n}"), "{old}");
+    let text = run(Some("printf"), profile::current());
+    assert!(
+        text.contains("/*double*/ uint64_t sub_1100(uint128_t xmm0)"),
+        "{text}"
+    );
+    // So may an import nothing declares.
+    let text = run(None, profile::current());
+    assert!(
+        text.contains("/*double*/ uint64_t sub_1100(uint128_t xmm0)"),
+        "{text}"
+    );
+    // `size_t strlen(const char *)` takes no floating-point argument: the
+    // call is no reader, and the result stays unread as before.
+    let text = run(Some("strlen"), profile::current());
+    assert_eq!(
+        text,
+        run(Some("strlen"), profile::before_float_result_calls())
+    );
+    assert!(text.contains("void sub_1100() {\n}"), "{text}");
+}
+
+#[test]
+fn an_entry_value_a_later_call_may_take_is_not_ruled_out() {
+    // `double id(double x) { return x; }` is a lone ret. Its caller hands
+    // XMM0 to h untouched, so the callers do not show the value unread.
+    let h: &[(u64, &[u8])] = &[(0x180, READS_XMM0)];
+    let before = decompile_callee(
+        "elf",
+        &[&[0xc3]],
+        &then_a_call(&[]),
+        h,
+        profile::before_float_result_calls(),
+    );
+    assert_eq!(
+        before.decompilation.status,
+        crate::decompile::DecompilationStatus::Complete
+    );
+    assert!(before.decompilation.unknowns.is_empty());
+    let after = decompile_callee("elf", &[&[0xc3]], &then_a_call(&[]), h, profile::current());
+    assert_eq!(
+        after.decompilation.status,
+        crate::decompile::DecompilationStatus::Partial
+    );
+    let reasons: Vec<&str> = after
+        .decompilation
+        .unknowns
+        .iter()
+        .map(|unknown| unknown.reason.as_str())
+        .collect();
+    assert_eq!(reasons, ["floating-point return value is not rendered"]);
+}
+
+#[test]
+fn a_float_a_later_call_may_take_keeps_the_result() {
+    let mut answer = unread(&[0x5000], &[]).unwrap();
+    answer.reached_calls.float = true;
+    let source = Callers {
+        unread: Some(answer.clone()),
+        documented: false,
+    };
+    // The synthetic instructions write no floating-point register: what a
+    // later call takes is not theirs.
+    let after = decompile(&leftover(), &source, profile::current());
+    assert!(after.decompilation.text().contains("void sub_"));
+    // An instruction writing XMM0 could be making the argument of the call
+    // a caller reaches: the layer leaves the function alone.
+    let mut floating = leftover();
+    floating.blocks[0].instructions[0].bytes = "0f28c1".into();
+    let after = decompile(&floating, &source, profile::current());
+    assert!(after.decompilation.text().contains("return 0x4000;"));
+    // A profile before the bit does not read that part of the answer, even
+    // from a source that hands it over.
+    let before = decompile(&floating, &source, profile::before_float_result_calls());
+    assert!(before.decompilation.text().contains("void sub_"));
+}
+
+#[test]
+fn a_block_copied_through_xmm0_is_no_float_result() {
+    let h: &[(u64, &[u8])] = &[(0x180, READS_XMM0)];
+    // movups xmm0, [rsi]; movups [rdi], xmm0; mov rax, rdi; ret: sixteen
+    // bytes copied through the register, which no `double` is loaded
+    // with. The text shows the copy, the floating-point layer finds no
+    // value at the return, and the result no caller reads is still
+    // dropped: the text is the one before bit 91.
+    let copy: &[&[u8]] = &[
+        &[0x0f, 0x10, 0x06],
+        &[0x0f, 0x11, 0x07],
+        &[0x48, 0x89, 0xf8],
+        &[0xc3],
+    ];
+    let before = decompile_callee(
+        "elf",
+        copy,
+        &then_a_call(&[]),
+        h,
+        profile::before_float_result_calls(),
+    );
+    let after = decompile_callee("elf", copy, &then_a_call(&[]), h, profile::current());
+    let text = after.decompilation.text();
+    assert!(text.contains("void sub_1100("), "{text}");
+    assert_eq!(text, before.decompilation.text());
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    // movsd xmm0, [rdi]; addsd xmm0, [rsi]; movsd [rdi], xmm0; mov rax,
+    // rdi; ret: a `double` the function stores and may return as well.
+    // The result stays.
+    let sum: &[&[u8]] = &[
+        &[0xf2, 0x0f, 0x10, 0x07],
+        &[0xf2, 0x0f, 0x58, 0x06],
+        &[0xf2, 0x0f, 0x11, 0x07],
+        &[0x48, 0x89, 0xf8],
+        &[0xc3],
+    ];
+    let before = decompile_callee(
+        "elf",
+        sum,
+        &then_a_call(&[]),
+        h,
+        profile::before_float_result_calls(),
+    );
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    let after = decompile_callee("elf", sum, &then_a_call(&[]), h, profile::current());
+    let text = after.decompilation.text();
+    assert!(
+        text.contains("uint64_t sub_1100(uint64_t *rdi, uint64_t rsi) {"),
+        "{text}"
+    );
+    assert!(text.contains("return (uint64_t)rdi;"), "{text}");
+}
+
+// Registers cleared before a return (GCC's `-fzero-call-used-regs=all`).
+
+/// fldz; fstp st(0): the x87 stack pushed and popped once.
+const X87_CLEAR: &[&[u8]] = &[&[0xd9, 0xee], &[0xdd, 0xd8]];
+const XOR_EAX: &[u8] = &[0x31, 0xc0];
+const XOR_EDX: &[u8] = &[0x31, 0xd2];
+const PXOR_XMM0: &[u8] = &[0x66, 0x0f, 0xef, 0xc0];
+const PXOR_XMM1: &[u8] = &[0x66, 0x0f, 0xef, 0xc9];
+const PXOR_XMM2: &[u8] = &[0x66, 0x0f, 0xef, 0xd2];
+const RET: &[u8] = &[0xc3];
+
+/// `void f(int *p) { *p = 1; }` built with every call-used register
+/// cleared: mov dword [rdi], 1; fldz; fstp st(0); xor eax, eax; xor edx,
+/// edx; pxor xmm0, xmm0; pxor xmm1, xmm1; pxor xmm2, xmm2; ret.
+fn cleared_function() -> Vec<&'static [u8]> {
+    let mut body: Vec<&[u8]> = vec![&[0xc7, 0x07, 1, 0, 0, 0]];
+    body.extend(X87_CLEAR);
+    body.extend([XOR_EAX, XOR_EDX, PXOR_XMM0, PXOR_XMM1, PXOR_XMM2, RET]);
+    body
+}
+
+#[test]
+fn registers_cleared_before_a_return_are_no_float_result() {
+    // h is an import nothing declares, behind a stub (jmp [rip + 0]): it
+    // may take XMM0, and nothing says that it does.
+    let stub: &[(u64, &[u8])] = &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])];
+    let body = cleared_function();
+    // call f; call h, and call f; call rcx: XMM0 is the zero the clearing
+    // run left when the next call is reached. The run clears it after the
+    // general-purpose registers and with XMM2, which returns nothing: no
+    // value the function made. Every caller overwrites RAX, so the result
+    // is dropped as it was before bit 91, with the same text.
+    // (Each caller makes RDX its own first, xor edx, edx: what RDX
+    // reaches is bit 92's part of the answer.)
+    for caller in [
+        then_a_call(XOR_EDX),
+        vec![0x31, 0xd2, 0xff, 0xd1, 0x31, 0xc0, 0xc3],
+    ] {
+        let before = decompile_callee(
+            "elf",
+            &body,
+            &caller,
+            stub,
+            profile::before_float_result_calls(),
+        );
+        let old = before.decompilation.text();
+        assert!(old.contains("void sub_1100("), "{old}");
+        assert!(old.contains("overwrites the result registers"), "{old}");
+        let after = decompile_callee("elf", &body, &caller, stub, profile::current());
+        assert_eq!(after.decompilation.text(), old);
+        assert_eq!(after.decompilation.status, before.decompilation.status);
+    }
+    // test edi, edi; jz +5; jmp close; then the run and ret: a function
+    // that also leaves by a tail call, whose only writes of XMM0 are the
+    // run's.
+    let with_a_tail_call: &[(&[&[u8]], &[usize])] = &[
+        (&[&[0x85, 0xff], &[0x74, 0x05]], &[1, 2]),
+        (&[&[0xe9, 0x37, 0, 0, 0]], &[]),
+        (
+            &[XOR_EAX, XOR_EDX, PXOR_XMM0, PXOR_XMM1, PXOR_XMM2, RET],
+            &[],
+        ),
+    ];
+    let caller = then_a_call(XOR_EDX);
+    let before = decompile_units_importing(
+        "elf",
+        with_a_tail_call,
+        &caller,
+        STUB_AND_G,
+        None,
+        profile::before_float_result_calls(),
+    );
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    assert!(old.contains("overwrites the result registers"), "{old}");
+    let after = decompile_units_importing(
+        "elf",
+        with_a_tail_call,
+        &caller,
+        STUB_AND_G,
+        None,
+        profile::current(),
+    );
+    assert_eq!(after.decompilation.text(), old);
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    // The same function with RAX left out of the run (mov eax, 1 before
+    // it): the compiler clears every call-used register but the one the
+    // function returns a value in, so the function has a result, whoever
+    // reads it. Before bit 91 the callers decide alone.
+    let mut returns_one: Vec<&[u8]> = vec![&[0xc7, 0x07, 1, 0, 0, 0], &[0xb8, 1, 0, 0, 0]];
+    returns_one.extend(X87_CLEAR);
+    returns_one.extend([XOR_EDX, PXOR_XMM0, PXOR_XMM1, PXOR_XMM2, RET]);
+    let before = decompile_callee(
+        "elf",
+        &returns_one,
+        &then_a_call(XOR_EDX),
+        stub,
+        profile::before_float_result_calls(),
+    );
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    let after = decompile_callee(
+        "elf",
+        &returns_one,
+        &then_a_call(XOR_EDX),
+        stub,
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(text.contains("uint64_t sub_1100("), "{text}");
+    assert!(text.contains("return 1;"), "{text}");
+    assert!(!text.contains("overwrites the result registers"), "{text}");
+    // Two returns, `return 0` (xor eax, eax runs into the run) and
+    // `return 1` (the run leaves RAX): one run that leaves it is enough.
+    // test edi, edi; jz +0x17; mov eax, 1; run without RAX; ret; then
+    // the run with RAX; ret.
+    let two_returns: &[(&[&[u8]], &[usize])] = &[
+        (&[&[0x85, 0xff], &[0x74, 0x14]], &[1, 2]),
+        (
+            &[
+                &[0xb8, 1, 0, 0, 0],
+                XOR_EDX,
+                PXOR_XMM0,
+                PXOR_XMM1,
+                PXOR_XMM2,
+                RET,
+            ],
+            &[],
+        ),
+        (
+            &[XOR_EAX, XOR_EDX, PXOR_XMM0, PXOR_XMM1, PXOR_XMM2, RET],
+            &[],
+        ),
+    ];
+    let after = decompile_units_importing(
+        "elf",
+        two_returns,
+        &caller,
+        STUB_AND_G,
+        None,
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(text.contains("uint64_t sub_1100("), "{text}");
+    assert!(text.contains("return 1;"), "{text}");
+    // call h; then the run without RAX: the function returns what h
+    // returned (`int f(void) { return h(); }`). The result it keeps is
+    // the one in RAX; the zero the run leaves in XMM0 is not shown as it.
+    let mut returns_a_call: Vec<&[u8]> = vec![&[0xe8, 0x7b, 0, 0, 0]];
+    returns_a_call.extend(X87_CLEAR);
+    returns_a_call.extend([XOR_EDX, PXOR_XMM0, PXOR_XMM1, PXOR_XMM2, RET]);
+    let after = decompile_callee(
+        "elf",
+        &returns_a_call,
+        &then_a_call(XOR_EDX),
+        stub,
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(text.contains("uint64_t sub_1100("), "{text}");
+    assert!(!text.contains("xmm0"), "{text}");
+    assert!(text.contains("return sub_1180("), "{text}");
+    // A caller that reaches code whose body reads XMM0 first passes the
+    // zero on as an argument: the result is not known to be unread.
+    let reader: &[(u64, &[u8])] = &[(0x180, READS_XMM0)];
+    let after = decompile_callee(
+        "elf",
+        &body,
+        &then_a_call(XOR_EDX),
+        reader,
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(!text.contains("void sub_1100"), "{text}");
+    assert!(!text.contains("overwrites the result registers"), "{text}");
+}
+
+#[test]
+fn a_zero_written_outside_a_clearing_run_may_be_a_float_result() {
+    let stub: &[(u64, &[u8])] = &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])];
+    let kept = |body: &[&[u8]]| {
+        let caller = then_a_call(XOR_EDX);
+        let before = decompile_callee(
+            "elf",
+            body,
+            &caller,
+            stub,
+            profile::before_float_result_calls(),
+        );
+        let old = before.decompilation.text();
+        assert!(old.contains("void sub_1100("), "{old}");
+        let after = decompile_callee("elf", body, &caller, stub, profile::current());
+        let text = after.decompilation.text();
+        assert!(!text.contains("void sub_1100"), "{text}");
+        assert!(!text.contains("overwrites the result registers"), "{text}");
+    };
+    // `double f(void) { return 0.0; }` with the other registers cleared:
+    // pxor xmm0, xmm0 makes the value before the run clears a
+    // general-purpose register. A clearing run never clears the register
+    // the function returns in, and clears XMM0 after RAX or RDX.
+    kept(&[PXOR_XMM0, XOR_EAX, XOR_EDX, PXOR_XMM1, PXOR_XMM2, RET]);
+    // xor eax, eax; pxor xmm0, xmm0; ret: no register that returns nothing
+    // is cleared, so nothing shows the zero is not `return 0.0`.
+    kept(&[XOR_EAX, PXOR_XMM0, RET]);
+    // The same with XMM1, the second floating-point result register.
+    kept(&[XOR_EAX, PXOR_XMM0, PXOR_XMM1, RET]);
+    // A run separated from the return (a `nop` between) is not one.
+    kept(&[XOR_EAX, PXOR_XMM0, PXOR_XMM2, &[0x90], RET]);
+    // fldz without its fstp st(0) leaves a value on the x87 stack.
+    kept(&[&[0xd9, 0xee], XOR_EAX, PXOR_XMM0, PXOR_XMM2, RET]);
+}
+
+/// mulsd xmm0, xmm0: a `double` the function makes.
+const MULSD: &[u8] = &[0xf2, 0x0f, 0x59, 0xc0];
+
+#[test]
+fn a_float_made_before_a_clearing_run_does_not_reach_the_return() {
+    let stub: &[(u64, &[u8])] = &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])];
+    let caller = then_a_call(XOR_EDX);
+    // `void f(double *p, double x) { *p = x * x; }` with the registers
+    // cleared: mulsd xmm0, xmm0; movsd [rdi], xmm0; then the run and ret.
+    // The product is stored; at the only return XMM0 is the run's zero.
+    let body: &[&[u8]] = &[
+        MULSD,
+        &[0xf2, 0x0f, 0x11, 0x07],
+        XOR_EAX,
+        XOR_EDX,
+        PXOR_XMM0,
+        PXOR_XMM1,
+        PXOR_XMM2,
+        RET,
+    ];
+    let before = decompile_callee(
+        "elf",
+        body,
+        &caller,
+        stub,
+        profile::before_float_result_calls(),
+    );
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    assert!(old.contains("overwrites the result registers"), "{old}");
+    let after = decompile_callee("elf", body, &caller, stub, profile::current());
+    assert_eq!(after.decompilation.text(), old);
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    // test edi, edi; jz +7; mulsd xmm0, xmm0; xor eax, eax; ret; then the
+    // run and a second ret: the first return leaves the product in XMM0.
+    let two_returns: &[(&[&[u8]], &[usize])] = &[
+        (&[&[0x85, 0xff], &[0x74, 0x07]], &[1, 2]),
+        (&[MULSD, XOR_EAX, RET], &[]),
+        (&[XOR_EAX, XOR_EDX, PXOR_XMM0, PXOR_XMM2, RET], &[]),
+    ];
+    let before = decompile_units_importing(
+        "elf",
+        two_returns,
+        &caller,
+        stub,
+        None,
+        profile::before_float_result_calls(),
+    );
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    let after =
+        decompile_units_importing("elf", two_returns, &caller, stub, None, profile::current());
+    let text = after.decompilation.text();
+    assert!(!text.contains("void sub_1100"), "{text}");
+    assert!(!text.contains("overwrites the result registers"), "{text}");
+    // test edi, edi; jz +5; jmp close; mulsd xmm0, xmm0; the run; ret: the
+    // run at the only `ret` clears XMM0, so the function returns nothing
+    // there, whatever the callee it ends in leaves.
+    let tail_call: &[(&[&[u8]], &[usize])] = &[
+        (&[&[0x85, 0xff], &[0x74, 0x05]], &[1, 2]),
+        (&[&[0xe9, 0x37, 0, 0, 0]], &[]),
+        (&[MULSD, XOR_EAX, XOR_EDX, PXOR_XMM0, PXOR_XMM2, RET], &[]),
+    ];
+    let before = decompile_units_importing(
+        "elf",
+        tail_call,
+        &caller,
+        STUB_AND_G,
+        None,
+        profile::before_float_result_calls(),
+    );
+    let old = before.decompilation.text();
+    assert!(old.contains("void sub_1100("), "{old}");
+    let after = decompile_units_importing(
+        "elf",
+        tail_call,
+        &caller,
+        STUB_AND_G,
+        None,
+        profile::current(),
+    );
+    assert_eq!(after.decompilation.text(), old);
+    // addsd xmm0, xmm0; jmp close (`return g(x + x)`): no `ret`, so no
+    // run, and the sum may be the argument of a callee whose result is the
+    // function's. The result stays.
+    let no_return: &[(&[&[u8]], &[usize])] =
+        &[(&[&[0xf2, 0x0f, 0x58, 0xc0], &[0xe9, 0x37, 0, 0, 0]], &[])];
+    let after = decompile_units_importing(
+        "elf",
+        no_return,
+        &caller,
+        STUB_AND_G,
+        None,
+        profile::current(),
+    );
+    let text = after.decompilation.text();
+    assert!(!text.contains("void sub_1100"), "{text}");
+}
+
+// An entry value of XMM0 at a return, and what its callers reach (bit 91).
+
+/// `double f(int c, double x) { if (c) return g(x); return x; }`, and
+/// equally a function of integers that ends one path in a tail call: test
+/// edi, edi; jz +5; jmp close; ret, with the stub of `close` at
+/// [`CLOSE_STUB`]. No instruction of it writes or reads a floating-point
+/// register.
+const PASSES_XMM0_ON: &[(&[&[u8]], &[usize])] = &[
+    (&[&[0x85, 0xff], &[0x74, 0x05]], &[1, 2]),
+    (&[&[0xe9, 0x37, 0, 0, 0]], &[]),
+    (&[&[0xc3]], &[]),
+];
+
+/// An import stub at 0x1180 (jmp [rip + 0]) and the stub of `close`.
+const STUB_AND_G: &[(u64, &[u8])] = &[
+    (0x180, &[0xff, 0x25, 0, 0, 0, 0]),
+    (0x140, &[0xff, 0x25, 0, 0, 0, 0]),
+];
+
+fn status_and_reasons(output: &Output) -> (crate::decompile::DecompilationStatus, Vec<String>) {
+    (
+        output.decompilation.status,
+        output
+            .decompilation
+            .unknowns
+            .iter()
+            .map(|unknown| unknown.reason.clone())
+            .collect(),
+    )
+}
+
+#[test]
+fn an_entry_value_is_reported_only_where_a_caller_reaches_a_known_reader() {
+    use crate::decompile::DecompilationStatus::{Complete, Partial};
+    const NOT_RENDERED: &str = "floating-point return value is not rendered";
+    let run = |after: &[u8], extra: &[(u64, &[u8])], import, requested| {
+        decompile_units_importing("elf", PASSES_XMM0_ON, after, extra, import, requested)
+    };
+    let before = profile::before_float_result_calls();
+    let now = profile::current();
+    // Three callers that reach a call nothing is known of with XMM0
+    // untouched: through a register (call rcx), of an import nothing
+    // declares, and of code of the image that calls through a register
+    // itself (call rcx; ret). The function is what its callers made it before: a
+    // pass-through of the caller's own XMM0 into such a call is not shown.
+    let through_register: &[u8] = &[0xff, 0xd1, 0x31, 0xc0, 0xc3];
+    let unfollowed: &[(u64, &[u8])] = &[
+        (0x180, &[0xff, 0xd1, 0xc3]),
+        (0x140, &[0xff, 0x25, 0, 0, 0, 0]),
+    ];
+    for (after, extra, import) in [
+        (through_register.to_vec(), STUB_AND_G, None),
+        (then_a_call(&[]), STUB_AND_G, None),
+        (then_a_call(&[]), unfollowed, None),
+    ] {
+        let old = run(&after, extra, import, before);
+        let new = run(&after, extra, import, now);
+        let shown = old.decompilation.text();
+        assert_eq!(
+            status_and_reasons(&old),
+            (Complete, Vec::new()),
+            "{after:x?} {shown}"
+        );
+        assert_eq!(
+            status_and_reasons(&new),
+            (Complete, Vec::new()),
+            "{after:x?}"
+        );
+        assert_eq!(new.decompilation.text(), shown);
+    }
+    // `sqrt(f(c, x))`: `double sqrt(double)` takes XMM0.
+    let old = run(&then_a_call(&[]), STUB_AND_G, Some("sqrt"), before);
+    assert_eq!(status_and_reasons(&old), (Complete, Vec::new()));
+    let new = run(&then_a_call(&[]), STUB_AND_G, Some("sqrt"), now);
+    assert_eq!(
+        status_and_reasons(&new),
+        (Partial, vec![NOT_RENDERED.to_owned()])
+    );
+    // `printf("%f", f(c, x))`: mov eax, 1 says one vector register holds
+    // an argument.
+    let one = then_a_call(&[0xb8, 1, 0, 0, 0]);
+    let new = run(&one, STUB_AND_G, Some("printf"), now);
+    assert_eq!(
+        status_and_reasons(&new),
+        (Partial, vec![NOT_RENDERED.to_owned()])
+    );
+    // AL as the function left it is not known to be zero.
+    let new = run(&then_a_call(&[]), STUB_AND_G, Some("printf"), now);
+    assert_eq!(
+        status_and_reasons(&new),
+        (Partial, vec![NOT_RENDERED.to_owned()])
+    );
+    // `printf("%d", n)` after the call: xor eax, eax says none does.
+    for zero in [&[0x31, 0xc0][..], &[0xb8, 0, 0, 0, 0][..]] {
+        let new = run(&then_a_call(zero), STUB_AND_G, Some("printf"), now);
+        assert_eq!(status_and_reasons(&new), (Complete, Vec::new()));
+    }
+    // `size_t strlen(const char *)` takes none either.
+    let new = run(&then_a_call(&[]), STUB_AND_G, Some("strlen"), now);
+    assert_eq!(status_and_reasons(&new), (Complete, Vec::new()));
+    // Code of the image whose body reads XMM0 first is a reader.
+    let reads: &[(u64, &[u8])] = &[(0x180, READS_XMM0), (0x140, &[0xff, 0x25, 0, 0, 0, 0])];
+    let new = run(&then_a_call(&[]), reads, None, now);
+    assert_eq!(
+        status_and_reasons(&new),
+        (Partial, vec![NOT_RENDERED.to_owned()])
+    );
+}
+
+/// A variadic function of the image: test al, al; je +4; movaps [rsp-0x18],
+/// xmm0 (the save of the vector registers, skipped when AL is zero); xor
+/// eax, eax; ret.
+const VARIADIC: &[u8] = &[
+    0x84, 0xc0, 0x74, 0x05, 0x0f, 0x29, 0x44, 0x24, 0xe8, 0x31, 0xc0, 0xc3,
+];
+
+/// A wrapper as compilers emit for `error(const char *)`: xor eax, eax;
+/// jmp VARIADIC at 0x11a0.
+const WRAPS_VARIADIC: &[u8] = &[0x31, 0xc0, 0xe9, 0x19, 0x00, 0x00, 0x00];
+
+#[test]
+fn the_vector_saves_of_a_variadic_function_are_read_only_with_al_nonzero() {
+    let direct: &[(u64, &[u8])] = &[(0x180, VARIADIC)];
+    let reached = |between: &[u8], image: &[(u64, &[u8])]| {
+        answer(&then_a_call(between), image)
+            .expect("unread")
+            .reached_calls
+    };
+    // mov eax, 1 before the call: the saves run.
+    assert!(reached(&[0xb8, 1, 0, 0, 0], direct).float_read);
+    // xor eax, eax before the call: they do not, and nothing else reads
+    // the register.
+    let no_float = |reached: ReachedCalls| {
+        !reached.float && !reached.float_read && reached.float_callees.is_empty()
+    };
+    assert!(no_float(reached(&[0x31, 0xc0], direct)));
+    // Through a wrapper that zeroes AL itself, whatever the caller left.
+    let wrapped: &[(u64, &[u8])] = &[(0x180, WRAPS_VARIADIC), (0x1a0, VARIADIC)];
+    assert!(no_float(reached(&[], wrapped)));
+    assert!(no_float(reached(&[0xb8, 1, 0, 0, 0], wrapped)));
+    // push rax; pop rax before the test (the entry of a variadic function
+    // that does not return, as in `fatal(const char *, ...)`): RAX is what
+    // it was, so AL is still zero and the saves do not run.
+    let mut probed = vec![0x50, 0x58];
+    probed.extend(VARIADIC);
+    let probed: &[(u64, &[u8])] = &[(0x180, &probed)];
+    assert!(no_float(reached(&[0x31, 0xc0], probed)));
+    assert!(reached(&[0xb8, 1, 0, 0, 0], probed).float_read);
+    // push rdi; pop rax: another value, so AL is not known.
+    let mut moved = vec![0x57, 0x58];
+    moved.extend(VARIADIC);
+    let moved: &[(u64, &[u8])] = &[(0x180, &moved)];
+    assert!(reached(&[0x31, 0xc0], moved).float_read);
+}
+
+/// As `VARIADIC`, saving two registers: test al, al; je +10; movaps
+/// [rsp - 0x28], xmm0; movaps [rsp - 0x18], xmm1; xor eax, eax; ret.
+const VARIADIC_SAVES_TWO: &[u8] = &[
+    0x84, 0xc0, 0x74, 0x0a, 0x0f, 0x29, 0x44, 0x24, 0xd8, 0x0f, 0x29, 0x4c, 0x24, 0xe8, 0x31, 0xc0,
+    0xc3,
+];
+
+#[test]
+fn a_variadic_call_with_al_one_passes_xmm0_alone() {
+    let image: &[(u64, &[u8])] = &[(0x180, VARIADIC_SAVES_TWO)];
+    let reached = |between: &[u8]| {
+        answer(&then_a_call(between), image)
+            .expect("unread")
+            .reached_calls
+    };
+    let no_float = |reached: ReachedCalls| {
+        !reached.float && !reached.float_read && reached.float_callees.is_empty()
+    };
+    // movapd xmm0, xmm2; mov eax, 1; call: the caller makes XMM0 its own
+    // and says one vector register is passed. XMM1 is as the function
+    // left it, and the callee's save of it stores no argument.
+    let own_xmm0: &[u8] = &[0x66, 0x0f, 0x28, 0xc2];
+    let with = |al: &[u8]| [own_xmm0, al].concat();
+    assert!(no_float(reached(&with(&[0xb8, 1, 0, 0, 0]))));
+    // mov eax, ecx: AL is not known at the call, and the saves may run
+    // for two registers.
+    assert!(reached(&with(&[0x89, 0xc8])).float_read);
+    // mov eax, 2: XMM1 is passed.
+    assert!(reached(&with(&[0xb8, 2, 0, 0, 0])).float_read);
+    // mov eax, 1; mov eax, ecx: not known to be one any more.
+    assert!(reached(&with(&[0xb8, 1, 0, 0, 0, 0x89, 0xc8])).float_read);
+    // mov eax, 1 with XMM0 as the function left it: XMM0 is passed.
+    assert!(reached(&[0xb8, 1, 0, 0, 0]).float_read);
+    // A callee that reads XMM1 after its saves reads it whatever AL says:
+    // test al, al; je +5; movaps [rsp - 0x18], xmm1; movaps xmm2, xmm1; ret.
+    let reads_after: &[(u64, &[u8])] = &[(
+        0x180,
+        &[
+            0x84, 0xc0, 0x74, 0x05, 0x0f, 0x29, 0x4c, 0x24, 0xe8, 0x0f, 0x28, 0xd1, 0xc3,
+        ],
+    )];
+    assert!(
+        answer(&then_a_call(&with(&[0xb8, 1, 0, 0, 0])), reads_after)
+            .expect("unread")
+            .reached_calls
+            .float_read
+    );
+    // push rax; pop rax before the test keeps AL one as it keeps AL zero.
+    let mut probed = vec![0x50, 0x58];
+    probed.extend(VARIADIC_SAVES_TWO);
+    let probed: &[(u64, &[u8])] = &[(0x180, &probed)];
+    assert!(no_float(
+        answer(&then_a_call(&with(&[0xb8, 1, 0, 0, 0])), probed)
+            .expect("unread")
+            .reached_calls
+    ));
+}
+
+#[test]
+fn the_answer_without_float_calls_is_the_rest_of_the_answer() {
+    // Callers that reach a reader, a variadic function, a wrapper of one,
+    // an import stub and a call through a register; with and without a
+    // write of AL before the call.
+    let images: [&[(u64, &[u8])]; 4] = [
+        &[(0x180, READS_XMM0)],
+        &[(0x180, VARIADIC)],
+        &[(0x180, WRAPS_VARIADIC), (0x1a0, VARIADIC)],
+        &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])],
+    ];
+    let mut callers = vec![vec![0xff, 0xd1, 0x31, 0xc0, 0xc3]];
+    for between in [&[][..], &[0x31, 0xc0][..], &[0xb8, 1, 0, 0, 0][..]] {
+        callers.push(then_a_call(between));
+    }
+    let mut with_floats = 0;
+    for image in images {
+        for caller in &callers {
+            let index = CallerIndex::scan(code(0x1000, caller, image), &[], None, 0);
+            let entry = 0x1000 + CALLEE;
+            let view = UnreadView {
+                float_calls: false,
+                second_calls: true,
+            };
+            let full = index.unread_result(entry);
+            let plain = index.unread_result_without_float_calls(entry);
+            assert_eq!(
+                plain,
+                full.as_ref().map(|full| UnreadResult {
+                    reached_calls: full.reached_calls.visible(view),
+                    ..full.clone()
+                })
+            );
+            let handed_on = index.unread_result_handed_on(entry);
+            assert_eq!(
+                index.unread_result_handed_on_without_float_calls(entry),
+                handed_on.as_ref().map(|full| UnreadResult {
+                    reached_calls: full.reached_calls.visible(view),
+                    ..full.clone()
+                })
+            );
+            with_floats += usize::from(full.is_some_and(|full| {
+                full.reached_calls.float
+                    || full.reached_calls.float_read
+                    || !full.reached_calls.float_callees.is_empty()
+            }));
+        }
+    }
+    assert!(with_floats >= 8);
+}
+
+#[test]
+fn al_at_a_reached_call_is_recorded() {
+    let stub: &[(u64, &[u8])] = &[(0x180, &[0xff, 0x25, 0, 0, 0, 0])];
+    let listed = |between: &[u8]| {
+        answer(&then_a_call(between), stub)
+            .expect("unread")
+            .reached_calls
+            .float_callees
+    };
+    let at = |al_zero| ReachedCallee {
+        callee: 0x1180,
+        slot: false,
+        al_zero,
+    };
+    assert_eq!(listed(&[]), [at(false)]);
+    // xor eax, eax; sub eax, eax; mov eax, 0; xor al, al.
+    for zero in [
+        &[0x31, 0xc0][..],
+        &[0x29, 0xc0][..],
+        &[0xb8, 0, 0, 0, 0][..],
+        &[0x30, 0xc0][..],
+    ] {
+        assert_eq!(listed(zero), [at(true)]);
+    }
+    // mov eax, 1; and xor eax, eax followed by inc eax.
+    assert_eq!(listed(&[0xb8, 1, 0, 0, 0]), [at(false)]);
+    assert_eq!(listed(&[0x31, 0xc0, 0xff, 0xc0]), [at(false)]);
+    // A path with AL zero and one without list the call both ways:
+    // test edi, edi; jz +2; xor eax, eax.
+    assert_eq!(
+        listed(&[0x85, 0xff, 0x74, 0x02, 0x31, 0xc0]),
+        [at(false), at(true)]
+    );
+    // A variadic callee reached with AL zero takes no vector register:
+    // the written result of `SQUARE` stays unread, as before bit 91.
+    let caller = then_a_call(&[0x31, 0xc0]);
+    let run = |requested| {
+        decompile_callee_importing("elf", SQUARE, &caller, stub, Some("printf"), requested)
+            .decompilation
+            .text()
+    };
+    let text = run(profile::current());
+    assert_eq!(text, run(profile::before_float_result_calls()));
+    assert!(text.contains("void sub_1100() {\n}"), "{text}");
 }

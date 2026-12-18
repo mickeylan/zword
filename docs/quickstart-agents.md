@@ -56,8 +56,9 @@ The first command is a dry run: it lists every file it would change and every di
 | Cursor | `~/.cursor` exists | `~/.cursor/mcp.json` |
 | Pi | `~/.pi` or its agent directory exists, or `PI_CODING_AGENT_DIR` is set | `mcp.json` in the agent directory: `$PI_CODING_AGENT_DIR`, or `~/.pi/agent` when unset (the file `pi mcp add` writes). A project's own `.pi/mcp.json` is read only after Pi is granted project trust, so setup leaves it alone |
 | OpenCode | its global configuration directory exists, or `OPENCODE_CONFIG_DIR` is set: `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` (on Windows and macOS too) | `opencode.json` there, or `opencode.jsonc` when only that exists (the file `opencode mcp add --global` writes), with `"type": "local"` and one `command` array under `mcp.servers` |
+| Antigravity | `~/.gemini/config`, `~/.gemini/antigravity` or `~/.gemini/antigravity-cli` exists. `~/.gemini` alone does not count, because other Gemini tools create it | `~/.gemini/config/mcp_config.json`, the global file `agy mcp add` writes. A workspace's own `.agents/mcp_config.json` is left alone |
 
-`--client claude-code`, `--client claude-desktop`, `--client cursor`, `--client pi` and `--client opencode` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
+`--client claude-code`, `--client claude-desktop`, `--client cursor`, `--client pi`, `--client opencode` and `--client antigravity` (repeatable) choose clients instead, whether or not they are found. With no client found and none named, setup changes no file and prints the entry to paste.
 
 **The tool list.** An MCP client loads the name, description and argument schema of every offered tool before the first call. Setup writes `--tools compact` into new client entries by default. Nineteen analysis and evidence tools are direct, each described by a one-line summary, and three discovery and invocation tools keep the rest available when needed. The compact catalog is about 32 KB of tool definitions and 1.9 KB of server instructions; the full one is about 326 KB. To expose direct schemas instead, choose another catalog:
 
@@ -91,7 +92,7 @@ The rest of this page configures clients by hand.
 | | stdio | Streamable HTTP |
 | --- | --- | --- |
 | Started by | the MCP client, one process per client | you, once; clients connect to it |
-| Several agents share work and caches | no (they can still share a store directory) | yes: one worker pool, one in-memory cache, coalesced identical requests |
+| Several agents share work and caches | no (they can still share a store directory) | yes: one worker pool over one store; concurrent calls for a binary wait for one build of its indexes, and identical read-only requests in flight run once |
 | Command | `zword-mcp --store S --import-root R --tools compact` | `zword-mcp --listen 127.0.0.1:8765 --store S --import-root R --tools compact` |
 
 Two options matter for both:
@@ -220,6 +221,23 @@ OpenCode reads global servers from `opencode.json` or `opencode.jsonc` in `~/.co
 ```
 
 The executable and its arguments form one `command` array. OpenCode 1.19 and later read `mcp.servers`; earlier versions read each server directly under `mcp` (`"mcp": {"zword": {...}}`), which later versions still accept. `opencode mcp list` checks the connection. [OpenCode MCP servers](https://opencode.ai/docs/mcp-servers/)
+
+### Antigravity
+
+Antigravity reads global servers from `~/.gemini/config/mcp_config.json`, which applies to every project, and workspace servers from `.agents/mcp_config.json` in the workspace. `zword-mcp setup --client antigravity` writes the global file; by hand:
+
+```json
+{
+  "mcpServers": {
+    "zword": {
+      "command": "/abs/zword-mcp",
+      "args": ["--store", "/abs/zword-store", "--import-root", "/abs/samples", "--tools", "compact"]
+    }
+  }
+}
+```
+
+An entry with `command` starts a local stdio server; the entry has no `"type"`. `agy mcp add zword -- /abs/zword-mcp --store /abs/zword-store --import-root /abs/samples --tools compact` does the same from the command line, and `agy mcp list`, or `/mcp` in the Antigravity CLI, shows the server's status. For a running Streamable HTTP server use `{"mcpServers": {"zword": {"serverUrl": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer TOKEN"}}}}`. [Antigravity MCP](https://antigravity.google/docs/mcp)
 
 ### Codex
 
@@ -408,8 +426,8 @@ Decompilations attached to a list (`decompile_rows`, `with_target`) hold 24 KiB 
 Start one HTTP server and point every client at it. Clients share:
 
 - the store: a binary imported by one client is available to all by its `binary_id`, and so are saved graphs, decompilations and sweeps;
-- the worker pool (`--jobs`): identical in-flight requests (same binary, same function) are computed once and the result is given to every caller;
-- the in-memory caches of finished answers and pinned pages.
+- the worker pool (`--jobs`): identical in-flight read-only requests (same tool, same arguments) are computed once and the result is given to every caller, and concurrent first calls for a binary wait for one build of its indexes instead of each building them;
+- the in-memory caches of finished answers and pinned pages, held by the worker that last served each binary (later calls for the binary go to it when it is free).
 
 Several clients can run slices of the same sweep; each claims different functions. Heavy work and sweeps use separate lanes from cheap reads, so a long sweep does not block `find_function` or `decompile`. If a call returns `busy`, retry after `retry_after_ms`.
 

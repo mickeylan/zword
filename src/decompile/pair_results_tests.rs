@@ -1197,6 +1197,7 @@ fn a_read_past_a_branch_is_hidden_from_profiles_before_bit_67() {
         past_branches,
         extensions,
         call_reads: false,
+        rdx_calls: false,
     };
     assert_eq!(visible_second_result(past.clone(), view(false, true)), None);
     assert_eq!(visible_second_result(past.clone(), view(true, false)), past);
@@ -1480,4 +1481,303 @@ fn a_second_argument_is_read_by_prototype_or_summary() {
     assert!(reads_second_argument(&Proto(None, Some(0b11)), 0x9000));
     assert!(!reads_second_argument(&Proto(None, Some(0b01)), 0x9000));
     assert!(!reads_second_argument(&Proto(None, None), 0x9000));
+}
+
+// RDX that reaches a later call (semantic profile bit 92).
+
+/// Where [`calling_mkpair`] puts the code its caller calls after `mkpair`.
+const STUB: u64 = 0x104a0;
+
+/// The callers' evidence of scanned code, as a callee source gives it; the
+/// code at [`STUB`] is an import stub of the POSIX function named, when one
+/// is.
+struct ScannedCallers(CallerIndex, Option<&'static str>);
+
+impl CalleeSource for ScannedCallers {
+    fn name(&self, address: u64) -> Option<String> {
+        self.1
+            .filter(|_| address == STUB)
+            .map(|name| name.to_owned())
+    }
+
+    fn prototype(
+        &self,
+        callee: &crate::decompile::calls::Callee<'_>,
+    ) -> Option<crate::decompile::calls::Prototype> {
+        let name = self.1?;
+        if *callee != crate::decompile::calls::Callee::Address(STUB) {
+            return None;
+        }
+        let row =
+            crate::decompile::protos::lookup_exact(crate::decompile::protos::Family::Posix, name)?;
+        Some(crate::decompile::calls::Prototype {
+            parameters: row.param_count() as u8,
+            variadic: row.is_variadic(),
+            row: row.row_id().0,
+        })
+    }
+
+    fn unread_result(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        self.unread_result_viewed(entry, Default::default())
+    }
+
+    fn unread_result_viewed(
+        &self,
+        entry: u64,
+        view: crate::decompile::return_uses::UnreadView,
+    ) -> Option<Arc<UnreadResult>> {
+        crate::decompile::return_uses::visible_unread_result(
+            self.0.unread_result(entry).map(Arc::new),
+            view,
+        )
+    }
+
+    fn second_result(&self, address: u64, view: SecondResultView) -> Option<Arc<SecondResult>> {
+        visible_second_result(self.0.second_result_with_calls(address).map(Arc::new), view)
+    }
+}
+
+/// Code from 0x10470: `push rax; call mkpair; <after>; pop rcx; ret`,
+/// `mkpair` at [`ENTRY`], and `stub` at [`STUB`].
+fn calling_mkpair(after: &[u8], stub: &[u8]) -> CallerIndex {
+    let mut bytes = vec![0xcc_u8; 0x40];
+    bytes[0] = 0x50;
+    bytes[1..6].copy_from_slice(&[0xe8, 0x12, 0, 0, 0]); // 0x10471: call 0x10488
+    bytes[6..6 + after.len()].copy_from_slice(after);
+    bytes[6 + after.len()..8 + after.len()].copy_from_slice(&[0x59, 0xc3]);
+    let mkpair: &[u8] = &[
+        0x48, 0x89, 0xf2, 0x48, 0x8d, 0x04, 0x7f, 0x48, 0x31, 0xfa, 0xc3,
+    ];
+    bytes[0x18..0x18 + mkpair.len()].copy_from_slice(mkpair);
+    bytes[0x30..0x30 + stub.len()].copy_from_slice(stub);
+    CallerIndex::scan(vec![(0x10470, bytes)], &[], None, 0x10000)
+}
+
+/// `before`, then a `call` of [`STUB`], as the bytes after the call of
+/// `mkpair` (which returns to 0x10476).
+fn then_the_stub(before: &[u8]) -> Vec<u8> {
+    let next = 0x10476 + before.len() as u64 + 5;
+    let mut bytes = before.to_vec();
+    bytes.push(0xe8);
+    bytes.extend(((STUB - next) as u32).to_le_bytes());
+    bytes
+}
+
+/// `jmp [rip + 0]`: an import stub.
+const IMPORT_STUB: &[u8] = &[0xff, 0x25, 0, 0, 0, 0];
+/// mov rsi, rax: the first half becomes the second argument.
+const RAX_TO_RSI: &[u8] = &[0x48, 0x89, 0xc6];
+
+fn unread_at_the_call() -> SecondResult {
+    SecondResult::Unread {
+        calls: vec![0x10471],
+        jumps: Vec::new(),
+    }
+}
+
+#[test]
+fn an_x86_64_call_reached_with_rdx_untouched_is_listed() {
+    let reached = |callee, slot, straight, reads| ReachedCall {
+        call: 0x10471,
+        callee,
+        slot,
+        straight,
+        reads,
+    };
+    let wrapped = |reached: Vec<ReachedCall>, unresolved| SecondResult::RdxReachesCalls {
+        reached,
+        unresolved,
+        otherwise: Some(Box::new(unread_at_the_call())),
+    };
+    // mov rsi, rax; call memcpy@plt: the answer below bit 92 takes the
+    // call for an overwrite of RDX; the answer with the calls lists it.
+    let index = calling_mkpair(&then_the_stub(RAX_TO_RSI), IMPORT_STUB);
+    assert_eq!(index.second_result(ENTRY), Some(unread_at_the_call()));
+    let listed = wrapped(vec![reached(STUB, false, true, None)], false);
+    assert_eq!(index.second_result_with_calls(ENTRY), Some(listed.clone()));
+    // A profile before the bit is given the answer it was given before.
+    let before = SecondResultView::default();
+    let with = SecondResultView {
+        rdx_calls: true,
+        ..before
+    };
+    let answer = Some(Arc::new(listed.clone()));
+    assert_eq!(
+        visible_second_result(answer.clone(), before).as_deref(),
+        Some(&unread_at_the_call())
+    );
+    assert_eq!(
+        visible_second_result(answer, with).as_deref(),
+        Some(&listed)
+    );
+    let json = serde_json::to_string(&listed).unwrap();
+    assert_eq!(
+        json,
+        r#"{"rdx_reaches_calls":{"reached":[{"call":66673,"callee":66720,"straight":true}],"otherwise":{"unread":{"calls":[66673],"jumps":[]}}}}"#
+    );
+    assert_eq!(serde_json::from_str::<SecondResult>(&json).unwrap(), listed);
+    // A callee of the image comes with what its body does with RDX:
+    // `xor edx, edx; ret` writes it first, `mov rax, rdx; ret` reads it,
+    // `push rdx; ...` may only save it, `jmp rcx` cannot be followed.
+    for (stub, reads) in [
+        (&[0x31, 0xd2, 0xc3][..], Some(false)),
+        (&[0xc3][..], Some(false)),
+        (&[0x48, 0x89, 0xd0, 0xc3][..], Some(true)),
+        (&[0x52, 0x31, 0xd2, 0x5a, 0xc3][..], None),
+        (&[0xff, 0xe1][..], None),
+    ] {
+        let index = calling_mkpair(&then_the_stub(RAX_TO_RSI), stub);
+        let answer = index.second_result_with_calls(ENTRY).expect("an answer");
+        let SecondResult::RdxReachesCalls { reached: calls, .. } = &answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(calls, &[reached(STUB, false, true, reads)], "{stub:x?}");
+    }
+    // test eax, eax; je +0; mov rsi, rax; call: past a branch the call is
+    // not reached by straight code.
+    let branch = [&[0x85, 0xc0, 0x74, 0x00][..], RAX_TO_RSI].concat();
+    let index = calling_mkpair(&then_the_stub(&branch), IMPORT_STUB);
+    assert_eq!(
+        index.second_result_with_calls(ENTRY),
+        Some(wrapped(vec![reached(STUB, false, false, None)], false))
+    );
+    // mov rsi, rax; call [rip + 0]: an import slot.
+    let slot = [RAX_TO_RSI, &[0xff, 0x15, 0, 0, 0, 0]].concat();
+    let index = calling_mkpair(&slot, IMPORT_STUB);
+    assert_eq!(
+        index.second_result_with_calls(ENTRY),
+        Some(wrapped(vec![reached(0x1047f, true, true, None)], false))
+    );
+    // mov rsi, rax; call rcx: a call through a register is not listed.
+    let register = [RAX_TO_RSI, &[0xff, 0xd1]].concat();
+    let index = calling_mkpair(&register, IMPORT_STUB);
+    assert_eq!(
+        index.second_result_with_calls(ENTRY),
+        Some(wrapped(Vec::new(), true))
+    );
+    // mov rsi, rax; xor edx, edx; call: the caller's own third argument.
+    let own = [RAX_TO_RSI, &[0x31, 0xd2]].concat();
+    let index = calling_mkpair(&then_the_stub(&own), IMPORT_STUB);
+    assert_eq!(
+        index.second_result_with_calls(ENTRY),
+        Some(unread_at_the_call())
+    );
+    // lea rcx, [rdx + rdx*4]; ...: a read before the call is a read.
+    let read = [0x48, 0x8d, 0x0c, 0x92];
+    let index = calling_mkpair(&then_the_stub(&read), IMPORT_STUB);
+    assert_eq!(
+        index.second_result_with_calls(ENTRY),
+        Some(SecondResult::Read { call: 0x10471 })
+    );
+}
+
+/// `mkpair` under the profile before bit 92 and under today's.
+fn before_and_after(index: CallerIndex, import: Option<&'static str>) -> (Run, Run) {
+    let source = ScannedCallers(index, import);
+    let before = run_with(&sysv_mkpair(), profile::before_pair_result_calls(), &source);
+    let after = decompile(&sysv_mkpair(), &source);
+    (before, after)
+}
+
+/// What `mkpair` printed while the call after it counted as an overwrite
+/// of RDX: the second half and the parameter only it reads are gone.
+const WITHOUT_THE_SECOND_HALF: &str =
+    "uint64_t sub_10488(uint64_t rdi) {\n    return rdi + rdi * 2;\n}";
+
+/// `mkpair` with the pair shown.
+const WITH_BOTH_HALVES: &str = "uint128_t sub_10488(uint64_t rdi, uint64_t rsi) {\n    return zw_pair(rdi + rdi * 2, rsi ^ rdi);\n}";
+
+/// `mkpair` where nothing says whether RDX holds a result.
+const REPORTED_SECOND_HALF: &str = "uint64_t sub_10488(uint64_t rdi, uint64_t rsi) {\n    return rdi + rdi * 2; /* rdx = rsi ^ rdi: may be the second half of the result */\n}";
+
+#[test]
+fn the_second_half_passed_straight_into_a_call_is_shown() {
+    // use: mov rsi, rax; call memcpy@plt: `memcpy(dst, p.a, p.b)` leaves
+    // RDX as mkpair returned it, and memcpy takes three integer arguments.
+    let caller = then_the_stub(RAX_TO_RSI);
+    let (before, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), Some("memcpy"));
+    let old = before.text();
+    assert_eq!(before.status(), DecompilationStatus::Complete, "{old}");
+    assert!(old.contains(WITHOUT_THE_SECOND_HALF), "{old}");
+    let text = after.text();
+    assert_eq!(after.status(), DecompilationStatus::Complete, "{text}");
+    assert_eq!(after.pair_issues(), [], "{text}");
+    assert!(text.contains(WITH_BOTH_HALVES), "{text}");
+    // `size_t strlen(const char *)` takes one: the call reads nothing of
+    // RDX, and the text is the one before.
+    let (before, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), Some("strlen"));
+    assert_eq!(after.text(), before.text());
+    assert_eq!(after.status(), DecompilationStatus::Complete);
+    assert!(after.text().contains(WITHOUT_THE_SECOND_HALF));
+    // A variadic callee with fewer named parameters, an import nothing
+    // declares and a call the straight code does not reach say nothing
+    // either way: the value in RDX is reported, not dropped.
+    let branch = then_the_stub(&[&[0x85, 0xc0, 0x74, 0x00][..], RAX_TO_RSI].concat());
+    for (caller, import) in [
+        (&caller, Some("printf")),
+        (&caller, None),
+        (&branch, Some("memcpy")),
+    ] {
+        let (before, after) = before_and_after(calling_mkpair(caller, IMPORT_STUB), import);
+        assert!(before.text().contains(WITHOUT_THE_SECOND_HALF));
+        assert_eq!(before.status(), DecompilationStatus::Complete);
+        let text = after.text();
+        assert_eq!(after.status(), DecompilationStatus::Partial, "{text}");
+        assert_eq!(
+            after.pair_issues(),
+            [(IssueKind::SecondResultInRdx, ENTRY + 10)],
+            "{text}"
+        );
+        assert!(text.contains(REPORTED_SECOND_HALF), "{text}");
+    }
+}
+
+#[test]
+fn a_callee_of_the_image_is_judged_by_what_its_body_does_with_rdx() {
+    let caller = then_the_stub(RAX_TO_RSI);
+    // g: xor edx, edx; ret writes RDX before reading it: no reader.
+    let (before, after) = before_and_after(calling_mkpair(&caller, &[0x31, 0xd2, 0xc3]), None);
+    assert_eq!(after.text(), before.text());
+    assert!(after.text().contains(WITHOUT_THE_SECOND_HALF));
+    assert_eq!(after.status(), DecompilationStatus::Complete);
+    // g: mov rax, rdx; xor edx, edx; ret reads it, then writes it: the
+    // walk before bit 92 stopped at the write and saw an overwrite. A
+    // variadic function's register save reads it too, so the read is no
+    // proof of a third parameter: the value is reported.
+    let (before, after) = before_and_after(
+        calling_mkpair(&caller, &[0x48, 0x89, 0xd0, 0x31, 0xd2, 0xc3]),
+        None,
+    );
+    assert!(before.text().contains(WITHOUT_THE_SECOND_HALF));
+    assert_eq!(before.status(), DecompilationStatus::Complete);
+    assert_eq!(after.status(), DecompilationStatus::Partial);
+    assert_eq!(
+        after.pair_issues(),
+        [(IssueKind::SecondResultInRdx, ENTRY + 10)]
+    );
+}
+
+#[test]
+fn a_pair_whose_first_half_no_caller_reads_keeps_both_halves() {
+    // use: mov edi, 1; call write@plt (`write(1, buf, f().b)` with RSI set
+    // earlier): no caller reads RAX, and RDX reaches `write` untouched.
+    let caller = then_the_stub(&[0xbf, 1, 0, 0, 0]);
+    let (before, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), Some("write"));
+    let old = before.text();
+    assert_eq!(before.status(), DecompilationStatus::Complete, "{old}");
+    assert!(old.contains("void sub_10488() {\n}"), "{old}");
+    let text = after.text();
+    assert_eq!(after.status(), DecompilationStatus::Complete, "{text}");
+    assert!(text.contains(WITH_BOTH_HALVES), "{text}");
+    assert!(!text.contains("the return value is not shown"), "{text}");
+    // A callee that takes one argument reads neither half: `void`, as
+    // before.
+    let (before, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), Some("strlen"));
+    assert_eq!(after.text(), before.text());
+    assert!(after.text().contains("void sub_10488() {\n}"));
+    // One nothing declares may read RDX: nothing is dropped.
+    let (_, after) = before_and_after(calling_mkpair(&caller, IMPORT_STUB), None);
+    let text = after.text();
+    assert!(text.contains(REPORTED_SECOND_HALF), "{text}");
+    assert_eq!(after.status(), DecompilationStatus::Partial, "{text}");
 }

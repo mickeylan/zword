@@ -560,8 +560,9 @@ fn recover_one(
 /// exactly `2^k` rows. Every value is then checked as for a guarded table:
 /// the target expression, evaluated with the selector set to it and loads
 /// served from the table's bytes, is the destination of its row. Only the
-/// masked reader makes x86-64 evidence without a default, and only in
-/// graphs of analyzers that have it, so no earlier graph changes its text.
+/// masked readers (`general::infer_masked` and, on ELF, `unguarded::infer`
+/// in `jump_table`) make x86-64 evidence without a default, and only in
+/// graphs of analyzers that have them, so no earlier graph changes its text.
 fn recover_masked(
     function: &Function,
     dispatch: BlockId,

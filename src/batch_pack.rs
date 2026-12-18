@@ -1894,6 +1894,9 @@ impl ContainerName {
 struct Listing {
     loaded: Instant,
     containers: Vec<ContainerName>,
+    /// Where [`covering`] finds this listing's containers, made by the
+    /// first lookup.
+    places: std::sync::OnceLock<Places>,
 }
 
 static LISTINGS: Mutex<Vec<(PathBuf, Arc<Listing>)>> = Mutex::new(Vec::new());
@@ -1936,6 +1939,7 @@ fn list(directory: &Path, fresh: bool) -> Result<Arc<Listing>> {
     let listing = Arc::new(Listing {
         loaded: Instant::now(),
         containers,
+        places: std::sync::OnceLock::new(),
     });
     if let Ok(mut listings) = LISTINGS.lock() {
         listings.retain(|(path, _)| path != directory);
@@ -1954,44 +1958,188 @@ fn list(directory: &Path, fresh: bool) -> Result<Arc<Listing>> {
 /// opening it. A sweep that publishes rows out of address order writes
 /// containers whose ranges cover much of the binary; without this, each
 /// later candidate's lookup of its cached graph and text would open, verify
-/// and keep the index of every one of them. Keyed by the digest, the check
-/// of each such container is one lookup, under one lock for all of them.
+/// and keep the index of every one of them.
+///
+/// The addresses of all the containers are kept in one sorted list, each
+/// with the number of the container that holds it, so the containers that
+/// hold an address are found by one search instead of one per container
+/// ([`covering`]). A container's addresses never change once remembered.
+#[derive(Default)]
 struct HeldAddresses {
-    by_digest: std::collections::HashMap<[u8; 32], Arc<[u64]>>,
-    addresses: usize,
+    /// The number of each remembered container, by its digest: the order
+    /// they were remembered in.
+    numbers: std::collections::HashMap<[u8; 32], u32>,
+    /// Every address a remembered container holds, ascending; an address
+    /// several containers hold is there once for each.
+    addresses: Vec<u64>,
+    /// The number of the container that holds `addresses[i]`; ascending
+    /// among equal addresses.
+    holders: Vec<u32>,
 }
 
 /// Addresses [`HeldAddresses`] keeps in all; past it, containers are
 /// opened as before.
 const MAX_HELD_ADDRESSES: usize = 1 << 18;
 
+impl HeldAddresses {
+    /// The numbers of the containers that hold `address`, ascending.
+    fn holders_of(&self, address: u64) -> &[u32] {
+        let start = self.addresses.partition_point(|&held| held < address);
+        let held = &self.addresses[start..];
+        let count = held.iter().take_while(|&&held| held == address).count();
+        &self.holders[start..start + count]
+    }
+
+    /// Whether the remembered container `number` holds `address`.
+    fn holds(&self, number: u32, address: u64) -> bool {
+        self.holders_of(address).contains(&number)
+    }
+
+    /// Remember that the container with `digest` holds `addresses`
+    /// (sorted, each once). Does nothing for a container remembered
+    /// before, or when the addresses would exceed `max` in all.
+    fn remember(&mut self, digest: [u8; 32], addresses: &[u64], max: usize) {
+        if self.numbers.contains_key(&digest) {
+            return;
+        }
+        let kept = self.addresses.len();
+        if kept + addresses.len() > max {
+            return;
+        }
+        let number = self.numbers.len() as u32;
+        self.numbers.insert(digest, number);
+        // The lists grow by an eighth at a time, not by doubling: they hold
+        // a few bytes for every function of the binaries swept.
+        let wanted = kept + addresses.len();
+        if self.addresses.capacity() < wanted {
+            let more = wanted - kept + wanted / 8;
+            self.addresses.reserve_exact(more);
+            self.holders.reserve_exact(more);
+        }
+        self.addresses.resize(wanted, 0);
+        self.holders.resize(wanted, 0);
+        // Merge from the top. An equal address already kept stays below
+        // the new one: its container has the smaller number.
+        let (mut read, mut write) = (kept, wanted);
+        for &address in addresses.iter().rev() {
+            let stay = self.addresses[..read].partition_point(|&held| held <= address);
+            let moved = read - stay;
+            self.addresses.copy_within(stay..read, write - moved);
+            self.holders.copy_within(stay..read, write - moved);
+            write -= moved + 1;
+            read = stay;
+            self.addresses[write] = address;
+            self.holders[write] = number;
+        }
+        debug_assert_eq!(read, write);
+    }
+}
+
 fn held_addresses() -> &'static Mutex<HeldAddresses> {
     static HELD: std::sync::OnceLock<Mutex<HeldAddresses>> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| {
-        Mutex::new(HeldAddresses {
-            by_digest: std::collections::HashMap::new(),
-            addresses: 0,
-        })
-    })
+    HELD.get_or_init(Mutex::default)
+}
+
+/// Where the containers of one listing are, for [`covering`]: made once
+/// per listing from what [`HeldAddresses`] knew then. A container
+/// remembered later stays among `others`, where its digest is looked up
+/// again.
+struct Places {
+    /// The position in the listing of the remembered container with each
+    /// number; `NO_PLACE` for one the listing does not have.
+    of_number: Vec<u32>,
+    /// The positions of the other containers, ascending: those not
+    /// remembered then, and any that repeats the digest of an earlier one.
+    others: Vec<u32>,
+}
+
+const NO_PLACE: u32 = u32::MAX;
+
+impl Places {
+    fn of(containers: &[ContainerName], held: &HeldAddresses) -> Self {
+        let mut of_number = vec![NO_PLACE; held.numbers.len()];
+        let mut others = Vec::new();
+        for (place, name) in containers.iter().enumerate() {
+            match held.numbers.get(&name.digest) {
+                Some(&number) if of_number[number as usize] == NO_PLACE => {
+                    of_number[number as usize] = place as u32;
+                }
+                _ => others.push(place as u32),
+            }
+        }
+        Self { of_number, others }
+    }
 }
 
 /// The containers of `containers` (a listing, by first address) whose range
 /// covers `address` and that may hold an entry there: all but those whose
 /// index this process has loaded or written and found without it.
-fn covering<'a>(containers: &'a [ContainerName], address: u64) -> Vec<&'a ContainerName> {
-    let covering = containers
+fn covering_by_walk<'a>(
+    containers: &'a [ContainerName],
+    address: u64,
+    held: Option<&HeldAddresses>,
+) -> Vec<&'a ContainerName> {
+    containers
         .iter()
         .take_while(|name| name.first <= address)
-        .filter(|name| name.last >= address);
+        .filter(|name| name.last >= address)
+        .filter(|name| {
+            held.and_then(|held| Some((held, *held.numbers.get(&name.digest)?)))
+                .is_none_or(|(held, number)| held.holds(number, address))
+        })
+        .collect()
+}
+
+/// [`covering_by_walk`]'s containers, in its order, without passing over
+/// every container of the listing: the remembered containers that hold
+/// `address` are looked up in `held`, and only the containers of
+/// `places.others` are walked.
+fn covering_by_address<'a>(
+    containers: &'a [ContainerName],
+    places: &Places,
+    address: u64,
+    held: &HeldAddresses,
+) -> Vec<&'a ContainerName> {
+    let covers = |name: &ContainerName| name.first <= address && name.last >= address;
+    let mut found: Vec<u32> = held
+        .holders_of(address)
+        .iter()
+        .filter_map(|&number| places.of_number.get(number as usize).copied())
+        .filter(|&place| place != NO_PLACE && covers(&containers[place as usize]))
+        .collect();
+    for &place in &places.others {
+        let name = &containers[place as usize];
+        // The listing is sorted by first address.
+        if name.first > address {
+            break;
+        }
+        if name.last >= address
+            && held
+                .numbers
+                .get(&name.digest)
+                .is_none_or(|&number| held.holds(number, address))
+        {
+            found.push(place);
+        }
+    }
+    found.sort_unstable();
+    found
+        .into_iter()
+        .map(|place| &containers[place as usize])
+        .collect()
+}
+
+/// The containers of `listing` whose range covers `address` and that may
+/// hold an entry there: all but those whose index this process has loaded
+/// or written and found without it.
+fn covering(listing: &Listing, address: u64) -> Vec<&ContainerName> {
+    let containers = listing.containers.as_slice();
     match held_addresses().lock() {
-        Ok(held) => covering
-            .filter(|name| {
-                held.by_digest
-                    .get(&name.digest)
-                    .is_none_or(|addresses| addresses.binary_search(&address).is_ok())
-            })
-            .collect(),
-        Err(_) => covering.collect(),
+        Ok(held) => {
+            let places = listing.places.get_or_init(|| Places::of(containers, &held));
+            covering_by_address(containers, places, address, &held)
+        }
+        Err(_) => covering_by_walk(containers, address, None),
     }
 }
 
@@ -2015,16 +2163,12 @@ fn remember_held(path: &Path, mut addresses: Vec<u64>) {
     let Ok(mut held) = held_addresses().lock() else {
         return;
     };
-    if held.by_digest.contains_key(&name.digest) {
+    if held.numbers.contains_key(&name.digest) {
         return;
     }
     addresses.sort_unstable();
     addresses.dedup();
-    if held.addresses + addresses.len() > MAX_HELD_ADDRESSES {
-        return;
-    }
-    held.addresses += addresses.len();
-    held.by_digest.insert(name.digest, addresses.into());
+    held.remember(name.digest, &addresses, MAX_HELD_ADDRESSES);
 }
 
 fn index(path: PathBuf) -> Result<Arc<ContainerIndex>> {
@@ -2577,7 +2721,7 @@ pub(crate) fn find(
         let mut damaged = None;
         // A container this process has read whose entries hold other
         // addresses holds nothing for this one.
-        for name in covering(&listing.containers, address) {
+        for name in covering(&listing, address) {
             let path = directory.join(&name.file_name);
             let index = match index(path) {
                 Ok(index) => index,
@@ -2644,13 +2788,21 @@ pub(crate) fn find(
 /// an earlier writer published. That writer synced the container's content
 /// before linking its name, but may have been killed before syncing the
 /// directory entry. Does nothing when the binary has no containers.
-pub(crate) fn sync_published(root: &Path, binary_id: &str) -> Result<()> {
+///
+/// With `leaf_only`, the caller has synced the directory's ancestors since
+/// the directory was made, and only the directory itself is synced. Returns
+/// whether the directory exists and so was synced.
+pub(crate) fn sync_published(root: &Path, binary_id: &str, leaf_only: bool) -> Result<bool> {
     let directory = directory(root, binary_id)?;
     match fs::symlink_metadata(&directory) {
-        Ok(_) => crate::store::sync_store_path(root, &directory),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("opening {}", directory.display())),
+        Ok(_) if leaf_only => crate::store::sync_directory(&directory)?,
+        Ok(_) => crate::store::sync_store_path(root, &directory)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("opening {}", directory.display()));
+        }
     }
+    Ok(true)
 }
 
 /// Collect the addresses that have a graph in the batch containers of one
@@ -4563,5 +4715,145 @@ mod tests {
             legacy > 0,
             "the store holds no container of the earlier format"
         );
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// The remembered addresses are one sorted list with the container of
+    /// each: whatever order the containers arrive in, an address finds
+    /// exactly the containers that hold it, a container is remembered once,
+    /// and nothing is remembered past the bound.
+    #[test]
+    fn held_addresses_find_the_containers_of_an_address() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for round in 0..200 {
+            let max = if round % 4 == 0 { 40 } else { usize::MAX };
+            let mut held = HeldAddresses::default();
+            let mut model: Vec<Vec<u64>> = Vec::new();
+            for index in 0..1 + xorshift(&mut state) % 30 {
+                let mut addresses: Vec<u64> = (0..xorshift(&mut state) % 9)
+                    .map(|_| 0x1000 + xorshift(&mut state) % 48)
+                    .collect();
+                addresses.sort_unstable();
+                addresses.dedup();
+                let mut digest = [0; 32];
+                digest[..8].copy_from_slice(&index.to_le_bytes());
+                let kept: usize = model.iter().map(Vec::len).sum();
+                let fits = kept + addresses.len() <= max;
+                held.remember(digest, &addresses, max);
+                if fits {
+                    model.push(addresses.clone());
+                    // Remembering it again, with other addresses, changes
+                    // nothing.
+                    held.remember(digest, &[1, 2, 3], max);
+                }
+                assert_eq!(held.numbers.len(), model.len());
+                assert_eq!(
+                    held.numbers.get(&digest).copied(),
+                    fits.then(|| model.len() as u32 - 1)
+                );
+            }
+            assert!(held.addresses.is_sorted());
+            assert_eq!(held.addresses.len(), held.holders.len());
+            assert_eq!(
+                held.addresses.len(),
+                model.iter().map(Vec::len).sum::<usize>()
+            );
+            for address in 0x0ffe..0x1034 {
+                let expected: Vec<u32> = (0..model.len() as u32)
+                    .filter(|&number| model[number as usize].contains(&address))
+                    .collect();
+                assert_eq!(held.holders_of(address), expected, "0x{address:x}");
+                for number in 0..model.len() as u32 {
+                    assert_eq!(held.holds(number, address), expected.contains(&number));
+                }
+            }
+        }
+    }
+
+    /// The lookup by address returns the containers the walk over the whole
+    /// listing returns, in the same order: for containers remembered before
+    /// the listing was first asked, remembered after it, never remembered
+    /// (the bound), listed twice under one digest, and named with a range
+    /// that is not their addresses' own.
+    #[test]
+    fn covering_by_address_finds_what_the_walk_finds() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for round in 0..300 {
+            let max = if round % 5 == 0 {
+                24
+            } else {
+                MAX_HELD_ADDRESSES
+            };
+            let mut held = HeldAddresses::default();
+            let count = 1 + xorshift(&mut state) % 28;
+            let mut containers: Vec<ContainerName> = Vec::new();
+            let mut contents: Vec<([u8; 32], Vec<u64>)> = Vec::new();
+            for index in 0..count {
+                let mut addresses: Vec<u64> = (0..1 + xorshift(&mut state) % 6)
+                    .map(|_| 0x1000 + xorshift(&mut state) % 40)
+                    .collect();
+                addresses.sort_unstable();
+                addresses.dedup();
+                let mut digest = [0; 32];
+                if index > 0 && xorshift(&mut state) % 8 == 0 {
+                    digest = contents[(xorshift(&mut state) % index) as usize].0;
+                } else {
+                    digest[..8].copy_from_slice(&xorshift(&mut state).to_le_bytes());
+                }
+                let (mut first, mut last) = (addresses[0], *addresses.last().unwrap());
+                match xorshift(&mut state) % 6 {
+                    0 => first -= 3,
+                    1 => last += 5,
+                    2 => first += 1,
+                    _ => {}
+                }
+                containers.push(ContainerName {
+                    first,
+                    last,
+                    digest,
+                    file_name: format!("{index}"),
+                });
+                contents.push((digest, addresses));
+            }
+            containers
+                .sort_by(|a, b| (a.first, a.last, a.digest).cmp(&(b.first, b.last, b.digest)));
+            let same = |held: &HeldAddresses, places: &Places| {
+                for address in 0x0ff8..0x1034 {
+                    let names = |found: Vec<&ContainerName>| -> Vec<String> {
+                        found.iter().map(|name| name.file_name.clone()).collect()
+                    };
+                    assert_eq!(
+                        names(covering_by_address(&containers, places, address, held)),
+                        names(covering_by_walk(&containers, address, Some(held))),
+                        "round {round}, 0x{address:x}"
+                    );
+                }
+            };
+            let mut later = Vec::new();
+            for (digest, addresses) in &contents {
+                if xorshift(&mut state) % 2 == 0 {
+                    held.remember(*digest, addresses, max);
+                } else {
+                    later.push((*digest, addresses));
+                }
+            }
+            let places = Places::of(&containers, &held);
+            same(&held, &places);
+            // Containers remembered after the listing was first asked.
+            for (digest, addresses) in later {
+                if xorshift(&mut state) % 3 != 0 {
+                    held.remember(digest, addresses, max);
+                    same(&held, &places);
+                }
+            }
+            // A listing first asked now gives the same answers.
+            same(&held, &Places::of(&containers, &held));
+        }
     }
 }

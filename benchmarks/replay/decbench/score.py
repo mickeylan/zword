@@ -19,6 +19,11 @@ Two adjustments keep Zword's denominators identical to the published ones:
   unmeasurable), which ``_source_parsed`` would otherwise also treat as
   measurable through Zword alone.
 
+The evaluations must carry the rules that gave the published values
+(``rules.py``): one without them, under others, or beside an evaluation under
+others is refused unless ``--other-rules`` gives a reason, which is then printed
+above the table and stored with it.
+
 Usage:
     python score.py --published FUNCTION_RESULTS.json --zword ZWORD_EVAL.json
                     [--others LOCAL_EVAL.json] [--config sample-set] [--json OUT]
@@ -121,15 +126,26 @@ def main() -> int:
     ap.add_argument("--config", default="sample-set")
     ap.add_argument("--targets", type=Path, default=None,
                     help="optional JSON list of keys Zword was asked for (missing rows = failed)")
+    ap.add_argument("--other-rules", metavar="REASON", default=None,
+                    help="rank evaluations made under other rules than the published results, "
+                         "and say why")
     ap.add_argument("--json", type=Path, default=None)
     args = ap.parse_args()
 
+    import rules as scoring_rules
     from decbench.models.function_data import FunctionData
+
+    loaded = [(p, json.loads(p.read_text())) for p in args.zword]
+    problems = scoring_rules.published_differences(args.config, args.published)
+    for p, evaluation in loaded:
+        problems += [f"{p.name}: {text}"
+                     for text in scoring_rules.differences(evaluation.get("rules"))]
+    scoring_rules.refuse(problems, args.other_rules)
 
     fd = FunctionData.model_validate_json(args.published.read_text())
     rows: dict = {}
-    for p in args.zword:  # later files override earlier ones metric by metric
-        for key, decs in json.loads(p.read_text())["rows"].items():
+    for _path, evaluation in loaded:  # later files override earlier ones metric by metric
+        for key, decs in evaluation["rows"].items():
             for dec, row in decs.items():
                 into = rows.setdefault(key, {}).setdefault(dec, {})
                 for field in ("values", "perfects", "distances", "meta"):
@@ -151,8 +167,11 @@ def main() -> int:
               f"{r['byte_match']:6.1f}  {r['union_n']} {r['ged_n']} {r['type_n']} {r['byte_n']} "
               f"{r['compiles']} {r['errors']}{mark}")
     if args.json:
-        args.json.write_text(json.dumps({"config": args.config, "merge": stats, "rows": t,
-                                         "combo": combo}, indent=1, default=str))
+        args.json.write_text(json.dumps({
+            "config": args.config, "merge": stats, "rows": t, "combo": combo,
+            "rules": [evaluation.get("rules") for _path, evaluation in loaded],
+            "other_rules": {"reason": args.other_rules, "problems": problems} if problems else None,
+        }, indent=1, default=str))
     return 0
 
 

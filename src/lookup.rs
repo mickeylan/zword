@@ -236,9 +236,11 @@ fn visit_candidates(
     sweep_id: &str,
     mut visit: impl FnMut(usize, SweepEntry),
 ) -> Result<()> {
+    // One look at the manifest and the result files for every page.
+    let pages = sweep::SweepPages::open(root, binary_id, sweep_id)?;
     let mut offset = Some(0);
     while let Some(at) = offset {
-        let page = sweep::read_sweep_page(root, binary_id, sweep_id, at, MAX_SWEEP_PAGE_ENTRIES)?;
+        let page = pages.page(at, MAX_SWEEP_PAGE_ENTRIES)?;
         for (index, entry) in page.entries.into_iter().enumerate() {
             visit(at + index, entry);
         }
@@ -576,6 +578,7 @@ pub fn open_image(
     match kind {
         ArtifactKind::Elf
         | ArtifactKind::Pe
+        | ArtifactKind::Ne
         | ArtifactKind::PsxExe
         | ArtifactKind::Xbe
         // A COFF object is analyzed through its laid-out image (coff_obj).
@@ -1386,6 +1389,57 @@ mod tests {
         .unwrap()
     }
 
+    /// A search through every candidate lists the sweep's result files once,
+    /// not once for every page of candidates.
+    #[test]
+    fn a_search_of_every_candidate_lists_the_results_once() {
+        // A chain of functions, each calling the next one 16 bytes on.
+        const FUNCTIONS: usize = 300;
+        let mut code = Vec::new();
+        for index in 0..FUNCTIONS {
+            let start = code.len();
+            if index + 1 < FUNCTIONS {
+                code.push(0xe8);
+                code.extend_from_slice(&11_i32.to_le_bytes());
+            }
+            code.push(0xc3);
+            code.resize(start + 16, 0xcc);
+        }
+        let scratch = fixtures::Scratch::new("lookup-result-pages");
+        let root = scratch.0.clone();
+        let binary_id = import_fixture(&root, &fixtures::elf64_code(&code));
+        let prepared = sweep::prepare_sweep(&root, &binary_id, DiscoveryLimits::default()).unwrap();
+        assert!(
+            prepared.candidate_count > 2 * MAX_SWEEP_PAGE_ENTRIES,
+            "{} candidates",
+            prepared.candidate_count
+        );
+        while sweep::run_sweep_slice(&root, &binary_id, &prepared.sweep_id, 32)
+            .unwrap()
+            .pending
+            != 0
+        {}
+        let last = 0x1000 + 16 * (FUNCTIONS as u64 - 1);
+        let scans = || crate::sweep_results::INDEX_SCANS.with(std::cell::Cell::get);
+        let before = scans();
+        let found = find_functions(
+            &root,
+            &binary_id,
+            &prepared.sweep_id,
+            &FunctionQuery {
+                address: Some(last),
+                ..FunctionQuery::default()
+            },
+            0,
+            16,
+            DEFAULT_BODY_PROBES,
+        )
+        .unwrap();
+        assert_eq!(found.total, 1);
+        assert_eq!(found.functions[0].address, last);
+        assert_eq!(scans() - before, 1, "result files listed once per search");
+    }
+
     #[test]
     fn finds_by_name_address_and_status_before_and_after_the_sweep_runs() {
         let swept = prepared("lookup-names");
@@ -1885,7 +1939,7 @@ mod tests {
             fresh
                 .graph
                 .analyzer_version
-                .ends_with("+reachable-disassembly-elf-signed-dispatch-v1")
+                .ends_with("+reachable-disassembly-elf-unguarded-tables-v1")
         );
         let QuickOutcome::Decompiled(again) = decompile_at(root, &binary_id, 0x1000, 4, || {
             anyhow::bail!("the fresh graph must be reused")

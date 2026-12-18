@@ -465,7 +465,7 @@ impl OneCallTarget {
         &self,
         task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
     ) -> Result<()> {
-        self.run_with(None, task, |_| true)
+        self.run_with(None, task, None, |_| true)
     }
 
     /// As `run`, printing the answer of `tool` in the requested detail.
@@ -475,14 +475,24 @@ impl OneCallTarget {
         detail: &DetailArgument,
         task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
     ) -> Result<()> {
-        self.run_with(Some((tool, detail.detail()?)), task, |_| true)
+        self.run_with(Some((tool, detail.detail()?)), task, None, |_| true)
+    }
+
+    /// As `run_shaped` for `decompile`, whose task may answer again
+    /// ([`onecall::Session::answer_again`]).
+    fn run_decompile(&self, detail: &DetailArgument, task: &AnswerTask<'_>) -> Result<()> {
+        let shape = Some((onecall::Tool::Decompile, detail.detail()?));
+        self.run_with(shape, task, Some(task), |_| true)
     }
 
     /// As `run`. `print` sees the result and says whether to print it.
+    /// `again` answers once more when the session says a later call would
+    /// answer differently ([`onecall::Session::answer_again`]).
     fn run_with(
         &self,
         shape: Option<(onecall::Tool, onecall::Detail)>,
         task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
+        again: Option<&AnswerTask<'_>>,
         print: impl FnOnce(&serde_json::Value) -> bool,
     ) -> Result<()> {
         // Kernelcache member selection: see kernel_query::kext_binary_id.
@@ -565,45 +575,57 @@ impl OneCallTarget {
             ),
             _ => (None, None),
         };
-        let mut result = task(&session)?;
-        if let Some(input) = input_record {
-            result["input"] = input;
-        }
-        if let Some(selection) = image_selection {
-            result["image_selection"] = selection;
-        }
-        if let Some(view) = kext_view {
-            result["kernelcache"] = view;
-        }
-        if let Some(opened) = dyld_image {
-            result["dyld_image"] = serde_json::to_value(&opened)?;
-        }
-        if let Some((tool, detail)) = shape {
-            let by_path = target.path.is_some();
-            let classes = !self.no_classes;
-            let shape = |answer| {
-                zword::classes::present::finish(&session, tool, classes, answer, |answer| {
-                    onecall::shaped(tool, detail, answer, by_path)
-                })
-            };
-            result = if self.no_annotations {
-                shape(result)
-            } else {
-                zword::annotations::present::finish_in(
-                    &session,
-                    result,
-                    self.annotated_bytes,
-                    !self.no_types,
-                    shape,
-                )
-            };
-            if let Some(pdb) = pdb {
-                result["pdb"] = zword::types::symbols::shown(pdb, detail == onecall::Detail::Brief);
+        let dyld_image = dyld_image.as_ref().map(serde_json::to_value).transpose()?;
+        // The task's answer as printed: with the input records and, for a
+        // shaped tool, the read-time layers in the requested detail.
+        let present = |session: &onecall::Session<'_>, mut result: serde_json::Value| {
+            if let Some(input) = &input_record {
+                result["input"] = input.clone();
             }
-            if let Some(block) = debug_info {
-                result["debug_info"] =
-                    zword::types::embedded::shown(block, detail == onecall::Detail::Brief);
+            if let Some(selection) = &image_selection {
+                result["image_selection"] = selection.clone();
             }
+            if let Some(view) = &kext_view {
+                result["kernelcache"] = view.clone();
+            }
+            if let Some(opened) = &dyld_image {
+                result["dyld_image"] = opened.clone();
+            }
+            if let Some((tool, detail)) = shape {
+                let by_path = target.path.is_some();
+                let classes = !self.no_classes;
+                let shape = |answer| {
+                    zword::classes::present::finish(session, tool, classes, answer, |answer| {
+                        onecall::shaped(tool, detail, answer, by_path)
+                    })
+                };
+                result = if self.no_annotations {
+                    shape(result)
+                } else {
+                    zword::annotations::present::finish_in(
+                        session,
+                        result,
+                        self.annotated_bytes,
+                        !self.no_types,
+                        shape,
+                    )
+                };
+                let brief = detail == onecall::Detail::Brief;
+                if let Some(pdb) = &pdb {
+                    result["pdb"] = zword::types::symbols::shown(pdb.clone(), brief);
+                }
+                if let Some(block) = &debug_info {
+                    result["debug_info"] = zword::types::embedded::shown(block.clone(), brief);
+                }
+            }
+            result
+        };
+        let mut result = present(&session, task(&session)?);
+        // A decompile answered from a declared start whose layers built the
+        // function index is answered again, as every later call answers,
+        // within this call's budget.
+        if let Some(again) = again {
+            result = session.answer_again(result, again, &present);
         }
         if print(&result) {
             println!("{result}");
@@ -628,14 +650,10 @@ impl OneCallTarget {
 
     /// As `run`, printing only the pseudocode of a finished decompilation.
     /// Any other outcome is printed as its JSON result in `detail`.
-    fn run_text(
-        &self,
-        detail: &DetailArgument,
-        task: impl FnOnce(&onecall::Session<'_>) -> Result<serde_json::Value>,
-    ) -> Result<()> {
+    fn run_text(&self, detail: &DetailArgument, task: &AnswerTask<'_>) -> Result<()> {
         let mut text = None;
         let shape = Some((onecall::Tool::Decompile, detail.detail()?));
-        self.run_with(shape, task, |result| {
+        self.run_with(shape, task, Some(task), |result| {
             text = result["pseudocode"].as_str().map(str::to_owned);
             if text.is_some()
                 && let Some(warning) = result["entry_warning"].as_str()
@@ -650,6 +668,9 @@ impl OneCallTarget {
         Ok(())
     }
 }
+
+/// A task that can answer a second time ([`onecall::Session::answer_again`]).
+type AnswerTask<'t> = dyn Fn(&onecall::Session<'_>) -> Result<serde_json::Value> + 't;
 
 /// A held handle of the directory of an input path, through which a PDB
 /// beside it is opened (zword::types::symbols).
@@ -4606,8 +4627,15 @@ fn run(command: Command) -> Result<()> {
         } => {
             let special = entry || export.is_some();
             anyhow::ensure!(
-                special != function.is_some(),
-                "--entry or --export takes no function argument, and a function is required otherwise"
+                !(special && function.is_some()),
+                "--entry and --export already choose the function; leave out the function argument"
+            );
+            anyhow::ensure!(
+                special || function.is_some(),
+                "name the function to decompile: `zword decompile FILE FUNCTION --text`, where \
+                 FUNCTION is a name or an address such as 0x401000. `zword decompile FILE --entry \
+                 --text` decompiles the program's entry point, and `zword sweep-export FILE \
+                 --output functions.tsv` decompiles every function"
             );
             let subject = function
                 .as_deref()
@@ -4619,8 +4647,9 @@ fn run(command: Command) -> Result<()> {
                 with_evidence: evidence,
                 compact_evidence: false,
                 assume_entry: assume_entry || special,
-                // A brief answer shows no function row or index summary,
-                // so a declared start needs no function index.
+                // A brief answer shows no index summary, so a declared
+                // start needs no function index. When a read-time layer
+                // builds one, the call answers again with it (run_with).
                 tables_first: detail.detail()? == onecall::Detail::Brief,
             };
             target.annotated_bytes = Some(max_bytes);
@@ -4639,9 +4668,9 @@ fn run(command: Command) -> Result<()> {
             };
             if text {
                 anyhow::ensure!(!evidence, "--text and --evidence cannot be combined");
-                target.run_text(&detail, task)?
+                target.run_text(&detail, &task)?
             } else {
-                target.run_shaped(onecall::Tool::Decompile, &detail, task)?
+                target.run_decompile(&detail, &task)?
             }
         }
         Command::Xrefs {

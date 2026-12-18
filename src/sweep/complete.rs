@@ -2868,6 +2868,46 @@ mod tests {
         Ok(())
     }
 
+    /// A small group is staged again on a retry, so after its rows were
+    /// linked and the directory sync failed, the retry links them again.
+    #[test]
+    fn a_batch_linked_before_its_directory_sync_failed_is_retried() -> Result<()> {
+        use crate::store::FAILING_DIRECTORY_SYNCS;
+
+        // Each attempt syncs the directory once and each retry once more
+        // before it publishes: five failures end all three attempts.
+        for failures in 1..=5 {
+            let store = Store::new(5);
+            let runner = store.runner(None);
+            let results = runner.directory.join("results");
+            let options = SweepRunOptions {
+                workers: Some(1),
+                progress_interval: Duration::MAX,
+                ..SweepRunOptions::default()
+            };
+            FAILING_DIRECTORY_SYNCS
+                .with(|failing| failing.replace(Some((results.clone(), failures))));
+            let run = runner.run_to_completion(&options, store.image(), &mut |_| {});
+            let left = FAILING_DIRECTORY_SYNCS.with(|failing| failing.take());
+            assert_eq!(left, Some((results, 0)));
+            if failures == 5 {
+                let error = format!("{:#}", run.unwrap_err());
+                assert!(
+                    error.starts_with("publishing sweep results: syncing directory "),
+                    "{error}"
+                );
+                let resumed = store.complete(&runner, &options);
+                assert_eq!(resumed.published, 0);
+                assert_eq!(resumed.stop_reason, SweepStopReason::Finished);
+            } else {
+                assert_eq!(run?.published, store.candidates, "{failures} failures");
+            }
+            assert_eq!(store.rows(), store.reference_rows());
+            store.assert_claims_released(&runner);
+        }
+        Ok(())
+    }
+
     #[test]
     fn pipelined_progress_syncs_foreign_links_seen_after_its_publication_barrier() -> Result<()> {
         use crate::store::SYNCED_DIRECTORIES;
@@ -3321,6 +3361,197 @@ mod tests {
         Ok(())
     }
 
+    /// Run `runner` to the end with the slice loop, which analyzes on the
+    /// calling thread, and return each directory whose sync was requested.
+    fn slices_with_syncs(store: &Store, runner: &SweepRunner) -> Result<Vec<PathBuf>> {
+        use crate::store::SYNCED_DIRECTORIES;
+
+        let image = store.image();
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        let run = (|| {
+            while runner.run(MAX_SWEEP_SLICE_CANDIDATES, &image)?.pending > 0 {}
+            Ok(())
+        })();
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        run.map(|()| synced)
+    }
+
+    fn syncs_of(synced: &[PathBuf], directory: &Path) -> usize {
+        synced.iter().filter(|path| *path == directory).count()
+    }
+
+    /// A second sweep of a swept binary, under another plan, pins the packs
+    /// of the first. All of them are reached through one directory, so it
+    /// needs one sync per result batch, as the first sweep made, and not
+    /// one (with its ancestors) per function.
+    #[test]
+    fn a_second_sweep_syncs_the_reused_packs_once_per_batch() -> Result<()> {
+        let mut store = Store::new(69);
+        let batches = store.candidates.div_ceil(MAX_SWEEP_SLICE_CANDIDATES);
+        let packs = crate::batch_pack::directory(&store.root, &store.binary_id)?;
+        let first = slices_with_syncs(&store, &store.runner(None))?;
+        assert_eq!(syncs_of(&first, &packs), batches);
+        let rows = store.rows();
+        let containers = fs::read_dir(&packs)?.count();
+
+        store.plan_again();
+        let runner = store.runner(None);
+        let results = runner.directory.join("results");
+        let second = slices_with_syncs(&store, &runner)?;
+        assert_eq!(syncs_of(&second, &packs), batches, "{second:?}");
+        assert!(
+            second.len() <= first.len(),
+            "first sweep: {first:?}\nsecond sweep: {second:?}"
+        );
+        // The packs' barrier comes before the results that pin them.
+        let order: Vec<_> = second
+            .iter()
+            .filter(|path| **path == packs || **path == results)
+            .skip_while(|path| **path == results)
+            .collect();
+        assert_eq!(order.len(), 2 * batches);
+        assert!(order.chunks(2).all(|pair| pair == [&packs, &results]));
+        // Every pack was reused, and the rows are those of the first sweep.
+        assert_eq!(fs::read_dir(&packs)?.count(), containers);
+        assert_eq!(store.rows(), rows);
+        store.assert_claims_released(&runner);
+        Ok(())
+    }
+
+    /// After an interrupted sweep, another plan finds some packs stored and
+    /// makes the rest. The commit of a group's new container syncs the one
+    /// directory that also holds the containers the group reuses.
+    #[test]
+    fn a_group_that_reuses_some_packs_and_adds_others_syncs_them_once() -> Result<()> {
+        use crate::store::SYNCED_DIRECTORIES;
+
+        let mut store = Store::new(69);
+        let interrupted = store.runner(None);
+        let pending = interrupted.run(MAX_SWEEP_SLICE_CANDIDATES, store.image())?;
+        assert_eq!(
+            pending.pending,
+            store.candidates - MAX_SWEEP_SLICE_CANDIDATES
+        );
+        let packs = crate::batch_pack::directory(&store.root, &store.binary_id)?;
+        assert_eq!(fs::read_dir(&packs)?.count(), 1);
+
+        let first = store.sweep_id.clone();
+        store.plan_again();
+        let runner = store.runner(None);
+        let options = SweepRunOptions {
+            workers: Some(1),
+            progress_interval: Duration::MAX,
+            ..SweepRunOptions::default()
+        };
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        let report = runner.run_to_completion(&options, store.image(), &mut |_| {});
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert_eq!(report?.published, store.candidates);
+        assert_eq!(syncs_of(&synced, &packs), 1, "{synced:?}");
+        let results = runner.directory.join("results");
+        let linked = synced.iter().rposition(|path| *path == results).unwrap();
+        assert!(synced[..linked].contains(&packs));
+        // One container for the rows the interrupted sweep had not reached.
+        assert_eq!(fs::read_dir(&packs)?.count(), 2);
+        store.complete(&interrupted, &options);
+        assert_eq!(store.rows(), store.rows_of(&first));
+        Ok(())
+    }
+
+    /// No row that pins a reused pack is linked while the directory that
+    /// holds the pack is not known to be durable.
+    #[test]
+    fn a_reused_pack_is_pinned_only_after_its_directory_sync_succeeded() -> Result<()> {
+        use crate::store::FAILING_DIRECTORY_SYNCS;
+
+        let mut store = Store::new(40);
+        store.complete(&store.runner(None), &SweepRunOptions::default());
+        let rows = store.rows();
+        store.plan_again();
+        let packs = crate::batch_pack::directory(&store.root, &store.binary_id)?;
+        // Off Unix only the sync of the directory alone can be made to fail.
+        let mut plans = vec![(true, 1), (true, 2), (true, PUBLISH_ATTEMPTS)];
+        if cfg!(unix) {
+            plans.extend([(false, 1), (false, PUBLISH_ATTEMPTS)]);
+        }
+        let fail = |failures| {
+            FAILING_DIRECTORY_SYNCS.with(|failing| {
+                failing.replace(Some((packs.clone(), failures)));
+            });
+        };
+        for (chain_synced, failures) in plans {
+            store.remove_results();
+            let runner = store.runner(None);
+            let results = runner.directory.join("results");
+            if chain_synced {
+                let _ = runner.packs_chain_synced.set(());
+            }
+            // One group of both batches.
+            let options = SweepRunOptions {
+                workers: Some(2),
+                progress_interval: Duration::MAX,
+                ..SweepRunOptions::default()
+            };
+            fail(failures);
+            let run = runner.run_to_completion(&options, store.image(), &mut |_| {});
+            let left = FAILING_DIRECTORY_SYNCS.with(|failing| failing.take());
+            assert_eq!(left, Some((packs.clone(), 0)));
+            if failures == PUBLISH_ATTEMPTS {
+                let error = format!("{:#}", run.unwrap_err());
+                assert!(
+                    error.starts_with("publishing sweep results: syncing directory "),
+                    "{error}"
+                );
+                assert_eq!(fs::read_dir(&results)?.count(), 0);
+                assert_eq!(runner.packs_chain_synced.get().is_some(), chain_synced);
+                // A slice does not retry. It links nothing either.
+                fail(1);
+                let slice = runner.run(MAX_SWEEP_SLICE_CANDIDATES, store.image());
+                let left = FAILING_DIRECTORY_SYNCS.with(|failing| failing.take());
+                assert_eq!(left, Some((packs.clone(), 0)));
+                assert!(slice.is_err());
+                assert_eq!(fs::read_dir(&results)?.count(), 0);
+                assert_eq!(
+                    store.complete(&runner, &options).published,
+                    store.candidates
+                );
+            } else {
+                assert_eq!(run?.published, store.candidates, "{failures} failures");
+            }
+            assert_eq!(store.rows(), rows);
+            store.assert_claims_released(&runner);
+        }
+        Ok(())
+    }
+
+    /// A pack file is reached through its function's own directory, which
+    /// every function that reuses one still syncs, once. A binary with no
+    /// batch containers has no directory of them whose ancestors could be
+    /// taken for synced.
+    #[test]
+    fn a_second_sweep_syncs_each_reused_pack_files_directory() -> Result<()> {
+        let mut store = Store::new(4);
+        let mut files = store.runner(None);
+        files.use_function_files();
+        assert_eq!(files.run(32, store.image())?.pending, 0);
+        let rows = store.rows();
+
+        store.plan_again();
+        let runner = store.runner(None);
+        let results = runner.directory.join("results");
+        let synced = slices_with_syncs(&store, &runner)?;
+        let linked = synced.iter().rposition(|path| *path == results).unwrap();
+        for &(address, _) in &runner.addresses {
+            let function = crate::store::function_dir(&store.root, &store.binary_id, address)?;
+            assert_eq!(syncs_of(&synced, &function), 1, "{synced:?}");
+            assert!(synced[..linked].contains(&function));
+        }
+        assert!(!crate::batch_pack::directory(&store.root, &store.binary_id)?.exists());
+        assert!(runner.packs_chain_synced.get().is_none());
+        assert_eq!(store.rows(), rows);
+        Ok(())
+    }
+
     #[test]
     fn grouped_publication_keeps_each_linked_prefix_and_exact_batch_bytes() -> Result<()> {
         for (functions, batches, linked_prefix) in
@@ -3342,6 +3573,29 @@ mod tests {
             for batch in rows.chunks(MAX_SWEEP_SLICE_CANDIDATES) {
                 sweep_results::publish_compressed_batch(&expected, batch)?;
             }
+            let assert_expected = || -> Result<()> {
+                assert_eq!(fs::read_dir(&results)?.count(), batches);
+                for file in fs::read_dir(&expected)? {
+                    let file = file?;
+                    assert_eq!(
+                        fs::read(results.join(file.file_name()))?,
+                        fs::read(file.path())?
+                    );
+                }
+                Ok(())
+            };
+            // Linked files are moved away so that linking one again shows.
+            let aside = store.root.join("linked-batches");
+            fs::create_dir(&aside)?;
+            let move_all = |from: &Path, to: &Path| -> Result<usize> {
+                let names = fs::read_dir(from)?
+                    .map(|file| Ok(file?.file_name()))
+                    .collect::<Result<Vec<_>>>()?;
+                for name in &names {
+                    fs::rename(from.join(name), to.join(name))?;
+                }
+                Ok(names.len())
+            };
 
             // A later link failed after a prefix reached publication.
             for batch in rows.chunks(MAX_SWEEP_SLICE_CANDIDATES).take(linked_prefix) {
@@ -3349,30 +3603,24 @@ mod tests {
                 staged.sync()?;
                 staged.link()?;
             }
+            assert_eq!(move_all(&results, &aside)?, linked_prefix);
             let mut container = BatchWriter::new(&store.root, &store.binary_id)?;
             let mut linked = linked_prefix;
             runner.publish_batch_group(&rows, &mut container, &mut linked, &mut None)?;
             assert_eq!(linked, batches);
-            assert_eq!(fs::read_dir(&results)?.count(), batches);
-            for file in fs::read_dir(&expected)? {
-                let file = file?;
-                assert_eq!(
-                    fs::read(results.join(file.file_name()))?,
-                    fs::read(file.path())?
-                );
-            }
+            assert_eq!(move_all(&results, &aside)?, batches - linked_prefix);
 
             // A retry after the last link only needs the directory barrier.
             runner.publish_batch_group(&rows, &mut container, &mut linked, &mut None)?;
-            let mut no_links = 0;
-            let collision = runner
-                .publish_batch_group(&rows, &mut container, &mut no_links, &mut None)
-                .unwrap_err();
-            assert_eq!(no_links, 0);
-            assert_eq!(
-                collision.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::AlreadyExists
-            );
+            assert_eq!(fs::read_dir(&results)?.count(), 0);
+            assert_eq!(move_all(&aside, &results)?, batches);
+            assert_expected()?;
+
+            // A group published again from its first batch keeps every file.
+            let mut relinked = 0;
+            runner.publish_batch_group(&rows, &mut container, &mut relinked, &mut None)?;
+            assert_eq!(relinked, batches);
+            assert_expected()?;
         }
         Ok(())
     }
@@ -3666,6 +3914,29 @@ mod tests {
             runner
                 .run_to_completion(options, self.image(), &mut |_| {})
                 .unwrap()
+        }
+
+        /// Plan another sweep of the same candidates, under a discovery
+        /// limit this input does not reach, and make it the store's sweep.
+        fn plan_again(&mut self) {
+            let limits = DiscoveryLimits::default();
+            let limits = DiscoveryLimits {
+                max_scan_bytes: limits.max_scan_bytes - 1,
+                ..limits
+            };
+            let prepared = prepare_sweep(&self.root, &self.binary_id, limits).unwrap();
+            assert_ne!(prepared.sweep_id, self.sweep_id);
+            assert_eq!(prepared.candidate_count, self.candidates);
+            assert_eq!(prepared.pending, self.candidates);
+            self.sweep_id = prepared.sweep_id;
+        }
+
+        /// Forget every result row of the sweep. Its packs stay.
+        fn remove_results(&self) {
+            let sweep = sweep_dir(&self.root, &self.binary_id, &self.sweep_id).unwrap();
+            for file in fs::read_dir(sweep.join("results")).unwrap() {
+                fs::remove_file(file.unwrap().path()).unwrap();
+            }
         }
 
         /// The serialized result of every candidate, `null` when pending.

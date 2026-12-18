@@ -50,7 +50,9 @@ The largest median memory peak for a single binary fell from 74.1 to 68.4 MiB. B
 
 Both versions passed the same **1,203 of 1,600** [native replay samples](../benchmarks/results/whole-binary-0.2.2/README.md#native-replay).
 
-The [DecBench comparison](../benchmarks/results/decbench-0.2.2/README.md) used only the stored C output for both releases. Zword 0.2.2 scored **40.8%** on the sample set, **60.9%** on unoptimized code and **41.8%** on optimized code. The corresponding 0.2.1 Union scores were 39.6%, 58.0% and 39.6%. Union credits a perfect match on at least one of control flow, variable types or recompiled bytes.
+The [DecBench comparison](../benchmarks/results/decbench-0.2.2/README.md) used only the stored C output for both releases. Zword 0.2.2 scored **37.2%** on the sample set, **58.2%** on unoptimized code and **40.0%** on optimized code. The corresponding 0.2.1 Union scores were 36.0%, 55.5% and 38.0%. Union credits a perfect match on at least one of control flow, variable types or recompiled bytes.
+
+*Corrected 14 December 2026: these notes first gave 40.8%, 60.9% and 41.8% for 0.2.2 and 39.6%, 58.0% and 39.6% for 0.2.1. The other tools' published scores were made with DecBench's September and October 2026 scoring rules; Zword had been scored with newer ones, which count `while (true)` as `for (;;)` and leave inlined callees' variables out of the type check. The figures above use the same rules for every tool.*
 
 The engine test suite at `3ca0b8743` passed 4,136 tests on Linux and 4,136 on Windows, with zero failures on either platform. Linux ignored 43 tests and Windows ignored 37.
 

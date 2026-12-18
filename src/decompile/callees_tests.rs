@@ -23,6 +23,119 @@ fn printed_names_are_c_identifiers() {
 }
 
 #[test]
+fn only_verbatim_single_address_definitions_can_stand_for_a_value() {
+    use super::super::literals::{FunctionValue, LiteralSource};
+    let long = "a".repeat(MAX_NAME_BYTES + 1);
+    let names = literal_fixture(
+        &[
+            (0x2000, "compare"),
+            (0x2000, "compare"),
+            (0x3000, "on_ready"),
+            (0x4000, "alias"),
+            (0x4000, "on.ready"),
+            (0x5000, "on.failed"),
+            (0x6000, &long),
+            (0x7000, "sub_2000"),
+            (0x8000, "select@ABI_2"),
+        ],
+        &[],
+    );
+    assert_eq!(names.function_value(0x2000), FunctionValue::Exact);
+    assert_eq!(names.function_value(0x4000), FunctionValue::Exact);
+    // The alias loses the tie at 0x4000 but still collides at 0x3000.
+    for address in [0x3000, 0x5000, 0x6000, 0x7000, 0x8000] {
+        assert_eq!(
+            names.function_value(address),
+            FunctionValue::Address,
+            "{address:#x}"
+        );
+    }
+    assert_eq!(names.name(0x5000).as_deref(), Some("on_failed"));
+    assert_eq!(names.name(0x8000).as_deref(), Some("select"));
+
+    let candidates = [
+        (
+            0x2000,
+            NameSource::GoRuntime,
+            "runtime.callback".to_owned(),
+            None,
+        ),
+        (0x3000, NameSource::Symbol, "lookup".to_owned(), None),
+        (0x4000, NameSource::Export, "alloc".to_owned(), None),
+        (0x5000, NameSource::LocalSymbol, "release".to_owned(), None),
+    ];
+    let objects = [
+        (0x3000, "lookup"),
+        (0x7000, "alloc"),
+        (0x8000, "release@ABI"),
+    ];
+    assert_eq!(
+        exact_function_starts("elf", &candidates, objects.into_iter()),
+        [0x3000]
+    );
+    let decorated = [(0x2000, NameSource::Symbol, "_compare".to_owned(), None)];
+    assert!(exact_function_starts("macho", &decorated, std::iter::empty()).is_empty());
+}
+
+#[test]
+fn the_names_of_an_image_print_each_table_row_once() {
+    let image = Image::open_snapshot_bytes(
+        Path::new("symbols.elf"),
+        crate::strings::fixtures::elf64_code(&[0xc3]).into(),
+    )
+    .unwrap();
+    let symbol = |address: u64, name: &str| (address, NameSource::Symbol, name.to_owned(), None);
+    let builder = Builder {
+        format: image.info.format.clone(),
+        // `compare` is a verbatim identifier: the exact starts read every
+        // row below.
+        candidates: vec![
+            symbol(0x2000, "compare"),
+            symbol(0x2000, "compare_alias"),
+            symbol(0x3000, "_ZN3foo3barEv"),
+            (0x3000, NameSource::Export, "bar".to_owned(), None),
+        ],
+        slots: vec![
+            (0x9008, "free".to_owned(), None),
+            (0x9000, "malloc".to_owned(), None),
+            (0x9000, "malloc".to_owned(), None),
+        ],
+        data: vec![(0x5000, "table".to_owned())],
+        data_slots: vec![(0x9010, "environ".to_owned())],
+        export_data: vec![(0x5100, "exported".to_owned())],
+        untyped: vec![(0x6000, "absolute".to_owned())],
+        ..Builder::default()
+    };
+    DISPLAYED.with(|count| count.set(0));
+    let names = builder.finish(&image);
+    // Eleven rows; demangling a row's name once is enough for both the
+    // exact starts and the names kept.
+    assert_eq!(DISPLAYED.with(|count| count.get()), 11);
+    assert_eq!(
+        names.function(0x2000),
+        Some(("compare", NameSource::Symbol))
+    );
+    assert_eq!(
+        names.function(0x3000).map(|(name, _)| name),
+        Some("foo::bar")
+    );
+    assert_eq!(names.slot(0x9000), Some("malloc"));
+    assert_eq!(names.slot(0x9008), Some("free"));
+    assert_eq!(names.functions.len(), 2);
+    assert_eq!(names.slots.len(), 2);
+    assert_eq!(names.data.get(&0x5000).map(|name| &**name), Some("table"));
+    assert_eq!(
+        names.data_slots.get(&0x9010).map(|name| &**name),
+        Some("environ")
+    );
+    assert_eq!(
+        names.data_exports.get(&0x5100).map(|name| &**name),
+        Some("exported")
+    );
+    assert_eq!(names.exact_starts, [0x2000]);
+}
+
+#[test]
 fn go_names_map_each_character_to_one_identifier_character() {
     // Spelled by hand, one `_` per character outside [A-Za-z0-9_].
     assert_eq!(
@@ -175,11 +288,13 @@ fn observed_libobjc_arc_imports_have_fixed_signatures_only_at_their_binding() {
         architecture: "aarch64".to_owned(),
         ..CalleeNames::default()
     };
-    let entry = |raw: &str, library: Option<&str>, source| Entry {
-        name: display_name(raw, "macho").into_boxed_str(),
-        raw: raw.into(),
-        library: library.map(Into::into),
-        source,
+    let entry = |raw: &str, library: Option<&str>, source| {
+        Entry::new(
+            &display_name(raw, "macho"),
+            raw,
+            library.map(Into::into),
+            source,
+        )
     };
     names.functions.insert(
         0x1000,
@@ -312,11 +427,13 @@ fn darwin_runtime_declarations_require_exact_libsystem_imports() {
         architecture: "aarch64".to_owned(),
         ..CalleeNames::default()
     };
-    let imported = |raw: &str, source| Entry {
-        name: display_name(raw, "macho").into_boxed_str(),
-        raw: raw.into(),
-        library: Some("/usr/lib/libSystem.B.dylib".into()),
-        source,
+    let imported = |raw: &str, source| {
+        Entry::new(
+            &display_name(raw, "macho"),
+            raw,
+            Some("/usr/lib/libSystem.B.dylib".into()),
+            source,
+        )
     };
     names
         .functions
@@ -689,12 +806,12 @@ fn vtable_names_label_calls_only() {
     let mut names = CalleeNames::default();
     names.functions.insert(
         0x1100,
-        Entry {
-            name: "vtable_5000::vfunc_0".into(),
-            raw: "vtable_5000::vfunc_0".into(),
-            library: None,
-            source: NameSource::VtableSlot,
-        },
+        Entry::new(
+            "vtable_5000::vfunc_0",
+            "vtable_5000::vfunc_0",
+            None,
+            NameSource::VtableSlot,
+        ),
     );
     // Not a table name: no start for tail calls, no symbol name.
     assert_eq!(names.name(0x1100), None);
@@ -845,6 +962,14 @@ fn a_captured_string_section_answers_as_the_held_bytes_do() {
             let expected = held.string_at(address);
             strings += usize::from(expected.is_some());
             assert_eq!(captured.string_at(address), expected, "{address:#x} {wide}");
+            // Asking only whether a byte string starts there agrees.
+            let bytes = expected.is_some_and(|(_, wide)| !wide);
+            assert_eq!(held.byte_string_at(address), bytes, "{address:#x} {wide}");
+            assert_eq!(
+                captured.byte_string_at(address),
+                bytes,
+                "{address:#x} {wide}"
+            );
         }
         // Strings were among them, and wide ones under PE rules.
         assert!(strings >= 5, "{strings}");
@@ -1011,4 +1136,136 @@ fn constant_data_answers_only_what_no_rule_reads_as_an_address() {
     assert_eq!(data.value(0x2a_8854, 8), None);
     assert_eq!(data.value(0x2a_8840, 128), None);
     assert_eq!(ConstantData::default().value(0x2a_8840, 32), None);
+}
+
+#[test]
+fn profile_callees_answer_as_the_names_of_the_same_rows() {
+    let image = Image::open_snapshot_bytes(
+        Path::new("symbols.elf"),
+        crate::strings::fixtures::elf64_code(&[0xc3]).into(),
+    )
+    .unwrap();
+    let row = |address: u64, source, raw: &str| (address, source, raw.to_owned(), None);
+    let stub = |address: u64, raw: &str| row(address, NameSource::ImportStub, raw);
+    let contract = |raw: &str| ObjcArcRegister::from_symbol(raw).unwrap();
+    const LIBSYSTEM: &str = darwin_stack_check::LIBSYSTEM;
+    const CHKSTK: &str = darwin_stack_check::SYMBOL;
+    // Verified ARC stubs and stack-check slots, and the rows that decide
+    // whether the names keep them.
+    let rows = || Builder {
+        format: "macho".to_owned(),
+        candidates: vec![
+            // Kept: the stub is the only row.
+            stub(0x1000, "_objc_release_x1"),
+            // A defined symbol, local or not, or Go's table outranks it.
+            stub(0x1010, "_objc_retain_x2"),
+            row(0x1010, NameSource::Symbol, "_objc_retain_x2"),
+            stub(0x1020, "_objc_retain_x2"),
+            row(0x1020, NameSource::LocalSymbol, "_helper"),
+            stub(0x1030, "_objc_retain_x2"),
+            row(0x1030, NameSource::GoRuntime, "runtime.helper"),
+            // Metadata ranks below the stub: kept.
+            row(0x1040, NameSource::ObjcMetadata, "-[A b]"),
+            stub(0x1040, "_objc_retain_x3"),
+            // Two stub rows: the smaller spelling is kept, and it is
+            // another entry than the one verified.
+            stub(0x1050, "_objc_retain_x4"),
+            stub(0x1050, "_objc_release_x4"),
+            // The verified entry is the smaller spelling: kept.
+            stub(0x1060, "_objc_retain_x5"),
+            stub(0x1060, "_objc_retain_x6"),
+            // No verified contract.
+            stub(0x1070, "_objc_retain_x7"),
+        ],
+        objc_arc_registers: HashMap::from([
+            (0x1000, contract("_objc_release_x1")),
+            (0x1010, contract("_objc_retain_x2")),
+            (0x1020, contract("_objc_retain_x2")),
+            (0x1030, contract("_objc_retain_x2")),
+            (0x1040, contract("_objc_retain_x3")),
+            (0x1050, contract("_objc_retain_x4")),
+            (0x1060, contract("_objc_retain_x5")),
+            // A contract without a row at its address.
+            (0x1080, contract("_objc_retain_x8")),
+        ]),
+        slots: vec![
+            (0x9000, CHKSTK.to_owned(), Some(LIBSYSTEM.to_owned())),
+            (0x9008, CHKSTK.to_owned(), None),
+            (0x9008, CHKSTK.to_owned(), Some(LIBSYSTEM.to_owned())),
+            (0x9010, "_other".to_owned(), None),
+            (0x9010, CHKSTK.to_owned(), Some(LIBSYSTEM.to_owned())),
+            (
+                0x9018,
+                CHKSTK.to_owned(),
+                Some("/usr/lib/libOther.dylib".to_owned()),
+            ),
+            (0x9028, CHKSTK.to_owned(), Some(LIBSYSTEM.to_owned())),
+        ],
+        darwin_stack_checks: BTreeSet::from([0x9000, 0x9008, 0x9010, 0x9018, 0x9020]),
+        ..Builder::default()
+    };
+    let names = rows().finish(&image);
+    DISPLAYED.with(|count| count.set(0));
+    let selection = rows().profile_callees();
+    assert_eq!(DISPLAYED.with(|count| count.get()), 0);
+    let kept: Vec<u64> = (0x1000..0x1090)
+        .step_by(0x10)
+        .filter(|&address| {
+            let answer = selection.objc_arc_register(address);
+            assert_eq!(answer, names.objc_arc_register(address), "{address:#x}");
+            answer.is_some()
+        })
+        .collect();
+    assert_eq!(kept, [0x1000, 0x1040, 0x1060]);
+    let checks: Vec<u64> = (0x9000..0x9030)
+        .step_by(8)
+        .filter(|&slot| {
+            let answer = selection.darwin_stack_check_slot(slot);
+            assert_eq!(answer, names.darwin_stack_check_slot(slot), "{slot:#x}");
+            answer
+        })
+        .collect();
+    assert_eq!(checks, [0x9000, 0x9008, 0x9020]);
+}
+
+#[test]
+fn a_stored_macho_graph_selects_its_profile_without_printing_a_name() {
+    use crate::decompile::{pipeline, profile};
+
+    let root = crate::strings::fixtures::Scratch::new("profile-callees");
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/macho_catch/lld-arm64-catch"),
+    )
+    .unwrap();
+    let binary_id = crate::strings::import_fixture(&root.0, &bytes);
+    // A Mach-O AArch64 graph with a call: its profile reads the callees.
+    let mut graph = crate::decompile::macho_cleanup::tests::fixture();
+    graph.call_targets = vec![graph.entry + 0x40];
+    assert!(profile::has_macho_callee_candidates(&graph));
+    DISPLAYED.with(|count| count.set(0));
+    let selected = pipeline::current_profile_for_pinned_graph(&root.0, &binary_id, &graph);
+    assert_eq!(DISPLAYED.with(|count| count.get()), 0);
+    // Only what the selection asks is read: the graph has a call but no
+    // stack-check call, and the image verifies no ARC stub.
+    let selection = for_profile(&root.0, &binary_id);
+    assert_eq!(selection.objc_arc_register(graph.call_targets[0]), None);
+    let ProfileSource::Parts { parts, .. } = &selection else {
+        panic!("the names were built");
+    };
+    assert_eq!(parts.arc_stubs.get(), Some(&false));
+    assert_eq!(parts.stack_checks.get(), None);
+    assert!(parts.kept.get().is_none());
+    assert_eq!(DISPLAYED.with(|count| count.get()), 0);
+    // The image has names to print, and they select the same profile.
+    let names = for_binary(&root.0, &binary_id, None);
+    assert_ne!(DISPLAYED.with(|count| count.get()), 0);
+    assert_eq!(
+        selected,
+        profile::for_graph_with_callees(profile::current(), &graph, names.as_ref())
+    );
+    // Once the process has the names, the selection reads them.
+    assert_eq!(
+        pipeline::current_profile_for_pinned_graph(&root.0, &binary_id, &graph),
+        selected
+    );
 }

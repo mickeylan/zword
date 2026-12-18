@@ -112,8 +112,8 @@ impl Pass<'_> {
                 }
             }
         }
-        let mut slots: Vec<(usize, SlotUse)> = slots.into_iter().collect();
-        slots.sort_unstable_by_key(|(slot, _)| *slot);
+        // Each entry only updates its own slot and loads. Declarations
+        // are ordered by the named slots, independent of map order.
         for (slot, found) in slots {
             let Some(decl) = found.decl.filter(|_| !found.refused) else {
                 continue;

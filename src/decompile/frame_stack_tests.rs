@@ -20,9 +20,9 @@ const CALLEES: u64 = 0x9000;
 
 /// Callees by address: `CALLEES + 0x10 * k` takes the case's k-th name,
 /// and its prototype is the embedded database's row for the format.
-struct Named {
-    format: &'static str,
-    names: &'static [&'static str],
+pub(super) struct Named {
+    pub(super) format: &'static str,
+    pub(super) names: &'static [&'static str],
 }
 
 impl Named {
@@ -51,7 +51,7 @@ impl CalleeSource for Named {
 
 /// One block of instruction bytes from `ENTRY`. A placeholder `[0xe8, k]`
 /// is a `call rel32` to the case's k-th callee.
-fn block(format: &str, instructions: &[&[u8]]) -> FunctionGraph {
+pub(super) fn block(format: &str, instructions: &[&[u8]]) -> FunctionGraph {
     let mut graph = super::macho_cleanup::tests::fixture();
     graph.architecture = "x86_64".to_owned();
     graph.format = format.to_owned();
@@ -97,7 +97,11 @@ fn block(format: &str, instructions: &[&[u8]]) -> FunctionGraph {
     graph
 }
 
-fn run_with(graph: &FunctionGraph, dispatcher: &'static SemanticProfile, source: &Named) -> Output {
+pub(super) fn run_with(
+    graph: &FunctionGraph,
+    dispatcher: &'static SemanticProfile,
+    source: &Named,
+) -> Output {
     let selected = profile::for_graph(dispatcher, graph);
     let options = BuildOptions {
         call_results: true,
@@ -114,10 +118,20 @@ fn texts(
     names: &'static [&'static str],
     instructions: &[&[u8]],
 ) -> (String, String) {
+    texts_under(profile::current(), format, names, instructions)
+}
+
+/// The text before the layer, and with it under a later dispatcher.
+fn texts_under(
+    dispatcher: &'static SemanticProfile,
+    format: &'static str,
+    names: &'static [&'static str],
+    instructions: &[&[u8]],
+) -> (String, String) {
     let graph = block(format, instructions);
     let source = Named { format, names };
     let before = run_with(&graph, profile::before_use_types(), &source);
-    let after = run_with(&graph, profile::current(), &source);
+    let after = run_with(&graph, dispatcher, &source);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);
@@ -130,7 +144,7 @@ fn signature(text: &str) -> &str {
         .unwrap_or_else(|| panic!("no signature in:\n{text}"))
 }
 
-fn has(text: &str, line: &str) {
+pub(super) fn has(text: &str, line: &str) {
     assert!(
         text.lines().any(|candidate| candidate.trim() == line),
         "missing `{line}` in:\n{text}"
@@ -886,6 +900,44 @@ fn a_typed_pointer_loaded_from_a_frame_object_is_converted_from_its_field() {
 }
 
 #[test]
+fn a_pointer_reloaded_after_a_call_reads_the_same_local_that_was_stored() {
+    // Make an integer from rsi before the spill. This prevents forwarding
+    // the incoming register, and the slot itself has no pointer type.
+    let graph = block(
+        "elf",
+        &[
+            &[0x48, 0x83, 0xec, 0x48],       // sub rsp, 0x48
+            &[0x48, 0x83, 0xc6, 0x08],       // add rsi, 8
+            &[0x48, 0x89, 0x74, 0x24, 0x20], // mov [rsp+0x20], rsi
+            &[0xe8, 0],
+            &[0x48, 0x8b, 0x44, 0x24, 0x20], // mov rax, [rsp+0x20]
+            &[0x8b, 0x08],                   // mov ecx, [rax]
+            &[0xff, 0xc1],                   // inc ecx
+            &[0x89, 0x08],                   // mov [rax], ecx
+            &[0x89, 0xc8],                   // mov eax, ecx
+            &[0x48, 0x83, 0xc4, 0x48],
+            &[0xc3],
+        ],
+    );
+    let source = Named {
+        format: "elf",
+        names: &[],
+    };
+    let before = run_with(&graph, profile::before_frame_pointer_loads(), &source)
+        .decompilation
+        .text();
+    let after = run_with(&graph, profile::current(), &source)
+        .decompilation
+        .text();
+    for text in [&before, &after] {
+        assert!(text.contains("local_28 = "), "{text}");
+    }
+    assert!(before.contains("*(uint32_t **)(rsp - 0x28)"), "{before}");
+    assert!(after.contains(" = (uint32_t *)local_28;"), "{after}");
+    assert!(!after.contains("rsp - 0x28"), "{after}");
+}
+
+#[test]
 fn a_frame_object_in_the_home_space_ends_with_it() {
     // Microsoft x64: sub rsp, 0x38; mov dword [rsp + 0x40], 1;
     // mov [rsp + 0x48], rdx; lea rcx, [rsp + 0x40]; call sub_9000;
@@ -1151,23 +1203,21 @@ fn a_prototype_sizes_a_frame_object_and_an_address_inside_it_is_a_field() {
     // offset 8 of the same object. Beyond the RECT it reaches, as an
     // object no prototype sizes, the next address let go of: here none,
     // so the entry stack pointer.
-    let (before, after) = texts(
-        "pe",
-        &["GetClientRect"],
-        &[
-            &[0x48, 0x83, 0xec, 0x48],
-            &[0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00],
-            &[0x48, 0x8d, 0x54, 0x24, 0x20],
-            &[0xe8, 0],
-            &[0x48, 0x8d, 0x4c, 0x24, 0x28],
-            &[0xe8, 1],
-            &[0x8b, 0x44, 0x24, 0x28],
-            &[0x2b, 0x44, 0x24, 0x20],
-            &[0x48, 0x83, 0xc4, 0x48],
-            &[0xc3],
-        ],
-    );
+    let code: &[&[u8]] = &[
+        &[0x48, 0x83, 0xec, 0x48],
+        &[0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0x8d, 0x54, 0x24, 0x20],
+        &[0xe8, 0],
+        &[0x48, 0x8d, 0x4c, 0x24, 0x28],
+        &[0xe8, 1],
+        &[0x8b, 0x44, 0x24, 0x28],
+        &[0x2b, 0x44, 0x24, 0x20],
+        &[0x48, 0x83, 0xc4, 0x48],
+        &[0xc3],
+    ];
+    let names = &["GetClientRect"];
+    let (before, after) = texts_under(profile::before_named_objects(), "pe", names, code);
     assert!(
         before.contains("GetClientRect(rcx, rsp - 0x28)"),
         "{before}"
@@ -1192,6 +1242,15 @@ fn a_prototype_sizes_a_frame_object_and_an_address_inside_it_is_a_field() {
     assert!(after.contains("sub_9010(&local_28.field_8)"), "{after}");
     has(&after, "return local_28.field_8 - local_28.field_0;");
     assert!(!after.contains("rsp - "), "{after}");
+    // Semantic bit 115: the object is the RECT itself.
+    let (_, named) = texts("pe", names, code);
+    has(&named, "RECT local_28;");
+    has(
+        &named,
+        "local_28.left = local_28.top = local_28.right = local_28.bottom = 0;",
+    );
+    assert!(named.contains("sub_9010(&local_28.right)"), "{named}");
+    assert!(!named.contains("rsp - "), "{named}");
 }
 
 #[test]
@@ -1234,25 +1293,33 @@ fn a_prototype_structure_is_the_least_a_frame_object_holds() {
     // an array (`times[2]`), so the object still reaches the next address
     // let go of, here the entry stack pointer, and the 64 bits at -0x18
     // are a field of it, not a local of their own that no callee sees.
-    let (_, after) = texts(
-        "elf",
-        &["clock_gettime"],
-        &[
-            &[0x48, 0x83, 0xec, 0x38],
-            &[0x48, 0x89, 0x54, 0x24, 0x10],
-            &[0x48, 0x89, 0x4c, 0x24, 0x20],
-            &[0x48, 0x8d, 0x74, 0x24, 0x10],
-            &[0xe8, 0],
-            &[0x48, 0x8b, 0x44, 0x24, 0x20],
-            &[0x48, 0x03, 0x44, 0x24, 0x10],
-            &[0x48, 0x83, 0xc4, 0x38],
-            &[0xc3],
-        ],
-    );
+    let code: &[&[u8]] = &[
+        &[0x48, 0x83, 0xec, 0x38],
+        &[0x48, 0x89, 0x54, 0x24, 0x10],
+        &[0x48, 0x89, 0x4c, 0x24, 0x20],
+        &[0x48, 0x8d, 0x74, 0x24, 0x10],
+        &[0xe8, 0],
+        &[0x48, 0x8b, 0x44, 0x24, 0x20],
+        &[0x48, 0x03, 0x44, 0x24, 0x10],
+        &[0x48, 0x83, 0xc4, 0x38],
+        &[0xc3],
+    ];
+    let names = &["clock_gettime"];
+    let (_, after) = texts_under(profile::before_named_objects(), "elf", names, code);
     has(&after, "struct s_1000_1 local_28;");
     has(&after, "local_28.field_0 = rdx;");
     has(&after, "local_28.field_10 = rcx;");
     assert!(after.contains("clock_gettime(rdi, &local_28)"), "{after}");
     assert!(!after.contains("local_18"), "{after}");
     assert!(after.contains("    uint8_t pad_18[0x10];"), "{after}");
+    // Semantic bit 115: `clock_gettime` fills one `struct timespec`, not an
+    // array, so the object ends there.
+    let (_, named) = texts("elf", names, code);
+    has(&named, "struct timespec local_28;");
+    has(&named, "local_28.tv_sec = rdx;");
+    // The 64 bits at -0x18 are a spill of rcx, which the callee is taken
+    // not to reach.
+    has(&named, "return rcx + (uint64_t)local_28.tv_sec;");
+    let assumed = "a callee given a frame address touches only the object there";
+    assert!(named.contains(assumed), "{named}");
 }

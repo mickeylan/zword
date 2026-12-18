@@ -50,11 +50,30 @@ pub(super) fn vfp_modeled(mode: ArmMode, word: u32) -> bool {
     float::modeled(mode, word)
 }
 
+/// As [`lift_record_with`] without the Thumb coprocessor layer.
+#[cfg(test)]
 pub(super) fn lift_record(
     record: &InstructionRecord,
     mode: ArmMode,
     schema_version: u32,
 ) -> InstructionIr {
+    lift_record_with(record, mode, schema_version, false)
+}
+
+/// `thumb_coprocessors` is the Thumb coprocessor layer (semantic profile
+/// bit 85): a 32-bit Thumb word of the coprocessor, floating-point and
+/// Advanced SIMD space (first halfword 0xEC00 to 0xEFFF) is no
+/// shifted-register operation (`wide_alu::family`), and `MCR`, `MRC` and
+/// `CDP` on a coprocessor other than 10 and 11 are the effects the A32
+/// forms are (`system::lift_thumb_coprocessor`). Every lift without the
+/// layer keeps its effects.
+pub(super) fn lift_record_with(
+    record: &InstructionRecord,
+    mode: ArmMode,
+    schema_version: u32,
+    thumb_coprocessors: bool,
+) -> InstructionIr {
+    let loose_families = !thumb_coprocessors;
     let mut bytes = [0; 4];
     let Some(length @ (2 | 4)) = decode_hex_into(&record.bytes, &mut bytes) else {
         return opaque(record, "invalid ARM32 source byte encoding");
@@ -96,7 +115,7 @@ pub(super) fn lift_record(
         if schema_version < THUMB_IT_IR_SCHEMA_VERSION || mode != ArmMode::Thumb {
             return unsupported("Thumb IT predication is unavailable for this IR schema or mode");
         }
-        lift_thumb_it(record, bytes, &decoded, schema_version)
+        lift_thumb_it(record, bytes, &decoded, schema_version, loose_families)
     });
     let extended = thumb_it.or_else(|| {
         if enable_transfers {
@@ -121,7 +140,8 @@ pub(super) fn lift_record(
             {
                 return Some(lifted);
             }
-            packed::lift(mode, bytes).or_else(|| wide_alu::lift(mode, bytes, record.address))
+            packed::lift(mode, bytes)
+                .or_else(|| wide_alu::lift_with(mode, bytes, record.address, false, loose_families))
         } else {
             None
         }
@@ -130,7 +150,7 @@ pub(super) fn lift_record(
         (schema_version >= ARM32_CONTROL_IR_SCHEMA_VERSION)
             .then(|| {
                 stack::lift(mode, bytes, &decoded).or_else(|| match decoded.flow() {
-                    Some(FlowControl::Next) => scalar_with_flags(mode, bytes),
+                    Some(FlowControl::Next) => scalar_with_flags(mode, bytes, loose_families),
                     Some(FlowControl::ConditionalBranch) => Some(conditional_control(
                         mode,
                         bytes,
@@ -184,6 +204,11 @@ pub(super) fn lift_record(
                         _ => None,
                     })
                     .or_else(|| system::lift(mode, bytes, record))
+                    .or_else(|| {
+                        thumb_coprocessors
+                            .then(|| system::lift_thumb_coprocessor(mode, bytes, record))
+                            .flatten()
+                    })
             })
             .flatten()
     });
@@ -255,6 +280,7 @@ fn lift_thumb_it(
     bytes: &[u8],
     decoded: &Decoded,
     schema_version: u32,
+    loose_families: bool,
 ) -> Lifted {
     let next = u64::from((record.address as u32).wrapping_add(record.size));
     let enable_transfers = schema_version >= ARM32_TRANSFERS_IR_SCHEMA_VERSION;
@@ -357,12 +383,19 @@ fn lift_thumb_it(
         .or_else(|| {
             enable_wide
                 .then(|| {
-                    packed::lift(ArmMode::Thumb, bytes)
-                        .or_else(|| wide_alu::lift_in_it(ArmMode::Thumb, bytes, record.address))
+                    packed::lift(ArmMode::Thumb, bytes).or_else(|| {
+                        wide_alu::lift_with(
+                            ArmMode::Thumb,
+                            bytes,
+                            record.address,
+                            true,
+                            loose_families,
+                        )
+                    })
                 })
                 .flatten()
         })
-        .or_else(|| scalar_with_flags(ArmMode::Thumb, bytes))
+        .or_else(|| scalar_with_flags(ArmMode::Thumb, bytes, loose_families))
         .or_else(|| scalar(ArmMode::Thumb, bytes))
         .or_else(|| {
             (schema_version >= ARM32_INDIRECT_IR_SCHEMA_VERSION)
@@ -623,7 +656,7 @@ fn stack_return(register_list: u32) -> Value {
 
 type Lifted = (LiftStatus, Vec<Effect>);
 
-fn scalar_with_flags(mode: ArmMode, bytes: &[u8]) -> Option<Lifted> {
+fn scalar_with_flags(mode: ArmMode, bytes: &[u8], loose_families: bool) -> Option<Lifted> {
     match (mode, bytes) {
         (ArmMode::Arm, &[b0, b1, b2, b3]) => {
             scalar_a32_with_flags(u32::from_le_bytes([b0, b1, b2, b3]))
@@ -631,9 +664,11 @@ fn scalar_with_flags(mode: ArmMode, bytes: &[u8]) -> Option<Lifted> {
         (ArmMode::Thumb, &[b0, b1]) => {
             scalar_t16_with_flags(u32::from(u16::from_le_bytes([b0, b1])))
         }
-        (ArmMode::Thumb, &[b0, b1, b2, b3]) => {
-            scalar_t32_with_flags(u16::from_le_bytes([b0, b1]), u16::from_le_bytes([b2, b3]))
-        }
+        (ArmMode::Thumb, &[b0, b1, b2, b3]) => scalar_t32_with_flags(
+            u16::from_le_bytes([b0, b1]),
+            u16::from_le_bytes([b2, b3]),
+            loose_families,
+        ),
         _ => None,
     }
 }
@@ -757,13 +792,16 @@ fn scalar_t16_with_flags(word: u32) -> Option<Lifted> {
     }
 }
 
-fn scalar_t32_with_flags(first: u16, second: u16) -> Option<Lifted> {
+/// `loose_families` as in `wide_alu::lift_with`: without it a coprocessor
+/// or Advanced SIMD word with bit 4 of its first halfword set (`MRC`, a
+/// load) is no flag-setting shifted-register operation.
+fn scalar_t32_with_flags(first: u16, second: u16, loose_families: bool) -> Option<Lifted> {
     if first & 0x10 == 0 || second & 0x8000 != 0 {
         return None;
     }
     let rn = u32::from(first & 0xf);
     let rd = u32::from((second >> 8) & 0xf);
-    let (opcode, right, logic_rule) = match first & 0xfa00 {
+    let (opcode, right, logic_rule) = match wide_alu::family(first, loose_families) {
         0xea00 => {
             let rm = u32::from(second & 0xf);
             let kind = u32::from((second >> 4) & 3);
@@ -1989,5 +2027,312 @@ mod tests {
             ]
         );
         assert!(matches!(instruction.effects[2], Effect::Opaque { .. }));
+    }
+
+    /// A 32-bit Thumb record that continues at the next instruction.
+    fn wide_record(first: u16, second: u16) -> InstructionRecord {
+        let [a, b] = first.to_le_bytes();
+        let [c, d] = second.to_le_bytes();
+        it_record(
+            &format!("{a:02x}{b:02x}{c:02x}{d:02x}"),
+            "next",
+            vec![0x1004],
+            None,
+        )
+    }
+
+    fn wide_lift(first: u16, second: u16, thumb_coprocessors: bool) -> InstructionIr {
+        lift_record_with(
+            &wide_record(first, second),
+            ArmMode::Thumb,
+            ARM32_INDIRECT_IR_SCHEMA_VERSION,
+            thumb_coprocessors,
+        )
+    }
+
+    /// Second halfwords: every value of each field of a shifted-register
+    /// operation in turn, and a regular sample of the rest.
+    fn second_halfwords() -> Vec<u16> {
+        let mut all: Vec<u16> = (0..=u16::MAX).step_by(7).collect();
+        all.extend((0..16).map(|rd| rd << 8 | 0x15));
+        all.extend((0..16).map(|rm| 0x0e00 | rm));
+        all.extend((0..4).map(|kind| 0x0e05 | kind << 4));
+        all.extend([0x0e15, 0x0e05, 0x0f10, 0x7fff, 0x8000, 0xffff]);
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn the_shifted_register_family_is_0xea00_to_0xebff_only() {
+        for first in 0..=u16::MAX {
+            let strict = wide_alu::family(first, false);
+            let loose = wide_alu::family(first, true);
+            // Arm ARM, "32-bit Thumb instruction encoding": op1 01, op2
+            // 01xxxxx is data processing (shifted register); op2 1xxxxxx
+            // is the coprocessor, floating-point and Advanced SIMD space.
+            let shifted = (0xea00..=0xebff).contains(&first);
+            let coprocessor = (0xec00..=0xefff).contains(&first);
+            // op1 10, op 0, op2 x0xxxxx: data processing (modified
+            // immediate), where bit 10 is the immediate's `i`.
+            let immediate = first & 0xfa00 == 0xf000;
+            assert_eq!(strict == 0xea00, shifted, "{first:#06x}");
+            assert_eq!(strict == 0xf000, immediate, "{first:#06x}");
+            assert!(!(coprocessor && strict != 0), "{first:#06x}");
+            // The earlier test differs for 0xEE00 to 0xEFFF only.
+            let differs = matches!(loose, 0xea00 | 0xf000) && loose != strict;
+            assert_eq!(differs, (0xee00..=0xefff).contains(&first), "{first:#06x}");
+        }
+    }
+
+    #[test]
+    fn shifted_register_words_lift_as_before_and_coprocessor_words_never_as_one() {
+        let seconds = second_halfwords();
+        // 0xEA00 to 0xEBFF, and every other first halfword outside the
+        // coprocessor space that either family test accepts: the same lift
+        // with the exact family test as with the earlier one.
+        for first in (0xe800..=0xebffu16).chain(0xf000..=0xf7ff) {
+            for &second in &seconds {
+                assert_eq!(
+                    wide_alu::lift_with(
+                        ArmMode::Thumb,
+                        &bytes_of(first, second),
+                        0x1000,
+                        false,
+                        false
+                    ),
+                    wide_alu::lift_with(
+                        ArmMode::Thumb,
+                        &bytes_of(first, second),
+                        0x1000,
+                        false,
+                        true
+                    ),
+                    "{first:04x} {second:04x}"
+                );
+                assert_eq!(
+                    scalar_t32_with_flags(first, second, false),
+                    scalar_t32_with_flags(first, second, true),
+                    "{first:04x} {second:04x}"
+                );
+            }
+        }
+        // 0xEC00 to 0xEFFF: no integer data-processing lift at all.
+        let mut taken_before = 0u32;
+        for first in 0xec00..=0xefffu16 {
+            for &second in &seconds {
+                let bytes = bytes_of(first, second);
+                assert_eq!(
+                    wide_alu::lift_with(ArmMode::Thumb, &bytes, 0x1000, false, false),
+                    None,
+                    "{first:04x} {second:04x}"
+                );
+                assert_eq!(
+                    wide_alu::lift_with(ArmMode::Thumb, &bytes, 0x1000, true, false),
+                    None,
+                    "{first:04x} {second:04x}"
+                );
+                assert_eq!(
+                    scalar_t32_with_flags(first, second, false),
+                    None,
+                    "{first:04x} {second:04x}"
+                );
+                taken_before += u32::from(
+                    wide_alu::lift_with(ArmMode::Thumb, &bytes, 0x1000, false, true).is_some()
+                        || scalar_t32_with_flags(first, second, true).is_some(),
+                );
+            }
+        }
+        // The earlier family test took many of them, `mcr p14, 0, r0, c0,
+        // c5, 0` among them.
+        assert!(taken_before > 0);
+        assert!(
+            wide_alu::lift_with(
+                ArmMode::Thumb,
+                &bytes_of(0xee00, 0x0e15),
+                0x1000,
+                false,
+                true
+            )
+            .is_some()
+        );
+    }
+
+    fn bytes_of(first: u16, second: u16) -> [u8; 4] {
+        let [a, b] = first.to_le_bytes();
+        let [c, d] = second.to_le_bytes();
+        [a, b, c, d]
+    }
+
+    #[test]
+    fn thumb_coprocessor_transfers_are_the_effects_of_their_a32_forms() {
+        let system =
+            |op, name: &str, source: Option<Value>, destination: Option<u32>| Effect::Arm32System {
+                op,
+                name: name.to_owned(),
+                immediate: None,
+                source,
+                destination: destination.map(register),
+            };
+        // mcr p14, 0, r0, c0, c5, 0 (ee00 0e15): Arm ARM "MCR", T1.
+        let mcr = wide_lift(0xee00, 0x0e15, true);
+        assert_eq!(mcr.status, LiftStatus::Exact);
+        assert_eq!(
+            mcr.effects,
+            [system(
+                Arm32SystemOp::CoprocessorWrite,
+                "p14_0_c0_c5_0",
+                Some(read(0)),
+                None
+            )]
+        );
+        // The lift before the layer: `and lr, r0, r5, lsr #32`, which is
+        // `lr = r0 & 0`.
+        let before = wide_lift(0xee00, 0x0e15, false);
+        assert_eq!(before.status, LiftStatus::Exact);
+        assert_eq!(
+            before.effects,
+            [Effect::Write {
+                destination: Location::Register {
+                    slice: register(14),
+                },
+                value: binary(BinaryOp::And, read(0), constant(0), 32),
+                zero_extend_upper: false,
+            }]
+        );
+        // mrc p15, 0, r3, c13, c0, 3 (ee1d 3f70): the read of TPIDRURO.
+        let mrc = wide_lift(0xee1d, 0x3f70, true);
+        assert_eq!(mrc.status, LiftStatus::Exact);
+        assert_eq!(
+            mrc.effects,
+            [system(
+                Arm32SystemOp::CoprocessorRead,
+                "p15_0_c13_c0_3",
+                None,
+                Some(3)
+            )]
+        );
+        // mcr p15, 0, r2, c7, c5, 6 (ee07 2fd5).
+        assert_eq!(
+            wide_lift(0xee07, 0x2fd5, true).effects,
+            [system(
+                Arm32SystemOp::CoprocessorWrite,
+                "p15_0_c7_c5_6",
+                Some(read(2)),
+                None
+            )]
+        );
+        // cdp p14, 1, c2, c3, c4, 5 (ee13 2ea4).
+        assert_eq!(
+            wide_lift(0xee13, 0x2ea4, true).effects,
+            [system(
+                Arm32SystemOp::CoprocessorOperation,
+                "p14_1_c2_c3_c4_5",
+                None,
+                None
+            )]
+        );
+        // The same words in A32 with the condition AL give the same
+        // effects.
+        for (first, second) in [
+            (0xee00u16, 0x0e15u16),
+            (0xee1d, 0x3f70),
+            (0xee07, 0x2fd5),
+            (0xee13, 0x2ea4),
+        ] {
+            let word = (u32::from(first) << 16) | u32::from(second);
+            let [a, b, c, d] = word.to_le_bytes();
+            let a32 = lift_record_with(
+                &it_record(
+                    &format!("{a:02x}{b:02x}{c:02x}{d:02x}"),
+                    "next",
+                    vec![0x1004],
+                    None,
+                ),
+                ArmMode::Arm,
+                ARM32_INDIRECT_IR_SCHEMA_VERSION,
+                true,
+            );
+            assert_eq!(
+                a32.effects,
+                wide_lift(first, second, true).effects,
+                "{word:08x}"
+            );
+        }
+        // The PC or SP as the transfer register is UNPREDICTABLE in Thumb,
+        // and the unconditional forms (0xFExx) are not modeled: no effect
+        // is claimed for them.
+        for (first, second) in [
+            (0xee00u16, 0xfe15u16),
+            (0xee00, 0xde15),
+            (0xee10, 0xde15),
+            (0xfe00, 0x0e15),
+            (0xfe10, 0x0e15),
+        ] {
+            let lifted = wide_lift(first, second, true);
+            assert_ne!(lifted.status, LiftStatus::Exact, "{first:04x} {second:04x}");
+            assert!(
+                lifted
+                    .effects
+                    .iter()
+                    .all(|effect| matches!(effect, Effect::Opaque { .. })),
+                "{first:04x} {second:04x} {:?}",
+                lifted.effects
+            );
+        }
+    }
+
+    /// Whatever a word of the coprocessor space lifts to under the layer,
+    /// it is not an integer operation on the core registers: a coprocessor
+    /// transfer, or what the floating-point lifters make of a word for
+    /// coprocessor 10 or 11, or nothing.
+    #[test]
+    fn no_coprocessor_space_word_lifts_as_core_register_arithmetic() {
+        let seconds: Vec<u16> = second_halfwords().into_iter().step_by(23).collect();
+        let kind = |effect: &Effect| -> String {
+            format!("{effect:?}")
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        };
+        let mut misread_before = 0u32;
+        for first in (0xec00..=0xefffu16).chain(0xfc00..=0xffff) {
+            for &second in &seconds {
+                let lifted = wide_lift(first, second, true);
+                let earlier = wide_lift(first, second, false);
+                // Coprocessors 10 and 11 are the floating-point and SIMD
+                // registers; 0xEF00 and 0xFC00 up have no such field.
+                let float = first & 0xff00 <= 0xee00 && (second >> 8) & 0xe == 0xa;
+                if float {
+                    // The floating-point lifters run before the integer
+                    // ones: the layer changes nothing for their words.
+                    assert_eq!(
+                        (lifted.status, &lifted.effects),
+                        (earlier.status, &earlier.effects),
+                        "{first:04x} {second:04x}"
+                    );
+                    continue;
+                }
+                for effect in &lifted.effects {
+                    let kind = kind(effect);
+                    assert!(
+                        matches!(kind.as_str(), "Opaque" | "Arm32System"),
+                        "{first:04x} {second:04x} {kind}"
+                    );
+                    assert!(
+                        kind != "Arm32System" || first & 0xff00 == 0xee00,
+                        "{first:04x} {second:04x}"
+                    );
+                }
+                misread_before += u32::from(
+                    earlier
+                        .effects
+                        .iter()
+                        .any(|effect| matches!(kind(effect).as_str(), "Write" | "Flags")),
+                );
+            }
+        }
+        // Without the layer many of them were register writes and flags.
+        assert!(misread_before > 1000, "{misread_before}");
     }
 }

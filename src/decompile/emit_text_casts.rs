@@ -60,7 +60,8 @@ impl Printer<'_> {
         let Op::Bin(BinaryOp::Subtract, a, b) = value.op else {
             return false;
         };
-        if !in_place || self.typed_pointer(a) != Some(8) || self.typed_pointer(b) != Some(8) {
+        let bytes = |id: ValueId| self.typed_pointer(id) == Some(8);
+        if !in_place || !(bytes(a) && bytes(b) || self.library_bytes(a, b)) {
             return false;
         }
         let parens = ADD < min;
@@ -120,7 +121,7 @@ impl Printer<'_> {
             return None;
         }
         // A buffer address is printed as one, never as an insertion.
-        if self.types.and_then(|types| types.buffer(id)).is_some() {
+        if self.frame_address(id) {
             return None;
         }
         Some((into, v))
@@ -133,9 +134,7 @@ impl Printer<'_> {
         match self.function.value(id).op {
             Op::Ext { signed: false, v } => {
                 let from = self.bits(v);
-                ((is_standard(from) || from == 1)
-                    && self.types.and_then(|types| types.buffer(id)).is_none())
-                .then_some(v)
+                ((is_standard(from) || from == 1) && !self.frame_address(id)).then_some(v)
             }
             Op::Insert { .. } => self.zero_insert(id).map(|(_, v)| v),
             Op::Extract { lo: 0, .. } => self.cut_of_extension(id),
@@ -154,7 +153,7 @@ impl Printer<'_> {
         let Op::Extract { lo: 0, v } = self.function.value(id).op else {
             return None;
         };
-        if self.tree.var(v).is_some() || self.types.and_then(|types| types.buffer(v)).is_some() {
+        if self.tree.var(v).is_some() || self.frame_address(v) {
             return None;
         }
         let Op::Ext { v: x, .. } = self.function.value(v).op else {
@@ -263,7 +262,7 @@ impl Printer<'_> {
         if !in_place || self.bits(id) < m {
             return false;
         }
-        if self.types.and_then(|types| types.buffer(id)).is_some() {
+        if self.frame_address(id) {
             return false;
         }
         let tree = self.tree;

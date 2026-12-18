@@ -404,8 +404,23 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     assert_eq!(v86.profile.id, 60);
     assert!(unknown_at(&v86, "x12", call_pc));
     let unverified = pipeline::run_with(&saved_x12, &current, &NoCallees);
+    let previous = pipeline::run_with(
+        &saved_x12,
+        &pipeline::Context::for_profile(profile::before_code_addresses()),
+        &NoCallees,
+    );
     assert_eq!(
-        profile::without_arm32_tail_entries(unverified.profile),
+        unverified.profile,
+        profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
+            profile::with_expressions(previous.profile)
+        )))
+    );
+    assert_eq!(
+        unverified.decompilation.text(),
+        previous.decompilation.text()
+    );
+    assert_eq!(
+        profile::without_arm32_tail_entries(previous.profile),
         // A Mach-O graph: the Objective-C message, constant-literal,
         // library-types, readable-text, inferred-types, readable-structure
         // readable-declarations, named-types, exact-casts, struct-types and
@@ -469,4 +484,46 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         pipeline::run_with(&wrong_format, &context, &Imports).profile,
         profile::native()
     );
+}
+
+#[test]
+fn a_stored_graph_selects_the_stack_check_profile_the_image_names_select() {
+    use crate::analysis::AnalysisProfile;
+    use crate::decompile::calls::{CalleeSource, NoCallees};
+    use crate::decompile::{callees, pipeline, profile};
+
+    for (bytes, verified) in [
+        (fixture_bytes(LIBSYSTEM, IMPORT, false, AUTH_BIND), true),
+        (
+            fixture_bytes("/usr/lib/libOther.dylib", IMPORT, false, AUTH_BIND),
+            false,
+        ),
+        (fixture_bytes(LIBSYSTEM, IMPORT, true, AUTH_BIND), false),
+    ] {
+        let root = crate::strings::fixtures::Scratch::new("stack-check-profile");
+        let binary_id = crate::strings::import_fixture(&root.0, &bytes);
+        let snapshot = crate::store::open_snapshot(&root.0, &binary_id).unwrap();
+        let image = crate::image::Image::open(&snapshot).unwrap();
+        let graph = crate::analysis::analyze_function_with_profile(
+            &image,
+            ENTRY,
+            crate::callee_effects::SUMMARY_LIMITS,
+            AnalysisProfile::Current,
+            None,
+        )
+        .unwrap();
+        assert!(profile::has_darwin_stack_check_candidates(&graph));
+        // The selection-only source, before the process has the names.
+        let selected = pipeline::current_profile_for_pinned_graph(&root.0, &binary_id, &graph);
+        let selection = callees::for_profile(&root.0, &binary_id);
+        assert_eq!(selection.darwin_stack_check_slot(SLOT), verified);
+        let names = callees::for_binary(&root.0, &binary_id, None);
+        assert_eq!(names.darwin_stack_check_slot(SLOT), verified);
+        assert_eq!(
+            selected,
+            profile::for_graph_with_callees(profile::current(), &graph, names.as_ref())
+        );
+        let without = profile::for_graph_with_callees(profile::current(), &graph, &NoCallees);
+        assert_eq!(selected != without, verified);
+    }
 }

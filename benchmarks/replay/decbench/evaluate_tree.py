@@ -9,16 +9,33 @@ slice instead of one project at a time. Each slice goes through the same calls:
 * source CFGs come from ``load_source_cfgs`` and are resolved per binary with
   ``best_source_by_name`` / ``resolved_source_for_binary`` (no DWARF owner map,
   exactly as ``evaluate_project`` does for precomputed source CFGs);
+* the backend's variables and line maps are put back on the artifact from its
+  sidecar (``zword_backend.variables_path``) and go through DecBench's own
+  ``sanitize_native_provenance``, as ``scripts/reeval_typematch.py`` does;
 * ``evaluate_decompilation`` computes GED, type_match and byte_match.
+
+``--evidence`` says what of the sidecar the evaluation sees: ``none`` (the C
+alone, as an external submission), ``variables`` (the default) or ``lines``, an
+experiment whose gain does not pass its control (README, "Line maps").
+``--control`` spoils the evidence first (``evidence_controls.py``).
+type_match's instruction evidence also needs the preprocessed sources, which the
+published dataset does not ship: ``--sources`` names the folder
+``recover_sources.py`` wrote. ``.i`` files of the tree itself are used if there
+are any.
 
 Every function of an artifact is evaluated together (sibling prototypes for the
 byte_match fixup, the binary-wide stack-offset calibration for type_match and
 the whole-file Joern parse for GED all see the full artifact, as in the
 published overlays); ``--functions-from`` only limits which rows are written.
 
-Output: one JSON file mapping ``opt::project::binary::function`` to per-decompiler
-values, perfect flags, edit distances, type-match evidence, the compile flag and
-selected metric metadata used for diagnosis.
+The scores are only comparable with the published ones under the same rules:
+``rules.py`` names the DecBench and rust-joern revisions for that, and the run
+stops under any other unless ``--other-rules`` says why.
+
+Output: one JSON file with the rules used, the evidence, any control and the
+rows, which map ``opt::project::binary::function`` to per-decompiler values,
+perfect flags, edit distances, type-match evidence, the compile flag and selected
+metric metadata used for diagnosis.
 """
 
 from __future__ import annotations
@@ -29,14 +46,18 @@ import json
 import math
 import multiprocessing
 import time
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 KEEP_META = {
     "byte_match": ("compilable", "fixup_iterations", "fixup_injected", "error", "exact_match",
                    "changed_lines", "original_size", "recompiled_size"),
-    "type_match": ("variable_match_evidence", "fp", "fn", "tp", "matched", "gt_vars", "dec_vars",
-                   "details", "error"),
+    "type_match": ("variable_match_evidence", "fp", "fn", "tp", "matched", "gt_vars", "decomp_vars",
+                   "matched_by_arg", "matched_by_offset", "matched_by_name", "match_stage_counts",
+                   "source_address_variables", "decompiler_address_variables",
+                   "unobservable_source_count", "source_evidence_error", "calibration_shift",
+                   "error"),
     "ged": ("method", "source_nodes", "decompiled_nodes"),
 }
 
@@ -58,10 +79,23 @@ def _jsonable(v):
     return str(v)[:400]
 
 
+def preprocessed_sources(tree: str, opt: str, project: str, sources: str | None) -> list[Path]:
+    """The preprocessed units of one (opt, project): the tree's, else the recovered ones."""
+    from decbench.utils.langs import preprocessed_by_stem
+    from decbench.utils.results_tree import compiled_dir
+
+    units = preprocessed_by_stem(compiled_dir(Path(tree), opt, project))
+    if not units and sources:
+        units = preprocessed_by_stem(Path(sources) / opt / project)
+    return list(units.values())
+
+
 def eval_slice(tree: str, opt: str, project: str, stem: str, dec: str, c_path: str, binary: str,
-               metrics: list[str] | None, keep: list[str] | None) -> dict:
+               metrics: list[str] | None, keep: list[str] | None, evidence: str = "variables",
+               sources: str | None = None, control: str | None = None) -> dict:
     import decbench.decompilers  # noqa: F401
     import decbench.metrics  # noqa: F401
+    from decbench.decompilers.provenance import sanitize_native_provenance
     from decbench.metrics.registry import MetricRegistry
     from decbench.pipeline.evaluate import evaluate_decompilation
     from decbench.pipeline.materialized import load_decompilation
@@ -70,17 +104,27 @@ def eval_slice(tree: str, opt: str, project: str, stem: str, dec: str, c_path: s
     by_binary, best = _project_cfgs(tree, opt, project)
     source_cfgs = resolved_source_for_binary(stem, by_binary, best, function_owners=None)
     dr = load_decompilation(Path(c_path), dec, Path(binary))
-    # A backend's VariableInfo, kept in a sidecar because the stored artifact
-    # format has no place for it (DecBench's in-process pipeline evaluates the
-    # backend's result in memory, variables included).
+    # A backend's variables and line maps, kept in a sidecar because the stored
+    # artifact format has no place for them (DecBench's in-process pipeline
+    # evaluates the backend's result in memory, both included).
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import zword_backend
+    if evidence != "none":
+        import zword_backend
 
-    zword_backend.attach_variables(dr, Path(c_path))
+        zword_backend.attach_variables(dr, Path(c_path), line_maps=evidence == "lines")
+    if control:
+        import evidence_controls
+
+        evidence_controls.control(control)(dr)
+    units = None
+    provenance = {}
+    if evidence == "lines":
+        provenance = sanitize_native_provenance(dr, Path(binary))
+        units = preprocessed_sources(tree, opt, project, sources) or None
     t0 = time.time()
-    results = evaluate_decompilation(dr, source_cfgs or None, metrics, False, None)
+    results = evaluate_decompilation(dr, source_cfgs or None, metrics, False, units)
     keepset = set(keep) if keep is not None else None
     rows: dict[str, dict] = {}
     errors: dict[str, list[str]] = {}
@@ -117,6 +161,7 @@ def eval_slice(tree: str, opt: str, project: str, stem: str, dec: str, c_path: s
         "dec": dec,
         "rows": rows,
         "errors": errors,
+        "provenance": provenance,
         "n_functions": len(present),
         "seconds": round(time.time() - t0, 2),
     }
@@ -133,11 +178,30 @@ def main() -> int:
                     help="dataset config manifest.json: evaluate only its binaries (all rows)")
     ap.add_argument("--exclude-slices-from", type=Path, action="append", default=None,
                     help="dataset config manifest.json: skip its binaries (already evaluated)")
+    ap.add_argument("--published", type=Path, action="append", default=None,
+                    help="published function_results.json: skip a metric on binaries where it "
+                         "holds no decompiler's value (byte_match on ARM), as score.py drops it")
+    ap.add_argument("--evidence", choices=("none", "variables", "lines"), default="variables",
+                    help="what of the backend's sidecar type_match sees: nothing (C only), the "
+                         "variables, or the variables with their line maps (experimental)")
+    ap.add_argument("--control", default=None,
+                    help="spoil the evidence first, e.g. permute, shift2, permstack, jitter or "
+                         "records+permstack (evidence_controls.py)")
+    ap.add_argument("--sources", type=Path, default=None,
+                    help="preprocessed units from recover_sources.py, for a tree without .i files")
+    ap.add_argument("--other-rules", metavar="REASON", default=None,
+                    help="run under other scoring revisions than rules.py names, and say why")
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
+    import rules as scoring_rules
+
+    used = scoring_rules.current()
+    scoring_rules.refuse(scoring_rules.differences(used), args.other_rules)
+
     from decbench.evalkit.resolve import discover_binary
+    from decbench.metrics.registry import MetricRegistry
 
     keep_by_key: dict[str, list[str]] = {}
     if args.functions_from:
@@ -154,6 +218,22 @@ def main() -> int:
             for b in json.loads(path.read_text())["binaries"]:
                 keys.add(f"{b['opt']}::{b['project']}::{b['binary']}")
         return keys
+
+    measured: dict[str, set[str]] | None = None
+    if args.published:
+        measured = defaultdict(set)
+        for path in args.published:
+            for group in json.loads(path.read_text())["groups"]:
+                into = measured[f"{group['opt_level']}::{group['project']}::{group['binary']}"]
+                for function in group["functions"]:
+                    for values in function["values"].values():
+                        into.update(values)
+
+    def _metrics(key: str) -> list[str] | None:
+        if measured is None or key not in measured:
+            return args.metric
+        wanted = args.metric or MetricRegistry.list_registered()
+        return [metric for metric in wanted if metric in measured[key]]
 
     only_slices = _slice_keys(args.slices_from)
     skip_slices = _slice_keys(args.exclude_slices_from) or set()
@@ -187,7 +267,10 @@ def main() -> int:
     done = 0
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
         futs = {
-            pool.submit(eval_slice, str(args.tree), o, p, s, d, c, b, args.metric, k): (o, p, s, d)
+            pool.submit(eval_slice, str(args.tree), o, p, s, d, c, b,
+                        _metrics(f"{o}::{p}::{s}"), k, args.evidence,
+                        str(args.sources) if args.sources else None,
+                        args.control): (o, p, s, d)
             for (o, p, s, d, c, b, k, _sz) in tasks
         }
         for fut in as_completed(futs):
@@ -206,7 +289,15 @@ def main() -> int:
             if done % 20 == 0 or done == len(tasks):
                 print(f"[{done}/{len(tasks)}] last {o}/{p}/{s}/{d} {r['n_functions']} fns "
                       f"{r['seconds']}s", flush=True)
-    args.out.write_text(json.dumps({"rows": out, "slice_errors": slice_errors}, sort_keys=True))
+    if args.other_rules:
+        used["other_rules"] = args.other_rules
+    args.out.write_text(
+        json.dumps(
+            {"rules": used, "evidence": args.evidence, "control": args.control, "rows": out,
+             "slice_errors": slice_errors},
+            sort_keys=True,
+        )
+    )
     print(f"wrote {len(out)} function rows to {args.out}", flush=True)
     return 0
 

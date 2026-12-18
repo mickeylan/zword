@@ -27,6 +27,7 @@ impl Plt {
         match address {
             STRLEN => Some("strlen"),
             PRINTF => Some("printf"),
+            0x9020 => Some("var_4"),
             _ => None,
         }
     }
@@ -175,6 +176,272 @@ fn function(parts: &[&[Insn<'static>]]) -> Vec<Insn<'static>> {
         }
     }
     out
+}
+
+/// Frame names alone on top of the replay dispatcher.
+fn frame_texts(parts: &[&[Insn<'static>]]) -> (String, String) {
+    let graph = block(&function(parts));
+    let before = run_with(&graph, profile::before_frame_types());
+    let after = run_with(&graph, profile::before_spill_pointers());
+    assert_eq!(after.profile.id ^ before.profile.id, 1 << 80);
+    assert_eq!(before.decompilation.status, after.decompilation.status);
+    let current = run_with(&graph, profile::before_slot_types());
+    assert_eq!(current.decompilation.text(), after.decompilation.text());
+    assert_eq!(current.decompilation.status, after.decompilation.status);
+    (before.decompilation.text(), after.decompilation.text())
+}
+
+/// The pointer layer works with either spelling of the same frame.
+fn pointer_texts(parts: &[&[Insn<'static>]]) -> (String, String) {
+    let graph = block(&function(parts));
+    let replay = run_with(&graph, profile::before_frame_types());
+    let before = run_with(&graph, profile::before_spill_pointers());
+    // Later profiles keep the text of the single-spill fixtures.
+    let after = run_with(&graph, profile::before_unwind_owners());
+    let current = run_with(
+        &graph,
+        profile::with_named_objects(profile::with_call_pointers(profile::before_slot_types())),
+    );
+    let owners = run_with(&graph, profile::before_frame_cursors());
+    assert_eq!(owners.profile.id ^ after.profile.id, 1 << 110);
+    assert_eq!(owners.decompilation.text(), after.decompilation.text());
+    assert_eq!(owners.decompilation.status, after.decompilation.status);
+    // Bits 111 and 112 print the same pointers with their own accesses
+    // (`slot_types_tests`).
+    let previous = run_with(&graph, profile::before_slot_types());
+    assert_eq!(
+        previous.profile.id ^ owners.profile.id,
+        (3 << 120) | profile::X64_LOCAL_TYPE_OFFSETS & !(3 << 111)
+    );
+    assert_eq!(previous.decompilation.text(), after.decompilation.text());
+    assert_eq!(previous.decompilation.status, after.decompilation.status);
+    assert_eq!(
+        current.profile.id ^ previous.profile.id,
+        (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+    );
+    assert_eq!(current.decompilation.text(), after.decompilation.text());
+    assert_eq!(current.decompilation.status, after.decompilation.status);
+    let pointers = run_with(
+        &graph,
+        profile::with_spill_pointers(profile::before_frame_types()),
+    );
+    // The profile below bit 110 also has bits 90 to 92 and the tail jump
+    // bits 100 to 102, which change nothing here.
+    assert_eq!(
+        after.profile.id ^ before.profile.id,
+        (1 << 81) | (7 << 90) | (7 << 100)
+    );
+    assert_eq!(pointers.profile.id ^ replay.profile.id, 1 << 81);
+    assert!(!pointers.profile.has_frame_types());
+    assert_eq!(
+        header(&before.decompilation.text()),
+        header(&replay.decompilation.text())
+    );
+    assert_eq!(
+        header(&pointers.decompilation.text()),
+        header(&after.decompilation.text())
+    );
+    for result in [&before, &after, &pointers] {
+        assert_eq!(result.decompilation.status, replay.decompilation.status);
+    }
+    (before.decompilation.text(), after.decompilation.text())
+}
+
+fn spill_address_texts(body: &[Insn<'static>]) -> (String, String) {
+    pointer_texts(&[&PROLOGUE, &[SPILL_RDI], body, &EPILOGUE])
+}
+
+#[test]
+fn spill_field_addresses_prove_a_pointer_but_do_not_type_the_object() {
+    let (previous, text) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]), // rax = [rbp-8]
+        Insn::Bytes(&[0xc6, 0x40, 8, 1]),       // byte [rax+8] = 1
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x8b, 0x40, 4]), // eax = [rax+4]
+    ]);
+    assert!(header(&previous).contains("uint64_t rdi"), "{previous}");
+    assert!(header(&text).contains("void *rdi"), "{text}");
+    assert_eq!(text.matches("(uint64_t)rdi").count(), 2, "{text}");
+    assert!(!text.contains("*(void"), "{text}");
+}
+
+#[test]
+fn a_spill_offset_must_prove_the_base_and_end_in_an_access() {
+    for second in [
+        Insn::Bytes(&[0x48, 0x83, 0xc0, 8]), // add rax,8, returned as an integer
+        Insn::Bytes(&[0x8b, 0x80, 0, 0x40, 0, 0]), // [rax+0x4000] may index a global
+        Insn::Bytes(&[0x8b, 0x04, 0x30]),    // [rax+rsi], either operand may be the pointer
+        Insn::Bytes(&[0x48, 0x83, 0xe0, 7]), // integer use alongside a dereference
+    ] {
+        let (previous, text) = spill_address_texts(&[
+            Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+            Insn::Bytes(&[0xc6, 0x40, 8, 1]),
+            Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+            second,
+        ]);
+        assert_eq!(previous, text);
+    }
+}
+
+#[test]
+fn an_opaque_spill_keeps_explicit_memory_access_widths() {
+    let (_, text) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0xc6, 0x40, 8, 1]),
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x8b, 0x00]), // mov eax, [rax]
+    ]);
+    assert!(header(&text).contains("void *rdi"), "{text}");
+    assert!(text.contains("*(uint32_t*)"), "{text}");
+    assert!(!text.contains("*rdi;"), "{text}");
+}
+
+#[test]
+fn a_spill_forwarded_to_an_unknown_call_has_an_unresolved_use() {
+    let (before, after) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0xc6, 0x40, 8, 1]),
+        Insn::Bytes(&[0x48, 0x8b, 0x7d, 0xf8]), // reload into rdi
+        Insn::Call(0x9100),
+    ]);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_scaled_extended_index_and_memory_access_must_agree() {
+    let (previous, text) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x48, 0x63, 0xf6]), // movsxd rsi, esi
+        Insn::Bytes(&[0x8b, 0x04, 0xb0]), // mov eax,[rax+rsi*4]
+    ]);
+    assert!(header(&previous).contains("uint64_t rdi"), "{previous}");
+    assert!(header(&text).contains("uint32_t *rdi"), "{text}");
+    assert!(text.contains("(uint64_t)rdi"), "{text}");
+    let (previous, mismatch) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x48, 0x63, 0xf6]),
+        Insn::Bytes(&[0x8b, 0x04, 0xf0]), // 4-byte load, 8-byte stride
+    ]);
+    assert_eq!(previous, mismatch);
+}
+
+#[test]
+fn a_byte_index_needs_a_narrow_integer_operand() {
+    let (_, byte) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x89, 0xf6]),             // zero-extend esi
+        Insn::Bytes(&[0x0f, 0xb6, 0x04, 0x30]), // movzx eax,byte [rax+rsi]
+    ]);
+    assert!(header(&byte).contains("uint8_t *rdi"), "{byte}");
+    let (previous, ambiguous) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x0f, 0xb6, 0x04, 0x30]),
+    ]);
+    assert_eq!(previous, ambiguous);
+    let (previous, low_address) = spill_address_texts(&[
+        Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+        Insn::Bytes(&[0x89, 0xf6]),
+        Insn::Bytes(&[0xc6, 0x06, 1]), // mov byte [rsi], 1
+        Insn::Bytes(&[0x0f, 0xb6, 0x04, 0x30]),
+    ]);
+    assert_eq!(previous, low_address);
+}
+
+#[test]
+fn frame_displacements_follow_an_established_rbp() {
+    let slot = [
+        Insn::Bytes(&[0x89, 0x7d, 0xfc]), // mov [rbp-4], edi
+        Insn::Bytes(&[0x8b, 0x45, 0xfc]), // mov eax, [rbp-4]
+    ];
+    let (before, after) = frame_texts(&[&PROLOGUE, &slot, &EPILOGUE]);
+    has(&before, "uint32_t local_c;");
+    has(&after, "uint32_t var_4;");
+    assert_eq!(before.replace("local_c", "var_4"), after);
+    let alt = [
+        Insn::Bytes(&[0xf3, 0x0f, 0x1e, 0xfa]), // endbr64
+        Insn::Bytes(&[0x55]),
+        Insn::Bytes(&[0x48, 0x8b, 0xec]), // alternative mov rbp, rsp
+    ];
+    let (_, alternate) = frame_texts(&[&alt, &slot, &EPILOGUE]);
+    has(&alternate, "uint32_t var_4;");
+
+    let (original, collision) = frame_texts(&[&PROLOGUE, &slot, &[Insn::Call(0x9020)], &EPILOGUE]);
+    assert!(original.contains("var_4("), "{original}");
+    has(&original, "uint32_t local_c;");
+    assert_eq!(original, collision);
+}
+
+#[test]
+fn a_saved_rbp_alone_does_not_change_the_frame_base() {
+    let (before, after) = frame_texts(&[&[
+        Insn::Bytes(&[0x55]),
+        Insn::Bytes(&[0x89, 0x7c, 0x24, 0xfc]), // mov [rsp-4], edi
+        Insn::Bytes(&[0x8b, 0x44, 0x24, 0xfc]), // mov eax, [rsp-4]
+        Insn::Bytes(&[0x5d]),
+        Insn::Bytes(&[0xc3]),
+    ]]);
+    has(&before, "uint32_t local_c;");
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_spilled_argument_takes_the_width_dereferenced_after_reload() {
+    let (before, after) = pointer_texts(&[
+        &PROLOGUE,
+        &[SPILL_RDI, Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8])], // rax = [rbp-8]
+        &[Insn::Bytes(&[0x0f, 0xb6, 0x00])],                  // movzx eax, byte [rax]
+        &EPILOGUE,
+    ]);
+    assert!(header(&before).contains("uint64_t rdi"), "{before}");
+    assert!(header(&after).contains("uint8_t *rdi"), "{after}");
+    assert!(after.contains("*rdi;"), "{after}");
+
+    let (_, store) = pointer_texts(&[
+        &PROLOGUE,
+        &[SPILL_RDI, Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8])],
+        &[
+            Insn::Bytes(&[0xc7, 0x00, 1, 0, 0, 0]), // mov dword [rax], 1
+            Insn::Bytes(&[0x31, 0xc0]),             // xor eax, eax
+        ],
+        &EPILOGUE,
+    ]);
+    assert!(header(&store).contains("uint32_t *rdi"), "{store}");
+    has(&store, "*rdi = 1;");
+}
+
+#[test]
+fn conflicting_spill_uses_do_not_type_the_argument() {
+    for second in [
+        Insn::Bytes(&[0x8b, 0x00]),             // dword load after a byte store
+        Insn::Bytes(&[0x48, 0x83, 0xe0, 0x07]), // integer mask
+    ] {
+        let (before, after) = pointer_texts(&[
+            &PROLOGUE,
+            &[
+                SPILL_RDI,
+                Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+                Insn::Bytes(&[0xc6, 0x00, 1]), // mov byte [rax], 1
+                Insn::Bytes(&[0x48, 0x8b, 0x45, 0xf8]),
+                second,
+            ],
+            &EPILOGUE,
+        ]);
+        assert!(header(&after).contains("uint64_t rdi"), "{after}");
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
+fn a_null_test_needs_a_real_access_to_supply_a_pointee() {
+    let test = [
+        SPILL_RDI,
+        Insn::Bytes(&[0x48, 0x83, 0x7d, 0xf8, 0]), // cmp qword [rbp-8], 0
+        Insn::Bytes(&[0x0f, 0x94, 0xc0]),          // sete al
+        Insn::Bytes(&[0x0f, 0xb6, 0xc0]),          // movzx eax, al
+    ];
+    let (before, after) = pointer_texts(&[&PROLOGUE, &test, &EPILOGUE]);
+    assert!(header(&after).contains("uint64_t rdi"), "{after}");
+    assert_eq!(before, after);
 }
 
 /// Bit 48, over called starts (bit 47) and explicit operands (bit 46),

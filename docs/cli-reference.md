@@ -154,6 +154,8 @@ For a clear ARMv7 Mach-O, an `armv7_macho_entry` record identifies the observed 
 
 For PE32 and PE32+ images, `pe-imports`, `pe-delay-imports`, and `pe-exports` page their respective tables with original file offsets. An export that is not a forwarder also gives its virtual address, `target_address`. For an ARM64X, ARM64EC or x86 CHPE hybrid image, `inspect` adds a `pe_hybrid` section: the code map with each range's architecture (ARM64, ARM64EC, x64, x86) and file offset, the entry-point ranges, redirections, auxiliary IATs, the extra x64 runtime functions and the x64 view that the ARM64X dynamic relocations describe, with `partial_reasons` for rows that do not check. Sweeps of ARM64X images from profile v121, `analyze`, `decompile` and `instructions-at` decode each range with its own instruction set and label candidates with `code_architecture`. Delay imports include both the encoded lookup and address table values. Exports include aliases and forwarder strings. The managed `cil-control-flow` command pages transfers and target validation for one method. For Mach-O filesets, `inspect` lists embedded images. Use `fileset-image` and `fileset-bytes` for original segment mappings and bytes. Use `fileset-select` to create a member-specific binary ID for the native analysis and sweep commands.
 
+For 16-bit NE images (Windows 3.x and OS/2 1.x), `inspect` reports the NE layout and the segment table. The module goes through the native pipeline with architecture `x86_16`: the entry point and segment offsets linearize to `(segment << 16) | offset` addresses, which `decompile` and the sweep commands accept. Far calls and jumps whose far pointer a relocation record patches go to the internal target, or name the import like a PE import (`KERNEL_ordinal_91`) with an `NE import` provenance comment. `xrefs` lists relocation-patched internal far pointers as data references. LE and LX stay unsupported. The [16-bit NE notes](ne-16bit.md) describe the addressing, the lifting rules and what stays unsupported.
+
 Use `apfs-directory` to page catalog entries from the selected live APFS checkpoint. Pass a regular file's inode to `apfs-file-extents` to page verified catalog mappings or to `materialize-apfs-file` to stream its data fork to a content-addressed child. Extraction supports empty files and ordinary fragmented files up to 64 MiB. Encrypted, compressed, sparse, and shared forks have explicit unsupported states.
 
 ## Apple platform commands
@@ -165,6 +167,8 @@ zword dyld-cache <cache> <action> ...
 zword firmware <operation> <input> ...
 zword firmware inspect <flash.bin> --arch cortex-m --base <address>
 zword firmware select <flash.bin> --arch cortex-m --base <address> [--store DIR]
+zword firmware select <image.bin> --arch m68k|m68020 --base <address> [--entry <address>]... [--vectors] [--abi none|gcc] [--store DIR]
+zword firmware select <megadrive.bin> [--abi none|gcc] [--store DIR]
 zword apple <path> <operation> [--member NAME] [--aea-key KEY] [--aea-private-key PEM] ...
 ```
 
@@ -188,6 +192,15 @@ flash segment decodes as Thumb, without a sweep spreading the mode from reset.
 Flash after the first two words can contain code, data, and more vectors; no
 other handlers or RAM regions are inferred. `--arch arm` retains its existing
 raw ARM instruction interpretation.
+
+For a raw Motorola 68000-family image, pass `--arch m68k` (or `m68020`) with the
+address of the file's first byte, and name its code with `--entry` or, when the
+image starts with the exception vector table, `--vectors`. A Sega Mega Drive or
+Genesis ROM is recognized by the `SEGA` text at offset 0x100 and needs no
+options. `--abi gcc` reads calls and returns under GCC's convention (stack
+arguments, result in D0, D2-D7 and A2-A6 preserved); the default, `none`,
+assumes nothing and names every value a function leaves outside D0. See
+[Motorola 68000 family](m68k.md) for what is supported.
 
 `kernel` reads an IM4P, raw or fileset kernelcache and answers about its kexts, system calls, Mach traps, MIG routines, IOKit classes and vtables, fixed-up pointers and callers across kexts; names derived from tables and vtables are labelled inferred with their source. `kernel-sweep` runs resumable per-kext sweeps. `dyld-cache` reads a split dyld shared cache (subcaches and `.symbols`, slide info v1-v5, cross-image stubs, ObjC tables) and `select` returns a cache-aware image view. `firmware` handles iBoot, SecureROM, SEP, DeviceTree, trust caches and IM4M, with an inferred load base and its evidence; `decrypt` needs a user-supplied IV and key. `apple` reads IPSW and OTA components, APFS OS volumes (sealed, snapshots, firmlinks, compressed, sparse and cloned files), pbzx, xz, Apple Archive and AEA containers and RTKit firmware; AEA profile 1 is decrypted only with `--aea-key` or `--aea-private-key`. Run `zword <command> --help` for each command's operations and options. The MCP tools are `kernelcache`, `kernelcache_select_kext`, `dyld_cache`, `apple_firmware` and `apple_platform`.
 
@@ -293,7 +306,7 @@ For Windows x86-64, use `python` and the Rust target that built the executables 
 
 ## MCP headless mode
 
-`zword-mcp setup` adds a stdio entry for this server to the Claude Code, Claude Desktop, Cursor, Pi and OpenCode configurations it finds, creating a store and an import root; `--print` is a dry run, and an existing entry is replaced only with `--force`. See the [one-step setup](quickstart-agents.md#one-step-setup).
+`zword-mcp setup` adds a stdio entry for this server to the Claude Code, Claude Desktop, Cursor, Pi, OpenCode and Antigravity configurations it finds, creating a store and an import root; `--print` is a dry run, and an existing entry is replaced only with `--force`. See the [one-step setup](quickstart-agents.md#one-step-setup).
 
 Writable stdio servers publish a local session for same-user clients unless started with `--enable-debugger` or `--patch-output-dir`. The engine package includes the CLI and MCP server. A compatible desktop client is optional and must be installed separately. Use `--no-local-session` or set `ZWORD_MCP_NO_LOCAL_SESSION=1` to disable discovery and attachment. A desktop client can identify itself when it initializes its own stdio connection. Use `--session-role gui` or `--session-role agent` to override stdio role detection. A GUI that shows the binary-wide views `overview`, `search` and `bookmarks` declares them in its initialize capabilities as `experimental["zword/session"].views`; `show_in_gui` answers `unsupported` instead of sending such a view to a GUI that did not. See [the local session tools](agent-workflow.md#attaching-to-a-local-session).
 

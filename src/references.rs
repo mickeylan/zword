@@ -429,7 +429,7 @@ impl DataDetector {
             | InstructionSet::Sparc(_)
             | InstructionSet::Avr
             | InstructionSet::Xtensa => None,
-            InstructionSet::Mips(_) => None,
+            InstructionSet::Mips(_) | InstructionSet::M68k(_) => None,
             InstructionSet::Aarch64 => arm_data::find(block, index),
             InstructionSet::Riscv(xlen) => riscv_data::find(block, index, xlen),
         }?;

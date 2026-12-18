@@ -17,6 +17,19 @@
 //! the memory of a server (its heap, stacks and executable pages), so an
 //! idle pool of N workers held N copies of it.
 //!
+//! A binary's indexes are built by the first call that needs them, in the
+//! worker it runs in; a worker that finds them stored loads them. So that
+//! concurrent calls for a binary do not build the same indexes in several
+//! workers, a call that may build them (`Call::prepares`) waits for the
+//! slot of such a call already running for the same binary, until the pool
+//! has seen that tool answered for that binary: the call then finds the
+//! indexes cached in that worker or stored. A held call starts no worker.
+//! The hold lasts only while the other call runs on a usable worker: when
+//! that call ends, fails or its worker dies, the next held call runs and
+//! does the work itself. Identical read-only calls in flight
+//! (`Call::coalesce`: the same tool and arguments) share one run and its
+//! reply; when that run ends without a reply, the next of them runs.
+//!
 //! Ownership of a slot: from the grant until the call's pending entry is
 //! in the worker's table, a guard in `call` releases the slot if the caller
 //! goes away; after that, the worker's monitor releases it, on the reply
@@ -40,7 +53,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use super::os_limits::{Containment, Limits};
 #[cfg(target_os = "macos")]
@@ -156,6 +169,15 @@ pub struct Call {
     pub subject: Option<(String, Option<Map<String, Value>>)>,
     pub class: Class,
     pub route: Route,
+    /// The call may build its binary's indexes (function, reference and
+    /// string indexes) when the store has none. Until the pool has seen
+    /// the tool answered for that binary, the call waits for the slot of
+    /// another such call running for the binary instead of building the
+    /// same indexes in a worker of its own.
+    pub prepares: bool,
+    /// A read-only call whose reply depends only on its tool and
+    /// arguments: identical calls in flight share one run and its reply.
+    pub coalesce: bool,
 }
 
 pub enum Outcome {
@@ -298,6 +320,84 @@ fn reply_binary_id(result: &Value) -> Option<String> {
     id.bytes()
         .all(|byte| byte.is_ascii_hexdigit())
         .then(|| id.to_ascii_lowercase())
+}
+
+/// A call that may build its binary's indexes (`Call::prepares`).
+#[derive(Clone, Debug)]
+struct Cold {
+    /// The binary's affinity key.
+    binary: String,
+    /// The tool and the container member (`image`) it answers for.
+    subject: String,
+    /// `binary` and `subject`: answered once, such calls no longer wait.
+    known: String,
+}
+
+impl Cold {
+    fn new(binary: &str, tool: &str, arguments: Option<&Map<String, Value>>) -> Self {
+        let image = arguments
+            .and_then(|arguments| arguments.get("image"))
+            .map(Value::to_string)
+            .unwrap_or_default();
+        let subject = format!("{tool}\0{image}");
+        Self {
+            binary: binary.to_owned(),
+            known: format!("{binary}\0{subject}"),
+            subject,
+        }
+    }
+
+    /// What a settled reply teaches: this call is answered for its binary,
+    /// and for the binary ID the reply names when the call named a path.
+    fn learned(&self, result: &Value) -> Vec<String> {
+        let mut known = vec![self.known.clone()];
+        if self.binary.starts_with("path:")
+            && let Some(id) = reply_binary_id(result)
+        {
+            known.push(format!("{id}\0{}", self.subject));
+        }
+        known
+    }
+}
+
+/// Whether a reply answers its call: not an error, and not a `preparing`
+/// or `busy` status, which a repeat of the call continues. A call answered
+/// this way has its binary's indexes stored or cached.
+fn settled(result: &Value) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        #[serde(default)]
+        status: Option<Value>,
+    }
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let status = match result.get("structuredContent") {
+        Some(document) => document.get("status").cloned(),
+        None => result
+            .get("content")
+            .and_then(|content| content.get(0))
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Head>(text).ok())
+            .and_then(|head| head.status),
+    };
+    !matches!(
+        status.as_ref().and_then(Value::as_str),
+        Some("preparing" | "busy")
+    )
+}
+
+/// The identity of a call for coalescing: its tool and exact arguments.
+fn flight_key(tool: &str, arguments: Option<&Map<String, Value>>) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(tool.as_bytes());
+    hasher.update([0]);
+    if let Some(arguments) = arguments {
+        hasher.update([1]);
+        hasher.update(serde_json::to_vec(arguments).ok()?);
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +622,9 @@ struct Pending {
     tool: String,
     input: Input,
     arguments: String,
+    /// The call may build its binary's indexes: its settled reply tells
+    /// the pool so.
+    cold: Option<Cold>,
 }
 
 #[derive(Clone, Debug)]
@@ -643,6 +746,9 @@ impl Worker {
 struct Busy {
     id: u64,
     client: String,
+    /// The binary whose indexes this call may be building for calls that
+    /// wait for it (`Sched::warming`).
+    warming: Option<String>,
 }
 
 #[derive(Default)]
@@ -686,6 +792,8 @@ struct Waiter {
     key: Option<String>,
     /// Only this slot will do.
     sticky: Option<usize>,
+    /// The call may build its binary's indexes.
+    cold: Option<Cold>,
     grant: oneshot::Sender<Arc<Worker>>,
 }
 
@@ -700,6 +808,63 @@ struct Sched {
     affinity: HashMap<String, usize>,
     /// The slot that holds a binary's background jobs.
     jobs: HashMap<String, usize>,
+    /// The slot running a call that may be building a binary's indexes,
+    /// by the binary's affinity key, while that call runs.
+    warming: HashMap<String, usize>,
+    /// Calls that may build indexes, by binary, tool and member, that a
+    /// worker answered: the indexes they need are stored.
+    answered: HashSet<String>,
+}
+
+impl Sched {
+    /// Whether a waiter waits for the slot that may be building its
+    /// binary's indexes: it may build them too, no call of its tool was
+    /// answered for the binary yet, and a call that may build them runs
+    /// for the binary on a usable worker now. Not otherwise: a hold never
+    /// outlives that call or its worker.
+    fn held(&self, waiter: &Waiter) -> bool {
+        let Some(cold) = &waiter.cold else {
+            return false;
+        };
+        if self.answered.contains(&cold.known) {
+            return false;
+        }
+        self.warming.get(&cold.binary).is_some_and(|&slot| {
+            let state = &self.slots[slot];
+            state
+                .busy
+                .as_ref()
+                .is_some_and(|busy| busy.warming.as_ref() == Some(&cold.binary))
+                && state.worker.as_ref().is_some_and(|worker| worker.usable())
+        })
+    }
+
+    /// The binary a granted call may build indexes for, recorded as warming
+    /// on `slot` while the call runs.
+    fn begin_warming(&mut self, cold: Option<&Cold>, slot: usize) -> Option<String> {
+        let cold = cold.filter(|cold| !self.answered.contains(&cold.known))?;
+        self.warming.insert(cold.binary.clone(), slot);
+        Some(cold.binary.clone())
+    }
+
+    /// The call `busy` on `slot` ended.
+    fn end_warming(&mut self, slot: usize, busy: &Busy) {
+        if let Some(binary) = &busy.warming
+            && self.warming.get(binary) == Some(&slot)
+        {
+            self.warming.remove(binary);
+        }
+    }
+
+    fn learn(&mut self, known: Vec<String>) {
+        for key in known {
+            if self.answered.len() >= MAX_AFFINITY && !self.answered.contains(&key) {
+                // Forgetting costs only a wait behind one call per binary.
+                self.answered.clear();
+            }
+            self.answered.insert(key);
+        }
+    }
 }
 
 fn bounded_insert(map: &mut HashMap<String, usize>, key: String, slot: usize) {
@@ -709,12 +874,57 @@ fn bounded_insert(map: &mut HashMap<String, usize>, key: String, slot: usize) {
     map.insert(key, slot);
 }
 
+/// One run of identical read-only calls in flight (`Call::coalesce`).
+struct Flight {
+    ticket: u64,
+    reply: watch::Receiver<Option<Arc<Value>>>,
+}
+
+/// The run's side of a flight: removes the flight when the run ends, and
+/// shares its reply. A run that ends without a reply (cancelled, failed or
+/// refused as busy) shares nothing: each waiting call then runs again,
+/// coalesced among themselves.
+struct Lead<'a> {
+    pool: &'a Pool,
+    key: String,
+    ticket: u64,
+    reply: watch::Sender<Option<Arc<Value>>>,
+}
+
+impl Lead<'_> {
+    fn finish(self, outcome: &Outcome) {
+        // Removed first: a call that arrives after the reply runs again,
+        // as a repeat of the call would.
+        self.remove();
+        if let Outcome::Reply(value) = outcome {
+            self.reply.send_replace(Some(Arc::new(value.clone())));
+        }
+    }
+
+    fn remove(&self) {
+        let mut flights = self.pool.flights();
+        if flights
+            .get(&self.key)
+            .is_some_and(|flight| flight.ticket == self.ticket)
+        {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 pub struct Pool {
     config: PoolConfig,
     sched: Mutex<Sched>,
     deaths: Mutex<Deaths>,
     timers: Arc<Timers>,
     next_id: AtomicU64,
+    flights: Mutex<HashMap<String, Flight>>,
     this: Weak<Pool>,
 }
 
@@ -739,7 +949,7 @@ impl Drop for Lease<'_> {
             }
         }
         if let Some((slot, generation)) = self.held.take() {
-            self.pool.finish(slot, generation, self.id);
+            self.pool.finish(slot, generation, self.id, Vec::new());
         }
     }
 }
@@ -756,6 +966,7 @@ impl Pool {
             deaths: Mutex::new(Deaths::default()),
             timers: Timers::start(),
             next_id: AtomicU64::new(1),
+            flights: Mutex::new(HashMap::new()),
             this: this.clone(),
         });
         #[cfg(target_os = "macos")]
@@ -790,6 +1001,12 @@ impl Pool {
 
     fn lock(&self) -> MutexGuard<'_, Sched> {
         self.sched
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn flights(&self) -> MutexGuard<'_, HashMap<String, Flight>> {
+        self.flights
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
@@ -1111,11 +1328,14 @@ impl Pool {
     fn provision(&self, sched: &mut Sched) {
         let starting = sched.slots.iter().filter(|slot| slot.spawning).count();
         let live = sched.slots.iter().filter(|slot| slot.live()).count();
-        // A sticky waiter whose slot is live waits for that slot alone.
+        // A sticky waiter whose slot is live waits for that slot alone, and
+        // a held waiter for the call that may be building its indexes.
         let unserved = sched
             .waiters
             .iter()
-            .filter(|waiter| !waiter.sticky.is_some_and(|slot| sched.slots[slot].live()))
+            .filter(|waiter| {
+                !waiter.sticky.is_some_and(|slot| sched.slots[slot].live()) && !sched.held(waiter)
+            })
             .count();
         let wanted = unserved
             .saturating_sub(starting)
@@ -1234,7 +1454,8 @@ impl Pool {
 
     /// Grant free slots to waiters: the waiter of the client with the fewest
     /// calls on workers first, then the oldest; each to the slot that last
-    /// served its binary when that slot is free.
+    /// served its binary when that slot is free. A held waiter waits until
+    /// the call that may be building its binary's indexes ends.
     fn grant(&self, sched: &mut Sched) {
         loop {
             sched.waiters.retain(|waiter| !waiter.grant.is_closed());
@@ -1250,6 +1471,9 @@ impl Pool {
             }
             let mut best: Option<((usize, u64), usize, usize)> = None;
             for (index, waiter) in sched.waiters.iter().enumerate() {
+                if sched.held(waiter) {
+                    continue;
+                }
                 // A sticky call waits for its slot only while that slot has
                 // a usable worker; a slot being replaced lost its jobs.
                 let sticky = waiter.sticky.filter(|&slot| {
@@ -1285,9 +1509,11 @@ impl Pool {
                 .worker
                 .clone()
                 .expect("free slot has a worker");
+            let warming = sched.begin_warming(waiter.cold.as_ref(), slot);
             sched.slots[slot].busy = Some(Busy {
                 id: waiter.id,
                 client: waiter.client.clone(),
+                warming,
             });
             *sched.active.entry(waiter.client.clone()).or_default() += 1;
             if let Some(key) = &waiter.key {
@@ -1300,9 +1526,12 @@ impl Pool {
         }
     }
 
-    /// The slot's analysis call `id` is over.
-    fn finish(&self, slot: usize, generation: u64, id: u64) {
+    /// The slot's analysis call `id` is over; `answered` names the calls
+    /// that may build indexes that its settled reply showed answered.
+    fn finish(&self, slot: usize, generation: u64, id: u64, answered: Vec<String>) {
         let mut sched = self.lock();
+        // Before the slot is free: a held call granted next sees it.
+        sched.learn(answered);
         if sched.slots[slot].generation == generation {
             release(&mut sched, slot, id);
             self.dispatch(&mut sched);
@@ -1329,6 +1558,8 @@ impl Pool {
         sched.slots[worker.slot].worker = None;
         if let Some(busy) = sched.slots[worker.slot].busy.take() {
             decrement(&mut sched.active, &busy.client);
+            // The calls held for it run now, one of them in its place.
+            sched.end_warming(worker.slot, &busy);
         }
         // Its background jobs ended with it.
         sched.jobs.retain(|_, slot| *slot != worker.slot);
@@ -1443,8 +1674,59 @@ impl Pool {
         ))
     }
 
-    /// Run one call on a worker.
+    /// Run one call on a worker, or share the run of an identical call in
+    /// flight (`Call::coalesce`).
     pub async fn call(&self, call: Call) -> Outcome {
+        let Some(key) = call
+            .coalesce
+            .then(|| flight_key(&call.tool, call.arguments.as_ref()))
+            .flatten()
+        else {
+            return self.run(call).await;
+        };
+        loop {
+            let joined = {
+                let mut flights = self.flights();
+                match flights.get(&key) {
+                    Some(flight) => Ok(flight.reply.clone()),
+                    None => {
+                        let ticket = self.next_id.fetch_add(1, Ordering::Relaxed);
+                        let (sender, reply) = watch::channel(None);
+                        flights.insert(key.clone(), Flight { ticket, reply });
+                        Err((ticket, sender))
+                    }
+                }
+            };
+            let mut reply = match joined {
+                Ok(reply) => reply,
+                Err((ticket, sender)) => {
+                    let lead = Lead {
+                        pool: self,
+                        key,
+                        ticket,
+                        reply: sender,
+                    };
+                    // Dropped with this future: a cancelled run ends the
+                    // flight, and the calls that wait for it run again.
+                    let outcome = self.run(call).await;
+                    lead.finish(&outcome);
+                    return outcome;
+                }
+            };
+            // `Err`: the run ended without a reply to share.
+            let waited = reply
+                .wait_for(Option::is_some)
+                .await
+                .map(|shared| shared.clone());
+            let shared = waited.unwrap_or_else(|_| reply.borrow().clone());
+            if let Some(value) = shared {
+                return Outcome::Reply(Value::clone(&value));
+            }
+        }
+    }
+
+    /// Run one call on a worker.
+    async fn run(&self, call: Call) -> Outcome {
         let (subject, subject_arguments) = match &call.subject {
             Some((tool, arguments)) => (tool.clone(), arguments.as_ref()),
             None => (call.tool.clone(), call.arguments.as_ref()),
@@ -1455,6 +1737,12 @@ impl Pool {
             return Outcome::Failed(refused);
         }
         let key = affinity_key(&input);
+        // Answered already: the call runs as any other.
+        let cold = key
+            .as_ref()
+            .filter(|_| call.prepares)
+            .map(|binary| Cold::new(binary, &subject, subject_arguments))
+            .filter(|cold| !self.lock().answered.contains(&cold.known));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = match serde_json::to_vec(&ToWorker::Call {
             id,
@@ -1525,6 +1813,7 @@ impl Pool {
                         client: call.client.clone(),
                         key: key.clone(),
                         sticky,
+                        cold: cold.clone(),
                         grant,
                     });
                     lease.grant = Some(granted);
@@ -1589,6 +1878,7 @@ impl Pool {
                     tool: subject.clone(),
                     input: input.clone(),
                     arguments,
+                    cold: cold.clone().filter(|_| analysis),
                 },
             );
             // The monitor owns the slot from here.
@@ -1821,6 +2111,7 @@ fn release(sched: &mut Sched, slot: usize, id: u64) {
         && let Some(busy) = sched.slots[slot].busy.take()
     {
         decrement(&mut sched.active, &busy.client);
+        sched.end_warming(slot, &busy);
         sched.slots[slot].idle_since = Some(Instant::now());
     }
 }
@@ -2075,13 +2366,19 @@ fn monitor(pool: Weak<Pool>, worker: Arc<Worker>, mut stdout: ChildStdout) {
                     malformed(format!("reply to unknown call {id}"));
                     break;
                 };
+                let answered = entry
+                    .cold
+                    .as_ref()
+                    .filter(|_| settled(&result))
+                    .map(|cold| cold.learned(&result))
+                    .unwrap_or_default();
                 if let Some(reply) = entry.reply {
                     let _ = reply.send(Ok(result));
                 }
                 if entry.analysis
                     && let Some(pool) = pool.upgrade()
                 {
-                    pool.finish(worker.slot, worker.generation, id);
+                    pool.finish(worker.slot, worker.generation, id, answered);
                 }
             }
             Ok(Some(FromWorker::Retiring { accepted })) => {

@@ -232,47 +232,8 @@ fn a32(word: u32) -> Option<Effect> {
             destination: Some(register(rd)),
         });
     }
-    // MCR, MRC and CDP on a coprocessor other than 10 and 11 (the
-    // floating-point and SIMD encodings): cond 1110 opc1 L CRn Rt coproc
-    // opc2 op CRm.
-    if word & 0x0f00_0000 == 0x0e00_0000 && (word >> 8) & 0xe != 0xa {
-        let coproc = (word >> 8) & 15;
-        let crn = (word >> 16) & 15;
-        let rt = (word >> 12) & 15;
-        let opc2 = (word >> 5) & 7;
-        let crm = word & 15;
-        if word & 0x10 == 0 {
-            let opc1 = (word >> 20) & 15;
-            return Some(system(
-                Arm32SystemOp::CoprocessorOperation,
-                &format!("p{coproc}_{opc1}_c{rt}_c{crn}_c{crm}_{opc2}"),
-                None,
-            ));
-        }
-        let name = format!("p{coproc}_{}_c{crn}_c{crm}_{opc2}", (word >> 21) & 7);
-        if rt == PC {
-            return None;
-        }
-        return Some(if word & 0x0010_0000 == 0 {
-            Effect::Arm32System {
-                op: Arm32SystemOp::CoprocessorWrite,
-                name,
-                immediate: None,
-                source: Some(read(rt)),
-                destination: None,
-            }
-        } else {
-            if rt == SP {
-                return None;
-            }
-            Effect::Arm32System {
-                op: Arm32SystemOp::CoprocessorRead,
-                name,
-                immediate: None,
-                source: None,
-                destination: Some(register(rt)),
-            }
-        });
+    if let Some(effect) = coprocessor(word, false) {
+        return effect;
     }
     // MSR CPSR_f, Rn: cond 0001 0010 1000 1111 0000 0000 Rn.
     if word & 0x0fff_fff0 == 0x0128_f000 {
@@ -289,6 +250,80 @@ fn a32(word: u32) -> Option<Effect> {
         });
     }
     None
+}
+/// MCR, MRC and CDP on a coprocessor other than 10 and 11 (the
+/// floating-point and SIMD encodings): cond 1110 opc1 L CRn Rt coproc
+/// opc2 op CRm in A32, and the same bits after `1110 1110` in the T32
+/// encoding T1. `None` when the word is no such instruction, `Some(None)`
+/// when it is one this IR does not model: the PC as the transfer register,
+/// the SP as the destination of a read, and in Thumb (`thumb`) the SP as
+/// either transfer register, which is UNPREDICTABLE there.
+fn coprocessor(word: u32, thumb: bool) -> Option<Option<Effect>> {
+    if word & 0x0f00_0000 != 0x0e00_0000 || (word >> 8) & 0xe == 0xa {
+        return None;
+    }
+    let coproc = (word >> 8) & 15;
+    let crn = (word >> 16) & 15;
+    let rt = (word >> 12) & 15;
+    let opc2 = (word >> 5) & 7;
+    let crm = word & 15;
+    if word & 0x10 == 0 {
+        let opc1 = (word >> 20) & 15;
+        return Some(Some(system(
+            Arm32SystemOp::CoprocessorOperation,
+            &format!("p{coproc}_{opc1}_c{rt}_c{crn}_c{crm}_{opc2}"),
+            None,
+        )));
+    }
+    let name = format!("p{coproc}_{}_c{crn}_c{crm}_{opc2}", (word >> 21) & 7);
+    if rt == PC || (thumb && rt == SP) {
+        return Some(None);
+    }
+    Some(if word & 0x0010_0000 == 0 {
+        Some(Effect::Arm32System {
+            op: Arm32SystemOp::CoprocessorWrite,
+            name,
+            immediate: None,
+            source: Some(read(rt)),
+            destination: None,
+        })
+    } else if rt == SP {
+        None
+    } else {
+        Some(Effect::Arm32System {
+            op: Arm32SystemOp::CoprocessorRead,
+            name,
+            immediate: None,
+            source: None,
+            destination: Some(register(rt)),
+        })
+    })
+}
+
+/// The Thumb coprocessor layer (semantic profile bit 85): `MCR`, `MRC` or
+/// `CDP` in the T32 encoding T1 (first halfword 0xEE00 to 0xEEFF) on a
+/// coprocessor other than 10 and 11, as the effect its A32 form is. The
+/// record must continue at the next instruction. The unconditional T2
+/// forms (`MCR2`, `MRC2`, `CDP2`, first halfword 0xFE00 to 0xFEFF), `LDC`,
+/// `STC`, `MCRR` and `MRRC` (0xEC00 to 0xEDFF) and Advanced SIMD data
+/// processing (0xEF00 to 0xEFFF) are not modeled, here or in A32.
+pub(super) fn lift_thumb_coprocessor(
+    mode: ArmMode,
+    bytes: &[u8],
+    record: &InstructionRecord,
+) -> Option<Lifted> {
+    let (ArmMode::Thumb, &[b0, b1, b2, b3]) = (mode, bytes) else {
+        return None;
+    };
+    let first = u16::from_le_bytes([b0, b1]);
+    let second = u16::from_le_bytes([b2, b3]);
+    if first & 0xff00 != 0xee00 {
+        return None;
+    }
+    let effect = coprocessor((u32::from(first) << 16) | u32::from(second), true)??;
+    let next = u64::from((record.address as u32).wrapping_add(record.size));
+    (record.flow == "next" && record.successors[..] == [next])
+        .then(|| (LiftStatus::Exact, vec![effect]))
 }
 
 /// DMB, DSB and ISB in A32 have no condition: 1111 0101 0111 1111 1111

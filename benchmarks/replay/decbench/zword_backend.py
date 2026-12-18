@@ -28,14 +28,20 @@ What the backend does and does not do:
   signature (Zword prints integer arguments in ABI register order), and a frame
   variable carries its stack offset from Zword's frame naming (``local_<hex>``,
   ``local_<hex>_<bits>`` and ``buf_<hex>`` are that many bytes below the stack
-  pointer at entry; ``stack_<hex>`` and ``local_res<hex>`` that many above), in
+  pointer at entry; ``var_<hex>`` is below the saved x86-64 frame pointer,
+  eight bytes below entry RSP; ``stack_<hex>`` and ``local_res<hex>`` that many above), in
   Zword's own offset space. Nothing comes from the source, debug info or the
-  dataset. No line maps are reported, so type_match still scores Zword through
-  DecBench's caveated legacy correspondence (``fallback_only`` evidence), but
-  with the offsets DecBench's binary-wide stack calibration needs: Zword's
-  entry-SP offsets differ from DWARF's frame-base offsets by a constant per
-  target (8 on x86-64), which the name-only fallback, calibrating per function,
-  often misses.
+  dataset.
+* ``line_mappings`` (and each variable's ``line_numbers`` and ``addresses``) come
+  from the evidence Zword saves with every decompilation: ``decompile
+  --evidence`` gives the printed lines with their tokens, and the saved
+  provenance document (``read-semantic-document ... ssa``) the instructions
+  each token was made from (``line_addresses``). With them type_match pairs
+  variables by argument position, stack offset and instruction address, as it
+  does for the decompilers that report the same evidence; a function without
+  them keeps DecBench's legacy correspondence (``fallback_only``). They are an
+  experiment and off unless ``ZWORD_LINE_MAPS=1``: most of the type_match gain
+  stays when the addresses are wrong (README, "Line maps").
 
 Environment:
     ZWORD_BIN             path to the zword executable (default: ``zword`` on PATH)
@@ -45,10 +51,12 @@ Environment:
     ZWORD_BINARY_TIMEOUT  per-binary wall-clock budget, seconds (default 3600,
                           DecBench's shared per-binary budget)
     ZWORD_VERSION         version string to report (default: ``zword --version``)
+    ZWORD_LINE_MAPS       1 also reports line maps (experimental, default 0)
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -67,6 +75,7 @@ from decbench.models.decompilation import (
     DecompilationResult,
     DecompilerMetadata,
     FunctionDecompilation,
+    LineMapping,
     VariableInfo,
 )
 
@@ -74,10 +83,12 @@ _l = logging.getLogger(__name__)
 
 _MAX_PAGE_BYTES = 1048576  # zword's largest accepted page
 _MAX_PAGES = 256
+_DOCUMENT_PAGE = 65536  # zword's largest page of a saved document
 
 # Zword's frame names (src/decompile/inferred_types/frame.rs, readable_text.rs,
 # summary.rs): the offset in hex from the stack pointer at entry.
 _FRAME_BELOW = re.compile(r"^(?:local|buf)_([0-9a-f]+)(?:_(?:8|16|32|64|128))?$")
+_FRAME_RBP = re.compile(r"^var_([0-9a-f]+)(?:_(?:8|16|32|64|128))?$")
 _FRAME_ABOVE = re.compile(r"^(?:stack|local_res)_?([0-9a-f]+)(?:_(?:8|16|32|64|128))?$")
 _TYPE_BYTES = {
     "bool": 1, "_Bool": 1, "char": 1, "int8_t": 1, "uint8_t": 1,
@@ -93,6 +104,9 @@ def frame_offset(name: str) -> int | None:
     m = _FRAME_BELOW.match(name)
     if m:
         return -int(m.group(1), 16)
+    m = _FRAME_RBP.match(name)
+    if m:
+        return -8 - int(m.group(1), 16)
     m = _FRAME_ABOVE.match(name)
     if m:
         return int(m.group(1), 16)
@@ -127,6 +141,147 @@ def zword_variables(code: str, function_name: str) -> list[VariableInfo]:
     return out
 
 
+# ------------------------------------------------------------ line evidence
+# A token of a printed line is [start, len, kind, origin, basis, flags, ...]
+# (src/decompile/tokens.rs): `origin` is a set of instructions in the saved
+# provenance document, and an entity of kind 1 names an SSA variable.
+_TOKEN_TYPE = 9
+_FLAG_ENTITY, _ENTITY_VARIABLE = 2, 1
+_ASSIGNED = re.compile(r"\s*=(?!=)")
+
+
+def _is_variable(token: list[int]) -> bool:
+    return len(token) > 6 and bool(token[5] & _FLAG_ENTITY) and token[6] == _ENTITY_VARIABLE
+
+
+def _is_write(text: str, tokens: list[list[int]], index: int) -> bool:
+    """Whether the variable at ``tokens[index]`` is assigned there (``v1 = ...``)."""
+    start, size = tokens[index][0], tokens[index][1]
+    if not _ASSIGNED.match(text, start + size):
+        return False
+    before = text[:start].rstrip()
+    if not before or before[-1] not in "*&!~-+/%|^<>.":
+        return True
+    # `struct s *v1 = ...`: the star belongs to the declaration's type.
+    for token in reversed(tokens[:index]):
+        if token[1]:
+            spelled = text[token[0] : token[0] + token[1]]
+            return token[2] == _TOKEN_TYPE and "(" not in spelled and token[0] + token[1] == start
+    return False
+
+
+def line_addresses(
+    lines: list[dict[str, Any]], instructions: list[list[int]], origins: list[list[int]]
+) -> dict[int, set[int]]:
+    """The instructions of each printed line (1-based), from Zword's saved evidence.
+
+    A line's instructions are those its tokens were made from, except:
+
+    * the read of a variable cites the instruction that computed the value,
+      which is the assignment's, on the assignment's line;
+    * an empty token cites address arithmetic the text does not show (the
+      prologue's stack pointer, for a frame variable);
+    * an expression several statements compute has one value and one set of
+      instructions. An instruction that a token of another line cites alone
+      is that line's, and one of the arithmetic above is no line's.
+
+    Nothing is estimated: an instruction no token cites is on no line.
+    """
+    rows: dict[int, list[list[int]]] = {}
+    alone: dict[int, set[int]] = {}
+    implicit: set[int] = set()
+    for number, line in enumerate(lines, 1):
+        text, tokens = line.get("text", ""), line.get("tokens") or []
+        # Token positions are bytes; the text Zword prints can hold others.
+        data = text.encode("utf-8")
+        if len(data) != len(text):
+            text = data.decode("latin-1")
+        read = {
+            token[3]
+            for index, token in enumerate(tokens)
+            if _is_variable(token) and not _is_write(text, tokens, index)
+        }
+        kept = []
+        for index, token in enumerate(tokens):
+            members = origins[token[3]]
+            if not members:
+                continue
+            if not token[1]:
+                implicit.update(members)
+                continue
+            if _is_variable(token) and not _is_write(text, tokens, index):
+                continue
+            if token[3] in read and (_is_variable(token) or token[2] == _TOKEN_TYPE):
+                # `v3 = v1;`: the value assigned is the one `v1` holds.
+                continue
+            kept.append(members)
+            if len(members) == 1:
+                alone.setdefault(members[0], set()).add(number)
+        if kept:
+            rows[number] = kept
+    out: dict[int, set[int]] = {}
+    for number, kept in rows.items():
+        found: set[int] = set()
+        for members in kept:
+            if len(members) == 1:
+                found.add(members[0])
+                continue
+            for member in members:
+                owners = alone.get(member)
+                if (number in owners) if owners else (member not in implicit):
+                    found.add(member)
+        if found:
+            out[number] = {int(instructions[member][0]) for member in found}
+    return out
+
+
+def add_line_evidence(
+    code: str, variables: list[VariableInfo], addresses: dict[int, set[int]]
+) -> list[LineMapping]:
+    """Line maps, and the lines and instructions of each variable, in place.
+
+    As DecBench's own backends do it: a variable's instructions are those of
+    the lines that mention it.
+    """
+    names: dict[str, VariableInfo] = {}
+    repeated = set()
+    for variable in variables:
+        if variable.name in names:
+            repeated.add(variable.name)
+        names[variable.name] = variable
+    mentioned: dict[str, set[int]] = {}
+    inside_comment = False
+    for number, text in enumerate(code.split("\n"), 1):
+        shown, inside_comment = _without_comments(text, inside_comment)
+        for match in _NAME.finditer(shown):
+            name = match.group()
+            if name in names and name not in repeated and not _FIELD.search(shown, 0, match.start()):
+                mentioned.setdefault(name, set()).add(number)
+    for name, numbers in mentioned.items():
+        variable = names[name]
+        variable.line_numbers = sorted(numbers)
+        variable.addresses = sorted(
+            {address for number in numbers for address in addresses.get(number, ())}
+        )
+    return common.merge_line_addresses(addresses)
+
+
+_NAME = re.compile(r"(?<![\w$])[A-Za-z_]\w*")
+_FIELD = re.compile(r"(?:\.|->)\s*$")
+_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|/\*.*?\*/|//.*")
+
+
+def _without_comments(text: str, inside: bool) -> tuple[str, bool]:
+    if inside:
+        end = text.find("*/")
+        if end < 0:
+            return "", True
+        text = " " * (end + 2) + text[end + 2 :]
+    text = _LITERAL.sub(lambda match: " " * len(match.group()), text)
+    start = text.find("/*")
+    return (text[:start], True) if start >= 0 else (text, False)
+
+
 def _zword_bin() -> str | None:
     configured = os.environ.get("ZWORD_BIN")
     if configured:
@@ -157,19 +312,22 @@ def _definition_name(code: str, addr: int) -> str:
 
 
 def variables_path(c_path: Path) -> Path:
-    """The sidecar holding an artifact's ``VariableInfo``: ``<dec>_<stem>.vars.json``.
+    """The sidecar of an artifact's variables and line maps: ``<dec>_<stem>.vars.json``.
 
-    DecBench's stored artifacts (``.c`` + ``.toml``) carry no ``VariableInfo``;
-    its in-process pipeline evaluates the backend's result in memory, where the
-    variables are present. The sidecar keeps them for the evaluation of a stored
-    tree (``evaluate_tree.py``).
+    DecBench's stored artifacts (``.c`` + ``.toml``) carry neither; its
+    in-process pipeline evaluates the backend's result in memory, where both
+    are present. The sidecar keeps them for the evaluation of a stored tree
+    (``evaluate_tree.py``).
     """
     return c_path.with_name(c_path.name[: -len(".c")] + ".vars.json")
 
 
 def write_variables(res: DecompilationResult, c_path: Path) -> None:
     rows = {
-        f"0x{fd.address:x}": [v.model_dump() for v in fd.variables]
+        f"0x{fd.address:x}": {
+            "variables": [v.model_dump() for v in fd.variables],
+            "line_mappings": [[m.line_number, m.addresses] for m in fd.line_mappings],
+        }
         for fd in res.functions.values()
     }
     dst = variables_path(c_path)
@@ -178,8 +336,12 @@ def write_variables(res: DecompilationResult, c_path: Path) -> None:
     os.replace(tmp, dst)
 
 
-def attach_variables(res: DecompilationResult, c_path: Path) -> int:
-    """Put the sidecar's ``VariableInfo`` back on a loaded artifact; returns functions done."""
+def attach_variables(res: DecompilationResult, c_path: Path, line_maps: bool = True) -> int:
+    """Put the sidecar's evidence back on a loaded artifact; returns functions done.
+
+    ``line_maps=False`` attaches the variables without their lines and
+    instructions, which keeps type_match on its legacy correspondence.
+    """
     path = variables_path(c_path)
     if not path.is_file():
         return 0
@@ -187,9 +349,20 @@ def attach_variables(res: DecompilationResult, c_path: Path) -> int:
     done = 0
     for fd in res.functions.values():
         row = rows.get(f"0x{fd.address:x}")
-        if row is not None:
-            fd.variables = [VariableInfo(**v) for v in row]
-            done += 1
+        if row is None:
+            continue
+        if isinstance(row, list):  # a sidecar without line maps
+            row = {"variables": row, "line_mappings": []}
+        fd.variables = [VariableInfo(**v) for v in row["variables"]]
+        if line_maps:
+            fd.line_mappings = [
+                LineMapping(line_number=line, addresses=found)
+                for line, found in row["line_mappings"]
+            ]
+        else:
+            for variable in fd.variables:
+                variable.line_numbers, variable.addresses = [], []
+        done += 1
     return done
 
 
@@ -238,9 +411,21 @@ class ZwordDecompiler(Decompiler):
             raise RuntimeError(f"zword printed non-JSON (exit {proc.returncode}): {out[:300]}") from e
 
     def _decompile_pages(
-        self, exe: str, target: str, addr: int, store: Path, deadline: float, assume_entry: bool
+        self,
+        exe: str,
+        target: str,
+        addr: int,
+        store: Path,
+        deadline: float,
+        assume_entry: bool,
+        lines: list[dict[str, Any]] | None = None,
     ) -> tuple[str | None, dict[str, Any]]:
-        """All pages of one decompile; returns (pseudocode, first reply)."""
+        """All pages of one decompile; returns (pseudocode, first reply).
+
+        With ``lines``, the saved decompilation is read again as lines with
+        their tokens (``--evidence``), which are added to it; the text is
+        theirs.
+        """
         fn_timeout = float(os.environ.get("ZWORD_FN_TIMEOUT") or 600)
         parts: list[str] = []
         first: dict[str, Any] = {}
@@ -260,10 +445,15 @@ class ZwordDecompiler(Decompiler):
             ]  # fmt: skip
             if assume_entry:
                 argv.append("--assume-entry")
+            if lines is not None:
+                argv.append("--evidence")
             reply = self._run(argv, timeout=left)
             if not first:
                 first = reply
             text = reply.get("pseudocode")
+            if lines is not None and isinstance(reply.get("lines"), list):
+                lines.extend(reply["lines"])
+                text = "".join(line["text"] + "\n" for line in reply["lines"])
             if not isinstance(text, str):
                 return None, first
             parts.append(text if text.endswith("\n") or not text else text + "\n")
@@ -272,6 +462,48 @@ class ZwordDecompiler(Decompiler):
                 return "".join(parts), first
             offset = int(nxt)
         return None, first
+
+    def _line_addresses(
+        self,
+        exe: str,
+        target: str,
+        addr: int,
+        store: Path,
+        deadline: float,
+        assume_entry: bool,
+        code: str,
+        reply: dict[str, Any],
+    ) -> dict[int, set[int]]:
+        """The instructions of each line of ``code``; empty when Zword saved none."""
+        lines: list[dict[str, Any]] = []
+        text, again = self._decompile_pages(
+            exe, target, addr, store, deadline, assume_entry, lines
+        )
+        pin = (reply.get("decompilation") or {}).get("artifact_id")
+        if any("\n" in line["text"] for line in lines):
+            raise RuntimeError("a line of the text holds a line break")
+        if text != code or pin is None or (again.get("decompilation") or {}).get(
+            "artifact_id"
+        ) != pin:
+            raise RuntimeError("the evidence is of another text than the pseudocode")
+        data = b""
+        offset: int | None = 0
+        # An assumed entry has no row in the function index.
+        entry = str((reply.get("function") or {}).get("address") or reply["address"])
+        while offset is not None:
+            page = self._run(
+                [exe, "read-semantic-document", str(reply["binary_id"]), entry, pin, "ssa",
+                 "--store", str(store), "--limit", str(_DOCUMENT_PAGE), "--offset", str(offset)],
+                timeout=max(1.0, deadline - time.time()),
+            )  # fmt: skip
+            if "data_base64" not in page:
+                raise RuntimeError(f"no provenance document: {page.get('message')}")
+            data += base64.b64decode(page["data_base64"])
+            offset = page.get("next_offset")
+        document = json.loads(data)
+        if "origins" not in document:
+            return {}
+        return line_addresses(lines, document["instructions"], document["origins"])
 
     @staticmethod
     def _entry_of(reply: dict[str, Any]) -> int | None:
@@ -317,6 +549,8 @@ class ZwordDecompiler(Decompiler):
         routes: dict[str, int] = {}
         timed_out = False
         target = str(binary_path)
+        line_maps = os.environ.get("ZWORD_LINE_MAPS", "0") == "1"
+        no_line_maps: dict[str, str] = {}
 
         def result() -> DecompilationResult:
             return DecompilationResult(
@@ -328,7 +562,11 @@ class ZwordDecompiler(Decompiler):
                     total_time_seconds=time.time() - start,
                     timeout_occurred=timed_out,
                     failed_functions=list(failed),
-                    extra={"routes": dict(routes), "failures": dict(failures)},
+                    extra={
+                        "routes": dict(routes),
+                        "failures": dict(failures),
+                        "no_line_maps": dict(no_line_maps),
+                    },
                 ),
                 functions=dict(funcs),
                 output_dir=output_dir,
@@ -373,12 +611,26 @@ class ZwordDecompiler(Decompiler):
                 name = _definition_name(code, addr)
                 dec = reply.get("decompilation") or {}
                 routes[route] = routes.get(route, 0) + 1
+                variables = zword_variables(code, name)
+                mappings: list[LineMapping] = []
+                if line_maps:
+                    try:
+                        mappings = add_line_evidence(
+                            code,
+                            variables,
+                            self._line_addresses(
+                                exe, target, addr, store, deadline, route != "index", code, reply
+                            ),
+                        )
+                    except Exception as e:  # noqa: BLE001 - the text stands without them
+                        no_line_maps[label] = str(e)[:200]
                 funcs[name] = FunctionDecompilation(
                     name=name,
                     address=addr,
                     decompiled_code=code,
                     line_count=code.count("\n") + 1,
-                    variables=zword_variables(code, name),
+                    line_mappings=mappings,
+                    variables=variables,
                     metadata={
                         **common.extract_metrics(code),
                         "zword_route": route,

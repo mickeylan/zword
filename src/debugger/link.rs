@@ -434,9 +434,26 @@ mod tests {
         } else {
             return;
         };
+        // The variable must be in this process's own environment, and adding
+        // it while other tests run is unsound on Unix, where C code may read
+        // the environment at any time. Run this test again in a process that
+        // starts with it.
         let secret = "ZWORD_TEST_SECRET_FOR_PROFILE_ENVIRONMENT";
-        // SAFETY: a name no other test reads; set before the child starts.
-        unsafe { std::env::set_var(secret, "leaked-value") };
+        if std::env::var_os(secret).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("debugger::link::tests::a_profile_command_starts_with_the_minimal_environment")
+                .env(secret, "leaked-value")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "child test failed: stdout={text} stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let read = |endpoint: Endpoint| {
             let mut link = Link::connect(&endpoint).unwrap();
             let mut output = Vec::new();

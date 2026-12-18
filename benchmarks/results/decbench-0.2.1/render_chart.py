@@ -26,13 +26,13 @@ fig = plt.figure(figsize=(W, H), dpi=150, facecolor="white")
 fig.text(0.04, 0.955, "Zword vs IDA Pro, Ghidra, Binary Ninja, angr and Kuna on DecBench",
          fontsize=22, fontweight="bold", color=INK, va="top")
 fig.text(0.04, 0.905, "Share of functions each decompiler gets exactly right (DecBench Union score, higher is better). "
-         "Every function in each set; decompilers without an LLM.", fontsize=11.5, color=MUTED, va="top")
+         "Every function in each set.", fontsize=11.5, color=MUTED, va="top")
 
 # Hero tiles
 z = {s["name"]: s["scores"]["Zword"] for s in sets}
 o0, o2 = sets[1]["scores"], sets[2]["scores"]
 tiles = [
-    ("#1", "on all three DecBench sets", "among decompilers that don't use an LLM"),
+    ("1st", "of these six decompilers", "on all three DecBench sets"),
     (f"+{o0['Zword'] - o0['IDA Pro']:.1f}", "points over IDA Pro", f"on {sets[1]['detail']} of unoptimized code"),
     (f"+{o2['Zword'] - o2['Ghidra']:.1f}", "points over Ghidra", f"on {sets[2]['detail']} of optimized code"),
 ]
@@ -80,10 +80,10 @@ for i, s in enumerate(sets):
     ax.text(0, 1.02, s["detail"], transform=ax.transAxes, fontsize=11, color=MUTED)
 
 # Footnote, wrapped to the measured width so no line runs past the right margin.
-FOOTNOTE = ("DecBench public scorer (decbench.com), run locally: Zword 0.2.1 against DecBench's published outputs for the other tools. "
+FOOTNOTE = ("DecBench public scorer (decbench.com), run locally: Zword 0.2.1 under the rules of the other tools' published results. "
             "A function counts if it is perfect on control-flow match (GED), on types, or on byte-exact recompilation. "
-            "LLM-based entries are not shown: they cover the 250-function sample (49.6 to 62.4 there) "
-            "but only about 100 functions of each full set. Also below Zword: glaurung, fission, r2dec, reko, dewolf.")
+            "Not shown: other entries, LLM agents among them, that score 49.6 to 62.4 on the sample set "
+            "and up to 72.1 on optimized code. Also below Zword: glaurung, fission, r2dec, reko, dewolf.")
 RIGHT = 0.96
 for columns in range(220, 60, -2):
     note = fig.text(0.04, 0.085, textwrap.fill(FOOTNOTE, columns), fontsize=9.5, color=MUTED, va="top",

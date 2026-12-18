@@ -33,6 +33,7 @@ GUIDES = (
     "docs/quickstart-agents.md",
     "docs/quickstart.md",
     "docs/release-0.2.2.md",
+    "docs/release-0.2.3.md",
     "examples/mcp/README.md",
 )
 GUIDE_SUPPORT_FILES = (

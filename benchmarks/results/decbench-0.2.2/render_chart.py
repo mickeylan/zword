@@ -31,7 +31,7 @@ fig.text(0.04, 0.905, "DecBench Union score measures the share of functions with
 # Hero tiles
 o0, o2 = sets[1]["scores"], sets[2]["scores"]
 tiles = [
-    ("#1", "on all three DecBench sets", "among the six decompilers shown"),
+    ("1st", "of these six decompilers", "on all three DecBench sets"),
     (f"+{o0['Zword'] - o0['IDA Pro']:.1f}", "points over IDA Pro", "on unoptimized code"),
     (f"+{o2['Zword'] - o2['Ghidra']:.1f}", "points over Ghidra", "on optimized code"),
 ]
@@ -79,8 +79,9 @@ for i, s in enumerate(sets):
     ax.text(0, 1.02, s["detail"], transform=ax.transAxes, fontsize=11, color=MUTED)
 
 # Footnote, wrapped to the measured width so no line runs past the right margin.
-FOOTNOTE = ("Local run of the DecBench scorer (decbench.com) on 13 December 2026 using published results for the other five tools. "
+FOOTNOTE = ("Local run of the DecBench scorer (decbench.com), December 2026, under the rules of the other five tools' published results. "
             "The three metrics compare control flow (GED), variable types and exact bytes after recompilation. "
+            "Not shown: other entries, LLM agents among them, that score up to 62.4% on the sample set and 72.1% on optimized code. "
             "Percentage-point differences use the scores shown.")
 RIGHT = 0.96
 for columns in range(220, 60, -2):

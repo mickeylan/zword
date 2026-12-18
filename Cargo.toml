@@ -1,6 +1,6 @@
 [package]
 name = "zword"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 # The oldest toolchain that builds every target with the locked dependencies
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.
@@ -52,15 +52,16 @@ bench-switches = []
 # The clippy lints below are ones the whole tree (all targets) already
 # satisfies, checked on Windows and Linux; CI runs clippy on Windows, Linux
 # and macOS and fails on them. Other clippy findings stay warnings (see the
-# clippy job in .github/workflows/ci.yml). Not denied yet because the tree is
-# not clean: clippy::undocumented_unsafe_blocks (the FFI modules' SAFETY
-# comments are missing).
+# clippy job in .github/workflows/ci.yml). `undocumented_unsafe_blocks` wants
+# a `// SAFETY:` comment at every unsafe block and `unsafe impl`. It cannot
+# tell whether the comment is true; a review must.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 non_ascii_idents = "deny"
 
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 transmute_undefined_repr = "deny"
 cast_ptr_alignment = "deny"
@@ -100,7 +101,7 @@ ra_ap_syntax = "=0.0.360"
 # feature; the defaults are listed here without it.
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10"
 # Inline storage for the short per-instruction lists and byte strings of
 # analysis records (src/analysis/record_fields.rs). Already in the tree
