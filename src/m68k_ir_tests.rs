@@ -45,6 +45,7 @@ fn bits_of(value: &Value) -> u16 {
         Value::Read { location } => match location.as_ref() {
             Location::Register { slice } => u16::from(slice.bits),
             Location::Memory { bits, .. } => *bits,
+            Location::SegmentBase { .. } => 16,
         },
         Value::Constant { bits, .. }
         | Value::Address { bits, .. }
@@ -139,6 +140,7 @@ impl Machine {
                         value | u64::from(byte) << (8 * offset)
                     })
                 }
+                Location::SegmentBase { .. } => 0,
             },
             Value::Constant { value, bits } => value & mask(*bits),
             Value::Address { address, bits } => self.address(address) & mask(*bits),
@@ -312,6 +314,7 @@ impl Machine {
                                     .insert(start + offset, (new >> (8 * offset)) as u8);
                             }
                         }
+                        Location::SegmentBase { .. } => panic!("segment base store"),
                     }
                 }
                 Effect::StoreWords32 { address, values } => {

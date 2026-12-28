@@ -425,16 +425,19 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     multiplier: read_bits("rax", 8),
                     bits: 8,
                     signed: false,
+                    ia32: false,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
+                    ia32: false,
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
+                    ia32: false,
                 },
             ],
         )]),
@@ -656,26 +659,31 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     destination: memory(absolute(0x2000), 64),
                     source: read("rcx"),
                     bits: 64,
+                    ia32: false,
                 },
                 Effect::X86CompareExchange {
                     destination: location("rax", 0, 64),
                     source: read("rcx"),
                     bits: 64,
+                    ia32: false,
                 },
                 Effect::X86String {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::Count,
+                    ia32: false,
                 },
                 Effect::X86String {
                     op: X86StringOp::Scan,
                     element_bits: 8,
                     repeat: X86Repeat::WhileNotEqual,
+                    ia32: false,
                 },
                 Effect::X86String {
                     op: X86StringOp::Load,
                     element_bits: 32,
                     repeat: X86Repeat::None,
+                    ia32: false,
                 },
                 Effect::X86System {
                     op: X86SystemOp::Cpuid,
@@ -697,7 +705,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     left: false,
                     bits: 64,
                 },
-                Effect::X86LoadAh,
+                Effect::X86LoadAh { ia32: false },
                 Effect::X86CountBranch {
                     target: 0,
                     counter: slice("rcx", 0, 64),
@@ -719,6 +727,7 @@ pub(crate) fn legacy_fixtures() -> Vec<(String, FunctionIr)> {
                     op: X86StringOp::Store,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    ia32: false,
                 },
             ],
         )]),
@@ -2294,6 +2303,7 @@ impl Generator {
                         multiplier: self.value(bits, 1),
                         bits,
                         signed: self.rng.below(2) == 0,
+                        ia32: false,
                     }],
                 )
             }
@@ -2539,6 +2549,7 @@ mod compare_exchange {
                             location: Box::new(location("rcx", 0, bits as u8)),
                         },
                         bits,
+                        ia32: false,
                     },
                 ],
             ),
@@ -2587,6 +2598,7 @@ mod compare_exchange {
                     location: Box::new(location("rcx", 0, bits as u8)),
                 },
                 bits,
+                ia32: false,
             };
             let ir = straight_line(vec![
                 instruction(
@@ -2653,6 +2665,7 @@ mod compare_exchange {
                     destination: location("rbx", 0, 64),
                     source: read("rcx"),
                     bits: 64,
+                    ia32: false,
                 },
                 write("rdx", read("rbx")),
                 Effect::Return { stack_pop_bytes: 0 },
@@ -2836,6 +2849,7 @@ fn both_x86_64_conventions_return_with_the_direction_flag_clear() {
                     op: X86StringOp::Move,
                     element_bits: 8,
                     repeat: X86Repeat::None,
+                    ia32: false,
                 },
             ],
         )]);
