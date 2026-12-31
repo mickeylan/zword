@@ -619,6 +619,13 @@ const ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER: &str = concat!(
 const DOS_SYSTEM_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-dos-system-v1");
 
+/// Real-mode DOS under `DosServices` (sweep v137 and one-function commands):
+/// an `INT 21h` is classified by its `AH` service, so a terminating service
+/// ends its block and no byte after it is a successor. A cached graph built
+/// under `DOS_SYSTEM_ANALYZER` followed every interrupt, so it is rebuilt.
+const DOS_SERVICES_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-dos-services-v1");
+
 /// Mach-O arm64 under `AnalysisProfile::PreDarwinSyscalls` (sweep
 /// profiles v148 and v149, and one-function commands before v150): the
 /// rules of `MACHO_CALLEE_WRITES_ANALYZER`, with the compact unwind index
@@ -806,6 +813,9 @@ fn analyzer_version(
         AnalysisProfile::PreOutputs025 => AnalysisProfile::Current,
         profile => profile,
     };
+    if matches!(profile, AnalysisProfile::DosServices) {
+        return DOS_SERVICES_ANALYZER;
+    }
     let profile = match profile {
         AnalysisProfile::PreSignedDispatch => match (format, architecture) {
             ("pe", "x86_64") => return PE_NORETURN_CLOSURE_ANALYZER,
@@ -4706,6 +4716,7 @@ fn best_function_dir_manifest(
     }
     let version = match profile {
         Some(AnalysisProfile::DosSystem) => DOS_SYSTEM_ANALYZER,
+        Some(AnalysisProfile::DosServices) => DOS_SERVICES_ANALYZER,
         Some(AnalysisProfile::Direct) => DIRECT_ANALYZER,
         Some(AnalysisProfile::X86Tables) => X86_TABLE_ANALYZER,
         Some(AnalysisProfile::ElfTables) => AARCH64_TABLE_ANALYZER,

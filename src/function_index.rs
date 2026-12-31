@@ -175,6 +175,12 @@ const UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-
 /// Of a stored index of an ELF image whose input the store no longer holds.
 const NO_INPUT_WARNING: &str = "the store no longer holds the input file, so it is not known \
      whether this index was built with the import slots of Android's packed relocations";
+/// v20 is v6 plus the DOS start of sweep v1011's discovery: an
+/// `INT 21/AH=25h` in decoded real-mode DOS code names its handler
+/// (`crate::dos_service`). A DOS image's index built under v6 lacks those
+/// starts, so it is built again; every other format keeps
+/// [`FUNCTION_INDEX_PROFILE`].
+const DOS_VECTOR_FUNCTION_INDEX_PROFILE: &str = "function-index-v20-dos-vector-registrations";
 const MAGIC: &[u8; 8] = b"ZWFNIX01";
 /// The name under which a published index is attested (see `store::trust`).
 const TRUST_KIND: &str = "function-index";
@@ -269,8 +275,11 @@ pub mod evidence {
     pub const LITERAL_BRANCH: u32 = 1 << 23;
     /// An ARM32 load of a pooled pointer in a raw firmware sweep. Inferred.
     pub const ARM32_LITERAL_POOL: u32 = 1 << 24;
+    /// An `INT 21/AH=25h` in decoded real-mode DOS code names the entry as its
+    /// handler (v20 DOS discovery: `crate::dos_service`). Inferred.
+    pub const DOS_VECTOR_REGISTRATION: u32 = 1 << 25;
 
-    pub(super) const NAMES: [(u32, &str); 25] = [
+    pub(super) const NAMES: [(u32, &str); 26] = [
         (IMAGE_ENTRY, "image_entry"),
         (UNWIND_TABLE, "unwind_table"),
         (SYMBOL, "symbol"),
@@ -296,6 +305,7 @@ pub mod evidence {
         (USER_DEFINITION, "user_definition"),
         (LITERAL_BRANCH, "arm32_literal_branch"),
         (ARM32_LITERAL_POOL, "arm32_literal_pool"),
+        (DOS_VECTOR_REGISTRATION, "dos_vector_registration"),
     ];
 }
 
@@ -1098,6 +1108,8 @@ fn index_path(root: &Path, binary_id: &str, create: bool) -> Result<PathBuf> {
 fn profile_for_format(format: &str) -> &'static str {
     if format == crate::xbe::FORMAT {
         XBE_FUNCTION_INDEX_PROFILE
+    } else if crate::dos::is_format(format) {
+        DOS_VECTOR_FUNCTION_INDEX_PROFILE
     } else {
         FUNCTION_INDEX_PROFILE
     }
@@ -1810,6 +1822,9 @@ fn evidence_bits(evidence: &[CandidateEvidence]) -> (u32, Option<u64>) {
             // Sweep-only speculative evidence. This is not a reached call.
             CandidateEvidence::Arm32ThumbCalls { .. }
             | CandidateEvidence::Arm32SpeculativeCall { .. } => bits |= evidence::PROLOGUE_PATTERN,
+            CandidateEvidence::DosVectorRegistration { .. } => {
+                bits |= evidence::DOS_VECTOR_REGISTRATION;
+            }
             CandidateEvidence::MachoObjcTailStub { .. } => {
                 bits |= evidence::TAIL_JUMP | evidence::IMPORT_THUNK;
             }

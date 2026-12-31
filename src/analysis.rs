@@ -277,6 +277,9 @@ pub(crate) enum InstructionSet {
     M68k(crate::m68k::Cpu),
 }
 
+/// Ghidra SegmentedAddressSpace.REALMODE_MAXOFFSET, inclusive.
+pub(crate) const DOS_ADDRESS_SPACE_END: u64 = 0x10_fff0;
+
 impl InstructionSet {
     pub(crate) fn for_image(image: &Image) -> Option<Self> {
         if image.info.architecture == "arm" && !image.is_arm32_elf() {
@@ -382,6 +385,17 @@ impl InstructionSet {
             // 68000-family instructions are whole words at even addresses.
             Self::M68k(_) => address.is_multiple_of(2),
             _ => true,
+        }
+    }
+
+    /// The address-space end for code of `format`: a DOS image is bounded by
+    /// Ghidra's SegmentedAddressSpace.REALMODE_MAXOFFSET (inclusive), while an
+    /// NE module uses the segment-linearized 32-bit space.
+    pub(crate) fn address_space_end_for(self, format: &str) -> u64 {
+        if self == Self::X86_16 && crate::dos::is_format(format) {
+            DOS_ADDRESS_SPACE_END
+        } else {
+            self.address_space_end()
         }
     }
 
@@ -2733,19 +2747,44 @@ pub fn supports_entry(image: &Image, entry: u64) -> bool {
 }
 
 pub fn analyze_function(image: &Image, entry: u64, limits: Limits) -> Result<FunctionGraph> {
-    let profile = if crate::dos::is_format(&image.info.format) {
-        AnalysisProfile::DosSystem
-    } else {
-        AnalysisProfile::Current
-    };
-    analyze_function_with_profile(image, entry, limits, profile, None)
+    if crate::dos::is_format(&image.info.format) {
+        // The facts a DOS service reads cross block boundaries, but a block's
+        // start is only known once the graph that reaches it exists. The
+        // first pass keeps every `INT` a returning call, so its blocks are a
+        // superset of the second pass's; the facts it yields are then what
+        // every path proves, and the second pass classifies with them.
+        let base =
+            analyze_function_with_profile(image, entry, limits, AnalysisProfile::DosSystem, None)?;
+        let facts = if base.status == AnalysisStatus::Complete && base.warnings.is_empty() {
+            crate::dos_service::function_entry_facts(image, entry, &base.blocks)
+        } else {
+            // Missing or unresolved predecessors cannot establish a constant.
+            crate::dos_service::EntryFacts::new()
+        };
+        let _facts = crate::dos_service::enter_entry_facts(&facts);
+        return analyze_function_with_profile(
+            image,
+            entry,
+            limits,
+            AnalysisProfile::DosServices,
+            None,
+        );
+    }
+    analyze_function_with_profile(image, entry, limits, AnalysisProfile::Current, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AnalysisProfile {
-    /// DOS sweep v130 and later: Ghidra HLT ends the block with a self-edge.
-    /// Older DOS sweep identities retain Current's iced fall-through.
+    /// DOS sweep v130 to v136: Ghidra HLT ends the block with a self-edge,
+    /// and every `INT imm8` but `INT 20h` is a returning DOS call, because
+    /// those plans read no service number. Older DOS sweep identities
+    /// retain Current's iced fall-through.
     DosSystem,
+    /// DOS sweep v137 and later, and `analyze_function` of a DOS image: as
+    /// [`Self::DosSystem`], and `INT 21h` is classified by `AH`
+    /// (`crate::dos_service`), so `AH=00h`, `31h` and `4Ch` end the run at
+    /// the interrupt.
+    DosServices,
     Direct,
     X86Tables,
     ElfTables,
@@ -4862,6 +4901,21 @@ fn analyze_function_as(
     // Function-bounds profiles already infer dispatches during refinement.
     // The entry-only inference is used by the older profiles.
     if !function_bounds {
+        if crate::dos::is_format(&image.info.format)
+            && image.info.architecture == crate::dos::ARCHITECTURE
+            && matches!(profile, AnalysisProfile::DosServices)
+        {
+            // A DOS COM function's CS-relative word tables (TFDED's INT 62h
+            // handler and its nested dispatches), and a DOS MZ function's
+            // guarded CS word tables.
+            let infer: DosTableInfer = if image.info.format == crate::dos::com::FORMAT {
+                crate::dos_switch::infer
+            } else {
+                crate::dos_switch::infer_guarded
+            };
+            graph =
+                refine_dos_tables(image, entry, limits, isa, graph, go, decode_profile, infer)?;
+        } else {
         let dispatch = match (
             profile,
             image.info.format.as_str(),
@@ -4912,6 +4966,7 @@ fn analyze_function_as(
             && verified_dispatch(&candidate, &dispatch, false, None).is_some()
         {
             graph = candidate;
+        }
         }
     }
     graph.format = image.info.format.clone();
@@ -8941,6 +8996,89 @@ fn traverse_for_refinement(
     }
 }
 
+/// Traverse from `entry` with the CS word-offset dispatch tables a 16-bit DOS
+/// COM function reads through `jmp word ptr cs:[reg]`.
+///
+/// One table can make another reachable (TFDED's `0x16E` dispatch reaches the
+/// block that dispatches through `0x340`), so each round re-infers from the
+/// graph the previous tables produced. A table the new graph does not confirm
+/// is dropped and not offered again; the loop is bounded so a table cycle
+/// cannot keep the analysis running.
+/// One candidate-table inference: the COM open form or the guarded MZ form.
+type DosTableInfer = fn(&Image, &FunctionGraph) -> Vec<crate::jump_table::Dispatch>;
+
+#[allow(clippy::too_many_arguments)]
+fn refine_dos_tables(
+    image: &Image,
+    entry: u64,
+    limits: Limits,
+    isa: InstructionSet,
+    graph: FunctionGraph,
+    go: Option<&GoImageFunctions>,
+    profile: AnalysisProfile,
+    infer: DosTableInfer,
+) -> Result<FunctionGraph> {
+    /// Tables applied to one function. TFDED needs three; a larger number is
+    /// data-driven dispatch nesting, and the traversal's own limits bound the
+    /// instructions each one adds.
+    const MAX_TABLES: usize = 16;
+
+    let mut graph = graph;
+    let mut tables: Vec<crate::jump_table::Dispatch> = Vec::new();
+    let mut rejected: BTreeSet<u64> = BTreeSet::new();
+    for _ in 0..MAX_TABLES {
+        let mut added = false;
+        for dispatch in infer(image, &graph) {
+            if rejected.contains(&dispatch.jump_address)
+                || tables
+                    .iter()
+                    .any(|known| known.jump_address == dispatch.jump_address)
+            {
+                continue;
+            }
+            tables.push(dispatch);
+            added = true;
+            if tables.len() == MAX_TABLES {
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+        let candidate =
+            analyze_refined(image, entry, limits, isa, &tables, &BTreeMap::new(), go, profile)?;
+        // Re-infer on the new block boundaries: checking the annotation
+        // supplied to analyze_refined alone would merely confirm itself.
+        let reinferred = infer(image, &candidate);
+        let still_valid = |table: &crate::jump_table::Dispatch| {
+            crate::dos_switch::confirms(&candidate, table)
+                && reinferred.iter().any(|fresh|
+                    fresh.jump_address == table.jump_address
+                        && fresh.evidence.table_address == table.evidence.table_address
+                        && fresh.evidence.encoding == table.evidence.encoding
+                        && fresh.evidence.entries.len() == table.evidence.entries.len()
+                        && fresh.evidence.entries.iter().zip(&table.evidence.entries).all(|(a, b)|
+                            a.entry_address == b.entry_address && a.target_address == b.target_address))
+        };
+        let dropped: Vec<u64> = tables
+            .iter()
+            .filter(|table| !still_valid(table))
+            .map(|table| table.jump_address)
+            .collect();
+        if dropped.is_empty() {
+            graph = candidate;
+        } else {
+            // Keep only the tables the new graph actually applied, and do not
+            // offer the dropped ones again.
+            rejected.extend(dropped);
+            tables.retain(still_valid);
+            graph =
+                analyze_refined(image, entry, limits, isa, &tables, &BTreeMap::new(), go, profile)?;
+        }
+    }
+    Ok(graph)
+}
+
 /// Traverse from `entry`. `tables` gives the successors of the indirect
 /// jumps it names, a call named in `noreturn` does not fall through, and a
 /// direct jump named there is a tail jump whose target is not traversed.
@@ -9309,6 +9447,11 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     profile: AnalysisProfile,
     early_stack_failure: Option<&BTreeMap<u64, u64>>,
 ) -> Result<FunctionGraph> {
+    let space_end = if isa == InstructionSet::X86_16 && source.dos_interrupts() {
+        DOS_ADDRESS_SPACE_END
+    } else {
+        isa.address_space_end()
+    };
     if limits.max_instructions == 0 || limits.max_blocks == 0 {
         bail!("analysis limits must be positive");
     }
@@ -9317,7 +9460,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
             "analysis limits exceed hard ceilings of {HARD_MAX_INSTRUCTIONS} instructions and {HARD_MAX_BLOCKS} blocks"
         );
     }
-    if entry >= isa.address_space_end() || !source.is_executable_address(entry) {
+    if entry >= space_end || !source.is_executable_address(entry) {
         bail!("0x{entry:x} is not in file-backed executable memory");
     }
     if !isa.is_aligned(entry) {
@@ -9371,7 +9514,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     let ppu_symbol_end = if matches!(isa, InstructionSet::Cell(crate::cell_decode::CellIsa::Ppu)) {
         source
             .ppu_symbol_end(entry)
-            .filter(|&end| end > entry && end <= isa.address_space_end() && isa.is_aligned(end))
+            .filter(|&end| end > entry && end <= space_end && isa.is_aligned(end))
     } else {
         None
     };
@@ -9386,6 +9529,12 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     // stay a function of the image and the target alone.
     let tindex_changes = RENDER_TEXT && tindex_changes::active();
     let is_power = matches!(isa, InstructionSet::Power(_));
+    // Real-mode x86 code shares the trailing bytes of a relocatable word
+    // with the instruction a branch into them decodes, so the two streams
+    // overlap on purpose (e.g. a `mov dx,[disp16]` whose last displacement
+    // byte is `inc di`). Keep both streams under the DOS profile.
+    let overlaps_x86_16 =
+        profile == AnalysisProfile::DosServices && isa == InstructionSet::X86_16;
     let enable_thumb_it = arm_mode == Some(ArmMode::Thumb)
         && matches!(
             profile,
@@ -9429,18 +9578,30 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
     let arm32_extra_loads = arm32_extra_loads::active();
     let riscv_plt_jumps = riscv_plt_jumps::active();
     let mut saw_thumb_it = false;
+    // The register facts a DOS service reads, one instruction at a time.
+    // `InstructionInfoFactory` describes what an instruction writes, so it
+    // is built once for the traversal rather than once per instruction.
+    let mut dos_service_info = iced_x86::InstructionInfoFactory::new();
 
     'work: while let Some(start) = queue.pop_front() {
         if decoded.slots.contains_key(&start) || source.already_decoded(start) {
             continue;
         }
         if let Some(owner) = covering_instruction(&decoded, start) {
-            partial = true;
-            push_warning(
-                &mut warnings,
-                format!("branch target 0x{start:x} enters instruction at 0x{owner:x}"),
-            );
-            continue;
+            if overlaps_x86_16 {
+                // Both streams end at the covering instruction's end (or an
+                // overlapping stream continues from it): a block starts there.
+                if let Some(end) = instruction_end(&decoded, owner) {
+                    leaders.insert(end);
+                }
+            } else {
+                partial = true;
+                push_warning(
+                    &mut warnings,
+                    format!("branch target 0x{start:x} enters instruction at 0x{owner:x}"),
+                );
+                continue;
+            }
         }
         if leaders.len() > limits.max_blocks {
             partial = true;
@@ -9465,6 +9626,16 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
         // highest was looked for. The path itself adds none behind it.
         let mut free_until = 0;
         let mut dos_ah = crate::mz::Ah::default();
+        // A block starts with whatever every path that reaches it proves, in
+        // the second pass of a DOS analysis; otherwise nothing is known,
+        // because whatever wrote `AX` or `DX` is on a path this walk did not
+        // follow.
+        let mut dos_arguments = if profile == AnalysisProfile::DosServices {
+            crate::dos_service::entry_facts_at(start)
+        } else {
+            None
+        }
+        .unwrap_or_default();
         loop {
             if source.already_decoded(cursor) {
                 break;
@@ -9476,7 +9647,9 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 }
                 break;
             }
-            if let Some(owner) = covering_instruction(&decoded, cursor) {
+            if let Some(owner) = covering_instruction(&decoded, cursor)
+                && !(overlaps_x86_16 && cursor == start)
+            {
                 partial = true;
                 push_warning(
                     &mut warnings,
@@ -9506,7 +9679,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                 );
                 break;
             }
-            if cursor >= isa.address_space_end() || !source.is_executable_address(cursor) {
+            if cursor >= space_end || !source.is_executable_address(cursor) {
                 partial = true;
                 push_warning(
                     &mut warnings,
@@ -9516,8 +9689,8 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
             }
             let mut read_end = source
                 .decode_window_end(cursor)
-                .map_or(isa.address_space_end(), |end| {
-                    end.min(isa.address_space_end())
+                .map_or(space_end, |end| {
+                    end.min(space_end)
                 });
             if let Some(end) = ppu_symbol_end {
                 read_end = read_end.min(end);
@@ -9589,6 +9762,7 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     stop_path = true;
                     break;
                 }
+                let mut overlaps = false;
                 if current <= highest_decoded_byte && current >= free_until {
                     if decoded.slots.contains_key(&current) {
                         if let Some(slot) = thumb_it.slot_at(current) {
@@ -9605,15 +9779,19 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         break;
                     }
                     if let Some(owner) = covering_instruction(&decoded, current) {
-                        partial = true;
-                        push_warning(
-                            &mut warnings,
-                            format!(
-                                "control flow at 0x{current:x} enters instruction at 0x{owner:x}"
-                            ),
-                        );
-                        stop_path = true;
-                        break;
+                        if overlaps_x86_16 && current == start && !advanced {
+                            overlaps = true;
+                        } else {
+                            partial = true;
+                            push_warning(
+                                &mut warnings,
+                                format!(
+                                    "control flow at 0x{current:x} enters instruction at 0x{owner:x}"
+                                ),
+                            );
+                            stop_path = true;
+                            break;
+                        }
                     }
                     free_until = decoded.slots.next_after(current).unwrap_or(u64::MAX);
                 }
@@ -9642,22 +9820,31 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         current.saturating_add(length as u64),
                     )
                 {
-                    if let Some(slot) = thumb_it.slot_at(current) {
-                        mark_thumb_it_conflict(
-                            &mut decoded,
-                            &mut calls,
-                            owner,
-                            slot,
+                    if overlaps_x86_16 && leaders.contains(&owner) {
+                        overlaps = true;
+                        if let Some(end) = instruction_end(&decoded, owner) {
+                            leaders.insert(end);
+                        }
+                    } else {
+                        if let Some(slot) = thumb_it.slot_at(current) {
+                            mark_thumb_it_conflict(
+                                &mut decoded,
+                                &mut calls,
+                                owner,
+                                slot,
+                                &mut warnings,
+                            );
+                        }
+                        partial = true;
+                        push_warning(
                             &mut warnings,
+                            format!(
+                                "instruction at 0x{current:x} overlaps instruction at 0x{owner:x}"
+                            ),
                         );
+                        stop_path = true;
+                        break;
                     }
-                    partial = true;
-                    push_warning(
-                        &mut warnings,
-                        format!("instruction at 0x{current:x} overlaps instruction at 0x{owner:x}"),
-                    );
-                    stop_path = true;
-                    break;
                 }
                 let next = instruction.next_ip(current);
                 let source_bytes = &bytes[position..position + length];
@@ -9851,7 +10038,10 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     Some(_) if dos_label.is_some() => dos_label.unwrap_or_default(),
                     Some(flow) => match flow {
                         FlowControl::Next
-                            if matches!(profile, AnalysisProfile::DosSystem)
+                            if matches!(
+                                profile,
+                                AnalysisProfile::DosSystem | AnalysisProfile::DosServices
+                            )
                                 && isa == InstructionSet::X86_16
                                 && matches!(&instruction, DecodedInstruction::X86_16(i)
                                 if i.code() == iced_x86::Code::Hlt) =>
@@ -10015,6 +10205,20 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                                 );
                                 successors.sort_unstable();
                                 successors.dedup();
+                                if crate::dos_switch::open_selector(&dispatch.evidence) {
+                                    // The rows prove which destinations are
+                                    // code, not that the selector reaches only
+                                    // them: report the function partial.
+                                    partial = true;
+                                    push_warning(
+                                        &mut warnings,
+                                        format!(
+                                            "conditional static-image dispatch at 0x{current:x} through a CS word table at 0x{:x} lists {} mapped targets; runtime table stability/CS state and exhaustive target coverage are not proved",
+                                            dispatch.evidence.table_address,
+                                            dispatch.evidence.entries.len()
+                                        ),
+                                    );
+                                }
                                 jump_table = Some(Box::new(dispatch.evidence.clone()));
                             } else if let Some(target) =
                                 register_branches::target::<RENDER_TEXT>(current)
@@ -10185,26 +10389,67 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         FlowControl::Interrupt | FlowControl::Exception => {
                             // `INT imm8` in a real-mode DOS image: ia.sinc
                             // models the instruction as a call through the
-                            // interrupt vector table, and DOS's own services
-                            // return to the instruction after it. The vector
-                            // is not in the file, so the successor is the
-                            // fall-through. `INT 20h` terminates the program,
-                            // so it keeps ending the block.
-                            if source.dos_interrupts()
-                                && isa == InstructionSet::X86_16
-                                && matches!(&instruction, DecodedInstruction::X86_16(i)
-                                    if crate::x86_16::is_dos_service_interrupt(i))
-                            {
-                                successors.push(next);
-                                "next"
-                            } else {
-                                partial = true;
-                                push_warning(
-                                    &mut warnings,
-                                    format!("interrupt or exception at 0x{current:x}"),
-                                );
-                                stop = true;
-                                "trap"
+                            // interrupt vector table. Which service it is
+                            // depends on `AH`, and a DOS service returns to
+                            // the instruction after the interrupt, so the
+                            // vector - which is not in the file - is not the
+                            // successor: the fall-through is.
+                            let x86_16 = match (&instruction, isa) {
+                                (DecodedInstruction::X86_16(i), InstructionSet::X86_16)
+                                    if source.dos_interrupts() =>
+                                {
+                                    Some(i)
+                                }
+                                _ => None,
+                            };
+                            match x86_16 {
+                                // v137 and later read the service number.
+                                Some(i) if profile == AnalysisProfile::DosServices => {
+                                    match crate::dos_service::classify(i, &dos_arguments) {
+                                        // An `INT` this module does not name:
+                                        // it reaches a handler that is not in
+                                        // the file, so the block cannot be
+                                        // followed past it.
+                                        crate::dos_service::Service::NotDos => {
+                                            partial = true;
+                                            push_warning(
+                                                &mut warnings,
+                                                format!("interrupt or exception at 0x{current:x}"),
+                                            );
+                                            stop = true;
+                                            "trap"
+                                        }
+                                        // RBIL `INT 20`, `INT 21/AH=00h`,
+                                        // `31h` and `4Ch`: the program ends
+                                        // here, so no byte after the `INT`
+                                        // is on a reachable path.
+                                        service if service.terminates() => {
+                                            stop = true;
+                                            "trap"
+                                        }
+                                        _ => {
+                                            successors.push(next);
+                                            "next"
+                                        }
+                                    }
+                                }
+                                // A plan from v130 to v136 holds no service
+                                // number: every `INT imm8` but `INT 20h`
+                                // returns, and `INT 20h` ends the block with
+                                // the warning those plans published.
+                                Some(i) if crate::x86_16::is_dos_service_interrupt(i) => {
+                                    successors.push(next);
+                                    "next"
+                                }
+                                _ => {
+                                    partial = true;
+                                    push_warning(
+                                        &mut warnings,
+                                        format!("interrupt or exception at 0x{current:x}"),
+                                    );
+                                    stop = true;
+                                    "trap"
+                                }
                             }
                         }
                         FlowControl::XbeginXabortXend => {
@@ -10248,6 +10493,15 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                         }
                     }
                 };
+                if source.dos_interrupts()
+                    && isa == InstructionSet::X86_16
+                    && let DecodedInstruction::X86_16(i) = &instruction
+                {
+                    // Applied after the classification above, which reads
+                    // the state the instructions before this one left. A
+                    // branch keeps the values a successor block reads.
+                    dos_arguments.step_across(i, &mut dos_service_info);
+                }
                 if stop && !leaves {
                     for &target in &successors {
                         if let Some(warning) = outside_window_warning(target) {
@@ -10304,6 +10558,11 @@ fn seeded_graph<const RENDER_TEXT: bool, const DEFER_TEXT: bool, const GBA: bool
                     highest_decoded_byte.max(current.saturating_add(length as u64 - 1));
                 advanced = true;
                 cursor = next;
+                if overlaps && !stop {
+                    // Both instruction streams of the overlap end here; the
+                    // block boundary keeps each path's successor a block.
+                    leaders.insert(next);
+                }
 
                 if stop {
                     stop_path = true;
@@ -10739,6 +10998,13 @@ fn covering_instruction(decoded: &DecodedInstructions, address: u64) -> Option<u
         }
     }
     None
+}
+
+/// The address after the instruction starting at `start`.
+fn instruction_end(decoded: &DecodedInstructions, start: u64) -> Option<u64> {
+    let slot = decoded.slots.get(&start)?;
+    let instruction = decoded.records[slot].as_ref()?;
+    Some(start.saturating_add(u64::from(instruction.size)))
 }
 
 /// In the layout zword made of a relocatable ARM object: the relocation
@@ -11960,7 +12226,8 @@ mod tests {
     fn dos_decoder_uses_real_mode_bounds_and_ghidra_branch_targets() {
         let isa = InstructionSet::for_format(crate::dos::FORMAT, crate::dos::ARCHITECTURE).unwrap();
         assert!(isa == InstructionSet::X86_16);
-        assert_eq!(isa.address_space_end(), 0x10_fff0);
+        assert_eq!(isa.address_space_end_for(crate::dos::FORMAT), 0x10_fff0);
+        assert_eq!(isa.address_space_end_for(crate::ne::FORMAT), 1 << 32);
         assert_eq!(isa.max_instruction_bytes(), 15);
         for (bytes, target) in [
             (&[0xeb, 0xe0][..], 0xffe2),

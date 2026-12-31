@@ -304,6 +304,10 @@ pub enum AssumptionKind {
     /// A store-exclusive retried until it succeeds (LDXR/STXR loop) is the
     /// store of its successful iteration, with status 0; see `atomic`.
     ExclusiveStoreSucceeds,
+    /// A returning real-mode CALL keeps SP, BP, SI, DI, DS, ES, SS, CS and
+    /// DF (Ghidra x86-16 `__cdecl16` unaffected list), and an `INT` keeps SP,
+    /// SS and CS; see `ssa_build::real_mode_call_boundary`.
+    RealModeCallState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -757,6 +761,20 @@ pub enum RetLoc {
     /// holding a value the function wrote, outside the shown result
     /// (`m68k_results`): it may be a result, and the text names it.
     Left(VarId),
+    /// The low 16 bits of EAX at a real-mode near return
+    /// (`profile::DOS_REAL_MODE_EXIT_STATE`): machine state a 16-bit caller
+    /// may read afterwards, observed because this function wrote it on every
+    /// path to the return. This is not a result: it adds no return type to
+    /// the summary or the C declaration and claims no calling convention.
+    Machine(VarId),
+    /// The low 8 bits of EAX at a real-mode near return
+    /// (`profile::DOS_REAL_MODE_AL_EXIT`): machine state a 16-bit caller may read
+    /// afterwards, observed when every path leaves `AL` as the entry value or
+    /// as a value this body computed from it, and `AH` is the entry value on
+    /// every path. It is the narrower observation `Machine` cannot make: the
+    /// body wrote part of the low word, not all of it. It is not a result and
+    /// not an ABI, exactly as `Machine` is not.
+    MachineAl(VarId),
 }
 
 impl RetLoc {
@@ -768,7 +786,9 @@ impl RetLoc {
             | Self::Preserved(var)
             | Self::Live(var)
             | Self::Second(var)
-            | Self::Left(var) => var,
+            | Self::Left(var)
+            | Self::Machine(var)
+            | Self::MachineAl(var) => var,
         }
     }
 }
@@ -1594,18 +1614,36 @@ impl Function {
     /// [`Self::var_name`], borrowed where the name is stored or constant.
     pub fn var_name_ref(&self, var: VarId) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
-        match self.vars.get(usize::from(var)).map(|var| &var.variable) {
-            Some(Variable::Register { root }) => Cow::Borrowed(crate::ir::shown_root(root)),
-            Some(Variable::SegmentBase { segment }) => Cow::Owned(format!("{segment}_base")),
-            Some(Variable::Flags) => Cow::Borrowed("flags"),
-            Some(Variable::Nzcv) => Cow::Borrowed("nzcv"),
-            Some(Variable::Memory) => Cow::Borrowed("memory"),
-            Some(Variable::DirectionFlag) => Cow::Borrowed("df"),
-            Some(Variable::X86ControlFlag { flag }) => Cow::Borrowed(match flag {
-                crate::ir::X86ControlFlag::Interrupt => "if_flag",
-                crate::ir::X86ControlFlag::Trap => "tf_flag",
-                crate::ir::X86ControlFlag::NestedTask => "nt_flag",
-            }),
+        match self.vars.get(usize::from(var)) {
+            Some(Var {
+                variable: Variable::Register { root },
+                bits: 16,
+                ..
+            }) if matches!(root.as_str(), "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp") => {
+                Cow::Borrowed(match root.as_str() {
+                    "eax" => "ax",
+                    "ebx" => "bx",
+                    "ecx" => "cx",
+                    "edx" => "dx",
+                    "esi" => "si",
+                    "edi" => "di",
+                    "ebp" => "bp",
+                    _ => "sp",
+                })
+            }
+            Some(Var { variable, .. }) => match variable {
+                Variable::Register { root } => Cow::Borrowed(crate::ir::shown_root(root)),
+                Variable::SegmentBase { segment } => Cow::Owned(format!("{segment}_base")),
+                Variable::Flags => Cow::Borrowed("flags"),
+                Variable::Nzcv => Cow::Borrowed("nzcv"),
+                Variable::Memory => Cow::Borrowed("memory"),
+                Variable::DirectionFlag => Cow::Borrowed("df"),
+                Variable::X86ControlFlag { flag } => Cow::Borrowed(match flag {
+                    crate::ir::X86ControlFlag::Interrupt => "if_flag",
+                    crate::ir::X86ControlFlag::Trap => "tf_flag",
+                    crate::ir::X86ControlFlag::NestedTask => "nt_flag",
+                }),
+            },
             None => Cow::Owned(format!("var{var}")),
         }
     }

@@ -311,6 +311,15 @@ pub enum CandidateEvidence {
         #[serde(flatten)]
         witness: Box<MachoObjcTailStubEvidence>,
     },
+    /// An `INT 21/AH=25h` (`SET INTERRUPT VECTOR`) in decoded real-mode DOS
+    /// code names a handler the file does not otherwise point at: `DS:DX`
+    /// addresses it. The interrupt is observed; the handler is inferred
+    /// from the DOS contract only when DS and DX are proven on this path.
+    /// Unknown segment provenance does not create a candidate. Inferred.
+    DosVectorRegistration {
+        #[serde(flatten)]
+        witness: Box<DosVectorRegistrationEvidence>,
+    },
     /// A function start the user defined for this binary
     /// (crate::function_definitions). Not observed and not inferred.
     UserDefinition,
@@ -389,6 +398,22 @@ pub struct XbeExportNameEvidence {
     pub file_offset: u64,
     pub pointer_file_offset: u64,
     pub ordinal_file_offset: u64,
+}
+
+/// Where a `SET INTERRUPT VECTOR` of [`CandidateEvidence::DosVectorRegistration`]
+/// was decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DosVectorRegistrationEvidence {
+    /// The `INT 21h` that installs the handler.
+    pub source: u64,
+    /// Proven DS linear base: the address `DX` is relative to.
+    pub code_base: u64,
+    /// `DX`, the handler's offset in that code segment.
+    pub handler_offset: u16,
+    /// `AL`, the vector the handler is installed on, when the path that
+    /// reaches the `INT` proves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,7 +534,9 @@ pub(crate) fn native_entry_candidate(image: &Image) -> Result<Option<FunctionCan
         return Ok(None);
     };
     let Some(address) = image.native_entry().filter(|&address| {
-        address != 0 && address < isa.address_space_end() && image.is_executable_address(address)
+        address != 0
+            && address < isa.address_space_end_for(&image.info.format)
+            && image.is_executable_address(address)
     }) else {
         return Ok(None);
     };
@@ -604,6 +631,7 @@ pub fn discover(image: &Image, limits: DiscoveryLimits) -> Discovery {
     discover_with_decoded(image, limits).0
 }
 
+#[derive(Clone)]
 pub(crate) struct DiscoveryPolicy {
     pub xbe_exports: bool,
     pub elf_plt: bool,
@@ -654,6 +682,17 @@ pub(crate) struct DiscoveryPolicy {
     pub own_address_reads: bool,
     /// v197 sweep discovery only. Function and code indexes retain v134.
     pub arm32_thumb_calls: bool,
+    /// Classify a real-mode DOS `INT 21h` by its `AH` service number
+    /// (`crate::dos_service`), so `AH=00h`, `31h` and `4Ch` end the run at
+    /// the interrupt and `AH=25h` seeds the handler `DX` names (sweep v137
+    /// on). Off in a plan from v130 to v136, which reads no service number:
+    /// every `INT imm8` but `INT 20h` returns there.
+    ///
+    /// On, a DOS image is walked twice: a probe pass that keeps every `INT`
+    /// a returning call records what each edge into an address proves, and
+    /// the plan's pass then starts each run with the facts every recorded
+    /// path agrees on. See [`DosPass`].
+    pub dos_services: bool,
     /// Follow ARM32 literal pool pointers in raw firmware (sweep v146), and
     /// since 0.2.7 in its indexes ([`DiscoveryPolicy::for_index`]).
     pub arm32_literal_pools: bool,
@@ -758,6 +797,7 @@ impl DiscoveryPolicy {
         arm32_extra_loads: true,
         own_address_reads: true,
         arm32_thumb_calls: false,
+        dos_services: true,
         arm32_literal_pools: false,
         arm32_raw_tables: false,
         arm32_raw_system: false,
@@ -925,7 +965,97 @@ fn discover_with_decoded_policy(
     } else {
         None
     };
-    discover_core(image, limits, macho, pe_go, warnings, policy, index_ranges)
+    // A real-mode DOS image's service facts cross block boundaries, and a
+    // join needs the graph that reaches it. The probe pass decodes with every
+    // `INT` a returning call, so its edges are a superset of the plan's, and
+    // it only records what each of them proves. A DOS image has no Mach-O or
+    // PE metadata, so that pass starts from the same seeds with `None`.
+    if policy.dos_services
+        && crate::dos::is_format(&image.info.format)
+        && InstructionSet::for_image(image) == Some(InstructionSet::X86_16)
+    {
+        // The probe's run starts are the previous iteration's joins. A fact
+        // therefore has to cross one run boundary per iteration; the walk
+        // stops at a fixed point, and a bound keeps a pathological graph from
+        // walking the image without end. Proven termination can remove probe
+        // edges, so do not assume the set only grows. A non-settled result
+        // disables cross-block propagation rather than trusting an intermediate
+        // iteration. Limits apply per pass (at most six probes plus apply).
+        const MAX_FACT_PASSES: usize = 6;
+        let inherited_warnings = warnings.len();
+        let mut facts = crate::dos_service::EntryFacts::new();
+        let mut settled = false;
+        let mut rejected_probe_warning = None;
+        for pass in 0..MAX_FACT_PASSES {
+            let mut incoming = Vec::new();
+            let (probe, _) = discover_core(
+                image,
+                limits,
+                None,
+                None,
+                warnings.clone(),
+                policy.clone(),
+                None,
+                DosPass::Probe {
+                    incoming: &mut incoming,
+                    facts: &facts,
+                },
+            );
+            // Facts from a truncated or otherwise uncertain graph are not
+            // proofs: a missing predecessor could invalidate any constant at
+            // its join. Unexplored byte ranges alone may be data and do not
+            // make the reached graph incomplete. Limits, undecodable or
+            // overlapping paths and unresolved successors are reported as
+            // warnings and disable propagation; the image's own format notes
+            // are inherited and say nothing about this walk.
+            if probe.warnings.len() != inherited_warnings {
+                rejected_probe_warning = probe.warnings.iter()
+                    .find(|warning| !warnings.contains(warning)).cloned();
+                settled = false;
+                break;
+            }
+            let next = crate::dos_service::entry_facts_from(&incoming);
+            let converged = next == facts;
+            facts = next;
+            if converged {
+                settled = true;
+                break;
+            }
+            if pass + 1 == MAX_FACT_PASSES {
+                settled = false;
+            }
+        }
+        if !settled {
+            warnings.push(match rejected_probe_warning {
+                Some(reason) => format!(
+                    "DOS service probe was rejected ({reason}); cross-block service arguments are not used"
+                ),
+                None => "DOS service facts did not settle; cross-block service arguments are not used"
+                    .to_owned(),
+            });
+        }
+        let facts = settled.then_some(facts);
+        return discover_core(
+            image,
+            limits,
+            macho,
+            pe_go,
+            warnings,
+            policy,
+            index_ranges,
+            DosPass::Apply(facts.as_ref()),
+        );
+    }
+    discover_core(
+        image,
+        limits,
+        macho,
+        pe_go,
+        warnings,
+        policy,
+        index_ranges,
+        DosPass::Off,
+    )
 }
 
 fn valid_limits(limits: DiscoveryLimits) -> bool {
@@ -950,8 +1080,29 @@ fn discover_with_metadata(
         warnings,
         DiscoveryPolicy::CURRENT,
         None,
+        DosPass::Off,
     )
     .0
+}
+
+/// What one discovery pass does with DOS service facts
+/// (`crate::dos_service`).
+enum DosPass<'a> {
+    /// No DOS service tracking: not a real-mode DOS image, or a plan from
+    /// v130 to v136.
+    Off,
+    /// Keep every `INT` a returning call, and record what every edge into an
+    /// address proves. No service is classified, so the edges are a
+    /// superset of the plan's. `facts` are the previous iteration's join, so
+    /// a run that starts at a branch target begins with what every recorded
+    /// path into it proved; `incoming` collects this iteration's edges.
+    Probe {
+        incoming: &'a mut Vec<(u64, Option<crate::dos_service::Arguments>)>,
+        facts: &'a crate::dos_service::EntryFacts,
+    },
+    /// Classify services. Complete probes supply facts for every instruction
+    /// entry; `None` conservatively disables cross-block facts.
+    Apply(Option<&'a crate::dos_service::EntryFacts>),
 }
 
 fn discover_core(
@@ -962,6 +1113,7 @@ fn discover_core(
     warnings: Vec<String>,
     mut policy: DiscoveryPolicy,
     index_ranges: Option<&mut Vec<ExecutableRange>>,
+    dos_pass: DosPass<'_>,
 ) -> (Discovery, DecodedSet) {
     let mut ranges = executable_ranges(image);
     let overlaps = ranges.windows(2).any(|pair| pair[0].end > pair[1].start);
@@ -1173,6 +1325,11 @@ fn discover_core(
                 "elf" | "raw_firmware" | crate::gba::FORMAT
             ),
         own_address_reads: policy.own_address_reads,
+        dos_pass,
+        // Whether each direct callee proven here leaves DS unchanged. Cached
+        // because one helper is called from many sites and its graph is
+        // analysed once per traversal.
+        dos_callee_ds: BTreeMap::new(),
         arm32_literal_pools: policy.arm32_literal_pools
             && image.info.format == "raw_firmware"
             && isa.arm_mode().is_some()
@@ -2251,6 +2408,11 @@ struct Traversal<'a> {
     arm32_extra_loads: bool,
     /// [`DiscoveryPolicy::own_address_reads`].
     own_address_reads: bool,
+    /// What this pass does with DOS service facts.
+    dos_pass: DosPass<'a>,
+    /// Direct callees proven not to write `DS` (`dos_service::function_preserves_ds`),
+    /// by call target.
+    dos_callee_ds: BTreeMap<u64, bool>,
     arm32_literal_pools: bool,
     /// v134 discovery of an ARM32 ELF: the direct branches of decoded code,
     /// as (branch, target, mode of the code), in traversal order, for
@@ -2356,6 +2518,77 @@ impl Traversal<'_> {
         }
     }
 
+    /// Whether this pass reads DOS service facts at all.
+    fn dos_enabled(&self) -> bool {
+        !matches!(self.dos_pass, DosPass::Off)
+    }
+
+    /// Whether this pass classifies `INT 21h` by its `AH`. The probe pass
+    /// does too: a service the path proves terminating has no fall-through,
+    /// so following one would add a path the program cannot take. A service
+    /// whose `AH` is not proven still returns, which keeps the probe a
+    /// superset of every path the plan can take.
+    fn dos_reads_services(&self) -> bool {
+        matches!(self.dos_pass, DosPass::Probe { .. } | DosPass::Apply(_))
+    }
+
+    /// Whether this pass turns a registration into a candidate. Only the
+    /// plan's pass does; the probe only needs the edge facts.
+    fn dos_registers_handlers(&self) -> bool {
+        matches!(self.dos_pass, DosPass::Apply(_))
+    }
+
+    /// The facts every recorded path into `address` proves, when this pass
+    /// classifies with them.
+    fn dos_entry_state(&self, address: u64) -> Option<crate::dos_service::Arguments> {
+        match &self.dos_pass {
+            DosPass::Probe { facts, .. } | DosPass::Apply(Some(facts)) => {
+                facts.get(&address).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the direct call at `cursor` provably leaves `DS` unchanged.
+    ///
+    /// Only a near call with a mapped target is considered. The target's own
+    /// graph (`crate::dos_service::function_preserves_ds`) decides; an
+    /// unresolvable target, a call the analyzer bounds out of, or a callee
+    /// that writes `DS` keeps the conservative "unknown" result.
+    fn dos_call_preserves_ds(&mut self, instruction: &DecodedInstruction, cursor: u64) -> bool {
+        let Some(target) = instruction.direct_target(cursor) else {
+            return false;
+        };
+        if !self.is_executable(target) {
+            return false;
+        }
+        if let Some(&preserves) = self.dos_callee_ds.get(&target) {
+            return preserves;
+        }
+        // Summary decoding has its own bounds and must not multiply work by
+        // every call target in a large input. Refusing further summaries only
+        // loses facts; it cannot invent a preserved DS value.
+        const MAX_CALLEE_DS_SUMMARIES: usize = 64;
+        if self.dos_callee_ds.len() >= MAX_CALLEE_DS_SUMMARIES {
+            return false;
+        }
+        let preserves = crate::dos_service::function_preserves_ds(self.image, target);
+        self.dos_callee_ds.insert(target, preserves);
+        preserves
+    }
+
+    /// Records what the edge now being followed proves about `address`.
+    /// `None` marks a path whose registers a call or an ABI decides.
+    fn record_dos_incoming(
+        &mut self,
+        address: u64,
+        state: Option<crate::dos_service::Arguments>,
+    ) {
+        if let DosPass::Probe { incoming, .. } = &mut self.dos_pass {
+            incoming.push((address, state));
+        }
+    }
+
     fn candidate(
         &mut self,
         address: u64,
@@ -2383,6 +2616,10 @@ impl Traversal<'_> {
         evidence: CandidateEvidence,
         isa: InstructionSet,
     ) {
+        // A metadata seed or a call target is entered with registers this
+        // dataflow does not describe: the loader or the call decides them.
+        // Poison any branch fact the probe recorded for the address.
+        self.record_dos_incoming(address, None);
         if address >= isa.address_space_end()
             || (self.code_ranges.is_some() && self.code_range_end(address).is_none())
         {
@@ -2488,6 +2725,11 @@ impl Traversal<'_> {
 
     fn traverse_pending(&mut self) -> Option<u64> {
         let image = self.image;
+        // The register facts a DOS `INT 21h` reads, one instruction at a
+        // time. Built once per call: describing an instruction's writes is
+        // the only thing it is for, and a factory per instruction costs more
+        // than the traversal around it.
+        let mut dos_service_info = iced_x86::InstructionInfoFactory::new();
         while let Some((mut cursor, confidence, isa)) = self.pending.pop_front() {
             let mut dos_ah = crate::mz::Ah::default();
             let code_end = self.code_range_end(cursor);
@@ -2511,7 +2753,57 @@ impl Traversal<'_> {
             // branches are not recorded as branch-start evidence
             // (`Traversal::seed_arm32_crossing_branches`).
             let mut after_call = arm32_tail_calls && self.arm32_after_call.contains(&cursor);
+            // A real-mode DOS image's services are the one place this
+            // traversal reads a register value. Only a plan from v137 reads
+            // them, and it starts each run with the facts every recorded
+            // path into it proves; a run at the image entry uses the loader's
+            // state.
+            let dos_enabled = self.dos_enabled()
+                && isa == InstructionSet::X86_16
+                && crate::dos::is_format(&self.image.info.format);
+            let entry_cs = (Some(cursor) == self.image.native_entry())
+                .then(|| crate::dos_service::code_base(&self.image))
+                .flatten();
+            let entry_ds = if self.image.info.format == crate::dos::com::FORMAT {
+                entry_cs
+            } else {
+                None
+            };
+            let loader_state =
+                crate::dos_service::Arguments::with_segment_bases(entry_cs, entry_ds);
+            let mut dos_arguments = if dos_enabled && Some(cursor) != self.image.native_entry() {
+                self.dos_entry_state(cursor).unwrap_or_default()
+            } else {
+                loader_state
+            };
+            let mut first_dos_entry = true;
             loop {
+                // Record fallthrough as well as explicit branch entries before
+                // an already-decoded start ends this run. In the apply pass,
+                // intersect a linear path with all probe predecessors whenever
+                // it crosses such an entry. An absent fact is an unknown root
+                // or a disagreement, and therefore clears the path state.
+                if dos_enabled {
+                    if matches!(self.dos_pass, DosPass::Probe { .. }) {
+                        // The first instruction of a run is not an edge: a
+                        // branch or call predecessor recorded this address
+                        // already, and the run starts from the join those
+                        // edges prove. Recording the run's own (initially
+                        // empty) state there would make that empty state a
+                        // predecessor and destroy the proven fact.
+                        if !first_dos_entry {
+                            self.record_dos_incoming(cursor, Some(dos_arguments));
+                        }
+                    } else if !first_dos_entry
+                        && matches!(self.dos_pass, DosPass::Apply(Some(_)))
+                    {
+                        dos_arguments = self
+                            .dos_entry_state(cursor)
+                            .map(|entry| dos_arguments.meet(&entry))
+                            .unwrap_or_default();
+                    }
+                    first_dos_entry = false;
+                }
                 let in_slot = thumb_it.slot_at(cursor).is_some();
                 if isa == InstructionSet::Arm32(crate::arm32::ArmMode::Thumb)
                     && !in_slot
@@ -2891,6 +3183,11 @@ impl Traversal<'_> {
                                 self.observe_objc_tail_stub(cursor, target);
                             }
                             self.enqueue(target, confidence, isa);
+                            // A direct branch changes no register: what the
+                            // run knows here holds at its target too.
+                            if dos_enabled {
+                                self.record_dos_incoming(target, Some(dos_arguments));
+                            }
                         } else {
                             self.warnings.insert(if direct_target.is_some() {
                                 if isa == InstructionSet::R5900 {
@@ -2931,12 +3228,60 @@ impl Traversal<'_> {
                         break;
                     }
                     // `INT imm8` in a real-mode DOS image: a call through the
-                    // interrupt vector table, which the file does not declare,
-                    // so the service returns to the next instruction and
-                    // traversal continues there. `INT 20h` terminates the
-                    // program and keeps ending the block.
+                    // interrupt vector table, which the file does not declare.
+                    // Whether it returns depends on the service, which is
+                    // `AH` rather than the opcode (`crate::dos_service`):
+                    // RBIL `INT 20h` and `INT 21/AH=00h`, `31h` and `4Ch`
+                    // never return, so the run ends at the `INT`. Every other
+                    // service returns to the next instruction, and so does a
+                    // `DOS` interrupt whose `AH` this path cannot prove.
+                    FlowControl::Interrupt | FlowControl::Exception
+                        if self.dos_reads_services()
+                            && matches!(&instruction, DecodedInstruction::X86_16(_)) =>
+                    {
+                        let DecodedInstruction::X86_16(instruction) = &instruction else {
+                            unreachable!("the arm's guard selected an X86_16 instruction");
+                        };
+                        let service = crate::dos_service::classify(instruction, &dos_arguments);
+                        if service == crate::dos_service::Service::NotDos {
+                            break;
+                        }
+                        // `INT 21/AH=25h` installs the handler `DS:DX` names.
+                        // Resolve only a proven DS:DX, never assume DS=CS.
+                        // Unknown DS must not manufacture a callback root.
+                        if self.dos_registers_handlers()
+                            && let crate::dos_service::Service::SetInterruptVector {
+                                vector,
+                                handler_offset: Some(offset),
+                            } = service
+                            && let Some(base) = dos_arguments.handler_base()
+                        {
+                            let handler = base.saturating_add(u64::from(offset));
+                            if self.is_executable(handler) {
+                                self.candidate(
+                                    handler,
+                                    CandidateConfidence::Inferred,
+                                    CandidateEvidence::DosVectorRegistration {
+                                        witness: Box::new(DosVectorRegistrationEvidence {
+                                            source: cursor,
+                                            code_base: base,
+                                            handler_offset: offset,
+                                            vector,
+                                        }),
+                                    },
+                                );
+                            }
+                        }
+                        if service.terminates() {
+                            break;
+                        }
+                    }
+                    // A plan from v130 to v136 holds no service number: every
+                    // `INT imm8` but `INT 20h` returns to the next instruction,
+                    // and `INT 20h` ends the run, as those plans published.
                     FlowControl::Interrupt
-                        if self.isa == InstructionSet::X86_16
+                        if isa == InstructionSet::X86_16
+                            && !self.dos_reads_services()
                             && crate::dos::is_format(&self.image.info.format)
                             && matches!(
                                 &instruction,
@@ -2946,6 +3291,32 @@ impl Traversal<'_> {
                             ) => {}
                     FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => break,
                     FlowControl::Next => {}
+                }
+                if dos_enabled
+                    && let DecodedInstruction::X86_16(x86) = &instruction
+                {
+                    // After the classification above, which reads the state
+                    // the instructions before this one left. A branch keeps
+                    // the values its target block reads. A direct call keeps
+                    // DS only when the callee's own graph proves it leaves DS
+                    // alone; a DOS service keeps it only when its documented
+                    // return surface names no DS value. Otherwise the
+                    // transfer ends what this path knows.
+                    let preserves_ds = match x86.flow_control() {
+                        FlowControl::Call => {
+                            dos_arguments.handler_base().is_some()
+                                && self.dos_call_preserves_ds(&instruction, cursor)
+                        }
+                        FlowControl::Interrupt => {
+                            crate::dos_service::classify(x86, &dos_arguments).preserves_ds()
+                        }
+                        _ => false,
+                    };
+                    dos_arguments.step_across_with_callee(
+                        x86,
+                        &mut dos_service_info,
+                        preserves_ds,
+                    );
                 }
                 lifecycle_landing_pad = (self.isa == InstructionSet::X86 && matches!(&instruction,
                     DecodedInstruction::X86(instruction) if instruction.mnemonic() == Mnemonic::Endbr64)
@@ -4605,7 +4976,8 @@ fn matches_plt_resolver(bytes: &[u8], address: u64, got: u64) -> bool {
 
 fn executable_ranges(image: &Image) -> Vec<ExecutableRange> {
     let address_space_end =
-        InstructionSet::for_image(image).map_or(u64::MAX, InstructionSet::address_space_end);
+        InstructionSet::for_image(image)
+            .map_or(u64::MAX, |isa| isa.address_space_end_for(&image.info.format));
     let mut ranges: Vec<_> = image
         .info
         .segments
@@ -5095,6 +5467,56 @@ mod tests {
     };
 
     use super::*;
+
+    /// Diagnostic only: run the production probe transfer without changing its
+    /// six-pass policy, and distinguish a longer transient from a repeated map.
+    #[test]
+    #[ignore = "requires local SBOPL2 corpus; bounded DOS fact diagnostic"]
+    fn local_sbopl2_dos_fact_iteration_trace() {
+        let image = Image::open(Path::new("F:/test/SGYJ/SBOPL2.COM")).unwrap();
+        let limits = DiscoveryLimits { max_candidates: 128, max_instructions: 20000, max_scan_bytes: 0 };
+        let mut facts = crate::dos_service::EntryFacts::new();
+        let mut history = vec![facts.clone()];
+        let mut outcome = None;
+        for pass in 1..=64 {
+            let mut incoming = Vec::new();
+            let (probe, _) = discover_core(&image, limits, None, None, Vec::new(),
+                DiscoveryPolicy::CURRENT.clone(), None, DosPass::Probe { incoming: &mut incoming, facts: &facts });
+            assert!(probe.warnings.is_empty(), "pass {pass}: {:?}", probe.warnings);
+            let next = crate::dos_service::entry_facts_from(&incoming);
+            let changed: Vec<_> = facts.keys().chain(next.keys()).copied()
+                .collect::<std::collections::BTreeSet<_>>().into_iter()
+                .filter(|address| facts.get(address) != next.get(address)).collect();
+            println!("DOS_FACT_PASS {pass}: facts={} incoming={} candidates={} decoded={} changed={changed:x?}",
+                next.len(), incoming.len(), probe.candidates.len(), probe.decoded_instructions);
+            for address in &changed {
+                println!("DOS_FACT_CHANGE {pass} {address:#x}: {:?} -> {:?}", facts.get(address), next.get(address));
+            }
+            if next == facts {
+                outcome = Some(format!("settled at pass {pass}"));
+                break;
+            }
+            if let Some(previous) = history.iter().position(|old| *old == next) {
+                outcome = Some(format!("cycle at pass {pass}, repeats map {previous}"));
+                break;
+            }
+            history.push(next.clone());
+            facts = next;
+        }
+        println!("DOS_FACT_OUTCOME {}", outcome.as_deref().unwrap_or("not settled within64"));
+        assert_eq!(outcome.as_deref(), Some("settled at pass 8"), "pinned actual-file diagnostic");
+        let (applied, _) = discover_core(&image, limits, None, None, Vec::new(),
+            DiscoveryPolicy::CURRENT.clone(), None, DosPass::Apply(Some(&facts)));
+        let (fallback, _) = discover_core(&image, limits, None, None, Vec::new(),
+            DiscoveryPolicy::CURRENT.clone(), None, DosPass::Apply(None));
+        let applied_json = serde_json::to_value(&applied).unwrap();
+        let fallback_json = serde_json::to_value(&fallback).unwrap();
+        println!("DOS_FACT_APPLY same_discovery={} settled_candidates={} fallback_candidates={} settled_decoded={} fallback_decoded={}",
+            applied_json == fallback_json, applied.candidates.len(), fallback.candidates.len(),
+            applied.decoded_instructions, fallback.decoded_instructions);
+        println!("DOS_FACT_APPLY_SETTLED {}", serde_json::to_string(&applied).unwrap());
+        println!("DOS_FACT_APPLY_FALLBACK {}", serde_json::to_string(&fallback).unwrap());
+    }
 
     fn sectionless_image(entry: u64, machine: u16, code: &[u8]) -> Image {
         sectionless_image_with_unwind(entry, machine, code, None)
@@ -5948,6 +6370,7 @@ mod tests {
                     ..DiscoveryPolicy::CURRENT
                 },
                 None,
+                DosPass::Off,
             )
             .0
         };

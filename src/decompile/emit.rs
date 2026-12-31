@@ -462,6 +462,11 @@ pub fn terminator_operands(
                 None => out.extend(returned(function, values)),
             }
             out.extend(left_for_the_caller(function, values));
+            // The machine-exit-state comment shows this value even though it
+            // is not a C result: the tree must name and print it.
+            out.extend(values.iter().filter_map(|&(loc, value)| {
+                matches!(loc, RetLoc::Machine(_) | RetLoc::MachineAl(_)).then_some(value)
+            }));
         }
         Terminator::TailCall { site, values, .. } => {
             let call = calls.of_block(block);
@@ -899,6 +904,66 @@ pub fn returned_pair_type(function: &Function) -> Option<&'static str> {
             32 => "uint64_t",
             _ => "uint128_t",
         })
+    })
+}
+
+/// The low 16 bits of EAX a real-mode near return leaves as machine state,
+/// with the name the observation prints (`ax`). This is not a result: the
+/// return statement, the summary and the C declaration stay as they were.
+/// Present only when the machine-exit-state layer put a `Machine`
+/// observation in the return.
+pub fn machine_exit(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<(ValueId, String)> {
+    let (var, value) = values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::Machine(var) => Some((var, value)),
+        _ => None,
+    })?;
+    let name = function.var_name(var);
+    Some((
+        value,
+        match name.as_str() {
+            "eax" => "ax".to_owned(),
+            "ebx" => "bx".to_owned(),
+            "ecx" => "cx".to_owned(),
+            "edx" => "dx".to_owned(),
+            "esi" => "si".to_owned(),
+            "edi" => "di".to_owned(),
+            "ebp" => "bp".to_owned(),
+            "esp" => "sp".to_owned(),
+            _ => name,
+        },
+    ))
+}
+
+/// The low 8 bits of EAX a real-mode near return leaves as machine state
+/// (row 140), with the name the observation prints (`al`). As
+/// [`machine_exit`], this is not a result: the return statement, the summary
+/// and the C declaration stay as they were.
+pub fn machine_exit_al(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<(ValueId, String)> {
+    let (var, value) = values.iter().find_map(|&(loc, value)| match loc {
+        RetLoc::MachineAl(var) => Some((var, value)),
+        _ => None,
+    })?;
+    Some((
+        value,
+        match function.var_name(var).as_str() {
+            "eax" | "ax" => "al".to_owned(),
+            name => name.to_owned(),
+        },
+    ))
+}
+
+/// Whether some return of the function prints a pair ([`shown_pair`]):
+/// the function is declared `uint128_t`.
+pub fn returns_pair(function: &Function) -> bool {
+    function.blocks.iter().any(|block| {
+        matches!(&block.term, Terminator::Return { values, .. }
+            if shown_pair(function, values).is_some())
     })
 }
 

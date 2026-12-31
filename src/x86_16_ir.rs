@@ -81,6 +81,36 @@ use super::{
 use crate::analysis::InstructionRecord;
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
 
+/// Whether an x87 ESC instruction can change CPU-visible state.
+fn x87_visible_effect(instruction: &iced_x86::Instruction) -> bool {
+    match instruction.mnemonic() {
+        Mnemonic::Fstsw
+        | Mnemonic::Fnstsw
+        | Mnemonic::Fstcw
+        | Mnemonic::Fnstcw
+        | Mnemonic::Fstenv
+        | Mnemonic::Fnstenv
+        | Mnemonic::Fsave
+        | Mnemonic::Fnsave
+        | Mnemonic::Fnstdw
+        | Mnemonic::Fnstsg
+        | Mnemonic::Fstsg
+        | Mnemonic::Fstdw
+        | Mnemonic::Fcomi
+        | Mnemonic::Fcomip
+        | Mnemonic::Fucomi
+        | Mnemonic::Fucomip
+        | Mnemonic::Fstpnce => true,
+        Mnemonic::Fst
+        | Mnemonic::Fstp
+        | Mnemonic::Fist
+        | Mnemonic::Fistp
+        | Mnemonic::Fisttp
+        | Mnemonic::Fbstp => instruction.op0_kind() == OpKind::Memory,
+        _ => false,
+    }
+}
+
 pub(super) fn lift_record(record: &InstructionRecord) -> InstructionIr {
     lift(
         record, false, false, false, false, false, false, false, false, false, false, false, false,
@@ -724,9 +754,34 @@ fn lift_features(
             "atomic or repeat semantics are not modeled for real mode",
         );
     }
+    let mut prefix_end = 0;
+    while prefix_end < bytes.len()
+        && matches!(
+            bytes[prefix_end],
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+        )
+    {
+        prefix_end += 1;
+    }
+    // D8..DF are the 8086 ESC opcodes: on an 8086 without an 8087 they
+    // change no integer register, flag or memory; with an 8087 they touch
+    // only the floating-point stack and status, which this IR does not model.
+    // Keep forms that write memory, AX or CPU flags opaque.
+    let x87_escape = bytes
+        .get(prefix_end)
+        .is_some_and(|byte| (0xd8..=0xdf).contains(byte));
     let mut status = LiftStatus::Exact;
     let effects = match instruction.flow_control() {
         FlowControl::Next if instruction.mnemonic() == Mnemonic::Nop => vec![Effect::Nop],
+        FlowControl::Next if x87_escape => {
+            if x87_visible_effect(&instruction) {
+                return opaque(
+                    record,
+                    "floating-point state or memory effects are not modeled",
+                );
+            }
+            vec![Effect::Nop]
+        }
         // ia.sinc:3589 `:HLT { goto inst_start; }` and :5165 `:WAIT { }`.
         _ if system && instruction.code() == Code::Hlt => {
             vec![Effect::Branch {
@@ -2255,6 +2310,20 @@ fn lift_count_branch(instruction: &iced_x86::Instruction) -> Result<Vec<Effect>,
         zero_flag,
     });
     Ok(effects)
+}
+
+/// The immediate vector of an `INT imm8` instruction record, or `None` for
+/// any other instruction (including the trap and breakpoint forms the
+/// lifter leaves opaque). The SSA call-site layer uses it to keep the
+/// inputs of the call the lift already records.
+pub(crate) fn interrupt_vector(instruction: &InstructionIr) -> Option<u8> {
+    let mut bytes = [0u8; 15];
+    let length = decode_hex_into(&instruction.bytes, &mut bytes)?;
+    if length == 0 || length != instruction.size as usize {
+        return None;
+    }
+    let decoded = crate::x86_16::decode(&bytes[..length], instruction.address);
+    (decoded.code() == Code::Int_imm8).then(|| decoded.immediate8())
 }
 
 /// `ia.sinc:3703` `:INT imm8 { tmp:1 = imm8; intloc:$(SIZE) = swi(tmp);

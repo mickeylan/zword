@@ -226,6 +226,7 @@ fn split_index_uses_the_disjoint_ranges_of_traversal() {
         warnings,
         DiscoveryPolicy::CURRENT,
         Some(&mut ranges),
+        crate::discovery::DosPass::Off,
     );
     assert_eq!(ranges.len(), 3);
     assert_eq!((ranges[0].start, ranges[0].end), (start, start + 8));

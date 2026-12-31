@@ -643,6 +643,18 @@ impl PassSet {
     }
 }
 
+/// DOS real-mode profile layers, in `SemanticProfile::dos_passes`.
+///
+/// Upstream 0.2.6 assigns every bit of the `u128` pass set to a pass of its
+/// own, and its checks require that profiles below the outputs bits carry
+/// none of the released passes (bits 60 and 89). The DOS layers therefore
+/// live in a separate byte of the profile, not in `PassSet`.
+pub(crate) const DOS_INTERRUPT_INPUTS: u8 = 1 << 0;
+pub(crate) const DOS_INTERRUPT_RESULTS: u8 = 1 << 1;
+pub(crate) const DOS_REAL_MODE_INPUTS: u8 = 1 << 2;
+pub(crate) const DOS_REAL_MODE_EXIT_STATE: u8 = 1 << 3;
+pub(crate) const DOS_REAL_MODE_AL_EXIT: u8 = 1 << 4;
+
 /// A semantic profile id.
 ///
 /// Ids were `u32` until every bit from 0x200000 to 0x80000000 became a lazy
@@ -747,6 +759,8 @@ pub struct SemanticProfile {
     pub ssa_schema: u32,
     pub decompilation_schema: u32,
     pub passes: PassSet,
+    /// DOS real-mode layers (`DOS_*` flags); no upstream profile sets one.
+    pub(crate) dos_passes: u8,
     /// Digest of the embedded prototype database, once a profile uses one.
     pub proto_db: Option<[u8; 32]>,
 }
@@ -884,6 +898,36 @@ impl SemanticProfile {
 
     pub const fn has_explicit_call_arguments(&self) -> bool {
         self.passes.contains(PassSet::EXPLICIT_CALL_ARGUMENTS)
+    }
+
+    /// The profile keeps the pre-instruction inputs of an `INT imm8` call
+    /// as explicit call arguments (`DOS_INTERRUPT_INPUTS`).
+    pub(crate) const fn has_interrupt_inputs(&self) -> bool {
+        self.dos_passes & DOS_INTERRUPT_INPUTS != 0
+    }
+
+    /// The profile names what an `INT imm8` call leaves in a register read
+    /// later as that call's result (`DOS_INTERRUPT_RESULTS`).
+    pub(crate) const fn has_interrupt_results(&self) -> bool {
+        self.dos_passes & DOS_INTERRUPT_RESULTS != 0
+    }
+
+    /// The profile keeps a direct near callee's own body reads as explicit
+    /// call inputs (`DOS_REAL_MODE_INPUTS`).
+    pub const fn has_real_mode_inputs(&self) -> bool {
+        self.dos_passes & DOS_REAL_MODE_INPUTS != 0
+    }
+
+    /// The profile observes the low 16 bits of EAX at a real-mode near
+    /// return as machine exit state (`DOS_REAL_MODE_EXIT_STATE`).
+    pub const fn has_real_mode_exit_state(&self) -> bool {
+        self.dos_passes & DOS_REAL_MODE_EXIT_STATE != 0
+    }
+
+    /// The profile also observes the low 8 bits of EAX at a real-mode near
+    /// return (`DOS_REAL_MODE_AL_EXIT`).
+    pub const fn has_real_mode_al_exit(&self) -> bool {
+        self.dos_passes & DOS_REAL_MODE_AL_EXIT != 0
     }
 
     pub const fn has_aarch64_signed_add(&self) -> bool {
@@ -1728,6 +1772,60 @@ pub const X86_16_ENTER_GROUPED_PROFILE: ProfileId = 128;
 /// The memory `XCHG` family as one locked transaction, and everything row
 /// 125 lifts (schema 104).
 pub const X86_16_MEMORY_EXCHANGE_PROFILE: ProfileId = 129;
+/// `INT imm8` keeps its pre-instruction inputs (`AX`, and `DS:DX` for
+/// `INT 21h`) as explicit call arguments, and names a register a later
+/// instruction reads as that call's result, over the schema 105 lifts of
+/// row 129. The vector still comes from the IVT load at `0:4*vector`; no
+/// handler effect, service contract or ABI is added, and the result value
+/// stays undetermined.
+pub const X86_16_INTERRUPT_INPUTS_PROFILE: ProfileId = 130;
+/// Direct near calls in a 16-bit DOS graph pass the registers the callee's
+/// own body reads before writing them (row 130's passes and
+/// `DOS_REAL_MODE_INPUTS`). The inputs are observed from the callee's
+/// HIR: no calling convention, register list, or DOS service contract is
+/// added, and a callee that is unresolved, partial, or indirect leaves the
+/// call as it was.
+pub const X86_16_HELPER_INPUTS_PROFILE: ProfileId = 131;
+/// Row 131's observed inputs, keeping the consumed bit range through joins.
+/// Separate identity so stored full-register answers are not reused.
+pub const X86_16_NARROW_INPUTS_PROFILE: ProfileId = 132;
+/// Local input reads remain observable in helpers containing direct near calls.
+/// The nested call's effects stay unknown; no recursive ABI is inferred.
+pub const X86_16_LOCAL_INPUTS_PROFILE: ProfileId = 133;
+/// Label locally proven DOS AH4Ch no-fallthrough as termination, not CPU trap.
+pub const X86_16_EXIT_TEXT_PROFILE: ProfileId = 134;
+/// Source-backed normal-DOS service notes; no handler/result assumptions.
+pub const X86_16_SERVICE_NOTES_PROFILE: ProfileId = 135;
+/// Untouched register/segment state proved from complete near leaf bodies.
+pub const X86_16_LEAF_STATE_PROFILE: ProfileId = 136;
+/// Untouched state proved per bit range: a callee that writes only AL leaves
+/// AH (and the rest of EAX) from before the call. Row 136 keeps its
+/// whole-register certificate for replay.
+pub const X86_16_LEAF_SLICES_PROFILE: ProfileId = 137;
+/// Row 137's bit-range certificates, and the address operand of a modeled
+/// `Load` is an explicit entry read: the `DI` of `MOV AH,[DI]` before an
+/// unknown near call is named even though the loaded AH does not survive
+/// the call. The callee's effects, memory and signature stay unknown.
+pub const X86_16_LOAD_ADDRESS_INPUTS_PROFILE: ProfileId = 138;
+/// Row 138's passes, and the low 16 bits of EAX at a real-mode near return
+/// are observed as machine exit state (`RetLoc::Machine`) when the body
+/// wrote them on every path. The observation is printed as a labeled
+/// comment that keeps the branch and memory provenance of the value. It is
+/// not a result and not an ABI: the summary's `Returns`, the C declaration
+/// and every caller's `__result_*` are unchanged. Schema 105 (row 138's
+/// lifts).
+pub const X86_16_MACHINE_EXIT_STATE_PROFILE: ProfileId = 139;
+/// Row 139's passes, and the low 8 bits of EAX at a real-mode near return are
+/// observed as machine exit state (`RetLoc::MachineAl`) when every path
+/// leaves `AL` as the entry value or as arithmetic this body performed on it,
+/// with `AH` the entry value on every path, in a complete exact near leaf.
+/// This is the case row 139's whole-word proof refuses: `0x125b`
+/// (`cmp al,61h; jb; cmp al,7Ah; ja; sub al,20h; ret`) writes `AL` on one
+/// branch only. The observation is again a labeled comment and not a result:
+/// the summary, the `void` declaration and every caller's `__result_*` are
+/// unchanged, and no `AL` calling convention is claimed. Schema 105 (row
+/// 139's lifts).
+pub const X86_16_LEAF_AL_EXIT_PROFILE: ProfileId = 140;
 /// Native ids are below 0x1000; a twin's id is its native row's id plus the
 /// offsets of what it adds. Call-site evidence (0x1000), readability
 /// (0x2000), and explicit call arguments (0x8000) apply to all native rows.
@@ -2224,7 +2322,7 @@ const TABLE_OFFSETS: ProfileId = CALL_SITE_PROFILE_OFFSET
     | QUALIFIED_ABI_HEADER_PROFILE_OFFSET;
 const TWIN_COMBINATIONS: usize = (TABLE_OFFSETS >> 12) as usize + 1;
 /// The highest native row with twins.
-const LAST_TWIN_ROW: ProfileId = X86_16_MEMORY_EXCHANGE_PROFILE;
+const LAST_TWIN_ROW: ProfileId = X86_16_LEAF_AL_EXIT_PROFILE;
 /// Native rows with twins: 36 to `LAST_TWIN_ROW`, without the unassigned
 /// ids.
 const TWIN_ROWS: usize = (LAST_TWIN_ROW - NATIVE_HIR_PROFILE + 1) as usize;
@@ -2245,6 +2343,7 @@ const fn legacy_row(ir_schema: u32) -> SemanticProfile {
         ssa_schema: SSA_SCHEMA_VERSION,
         decompilation_schema: DECOMPILATION_SCHEMA_VERSION,
         passes: PassSet::LEGACY,
+        dos_passes: 0,
         proto_db: None,
     }
 }
@@ -2349,6 +2448,7 @@ const fn native_row(id: ProfileId, ir_schema: u32) -> SemanticProfile {
             .union(PassSet::CONDITIONS)
             .union(PassSet::CALLS)
             .union(PassSet::EMIT),
+        dos_passes: 0,
         proto_db: None,
     }
 }
@@ -2598,6 +2698,84 @@ static X86_16_MEMORY_EXCHANGE: SemanticProfile = native_row(
     crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
 );
 
+/// Row 130 reuses schema 105: the inputs and the handler's result relation
+/// are call-site contracts the SSA builder adds, not new instruction lifts.
+static X86_16_INTERRUPT_INPUTS: SemanticProfile = {
+    let mut row = native_row(
+        X86_16_INTERRUPT_INPUTS_PROFILE,
+        crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
+    );
+    row.dos_passes = DOS_INTERRUPT_INPUTS | DOS_INTERRUPT_RESULTS;
+    row
+};
+
+/// Row 131 reuses schema 105: the callee's live-ins are call-site inputs the
+/// SSA builder adds, not new instruction lifts.
+static X86_16_HELPER_INPUTS: SemanticProfile = {
+    let mut row = native_row(
+        X86_16_HELPER_INPUTS_PROFILE,
+        crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
+    );
+    row.dos_passes = DOS_INTERRUPT_INPUTS | DOS_INTERRUPT_RESULTS | DOS_REAL_MODE_INPUTS;
+    row
+};
+
+static X86_16_NARROW_INPUTS: SemanticProfile = {
+    let mut row = X86_16_HELPER_INPUTS;
+    row.id = X86_16_NARROW_INPUTS_PROFILE;
+    row
+};
+
+static X86_16_LOCAL_INPUTS: SemanticProfile = {
+    let mut row = X86_16_NARROW_INPUTS;
+    row.id = X86_16_LOCAL_INPUTS_PROFILE;
+    row
+};
+
+static X86_16_EXIT_TEXT: SemanticProfile = {
+    let mut row = X86_16_LOCAL_INPUTS;
+    row.id = X86_16_EXIT_TEXT_PROFILE;
+    row
+};
+
+static X86_16_SERVICE_NOTES: SemanticProfile = {
+    let mut row = X86_16_EXIT_TEXT;
+    row.id = X86_16_SERVICE_NOTES_PROFILE;
+    row
+};
+
+static X86_16_LEAF_STATE: SemanticProfile = {
+    let mut row = X86_16_SERVICE_NOTES;
+    row.id = X86_16_LEAF_STATE_PROFILE;
+    row
+};
+
+static X86_16_LEAF_SLICES: SemanticProfile = {
+    let mut row = X86_16_LEAF_STATE;
+    row.id = X86_16_LEAF_SLICES_PROFILE;
+    row
+};
+
+static X86_16_LOAD_ADDRESS_INPUTS: SemanticProfile = {
+    let mut row = X86_16_LEAF_SLICES;
+    row.id = X86_16_LOAD_ADDRESS_INPUTS_PROFILE;
+    row
+};
+
+static X86_16_MACHINE_EXIT_STATE: SemanticProfile = {
+    let mut row = X86_16_LOAD_ADDRESS_INPUTS;
+    row.id = X86_16_MACHINE_EXIT_STATE_PROFILE;
+    row.dos_passes |= DOS_REAL_MODE_EXIT_STATE;
+    row
+};
+
+static X86_16_LEAF_AL_EXIT: SemanticProfile = {
+    let mut row = X86_16_MACHINE_EXIT_STATE;
+    row.id = X86_16_LEAF_AL_EXIT_PROFILE;
+    row.dos_passes |= DOS_REAL_MODE_AL_EXIT;
+    row
+};
+
 static AARCH64_PE_GAPS: SemanticProfile =
     native_row(AARCH64_PE_GAPS_PROFILE, AARCH64_PE_GAPS_IR_SCHEMA_VERSION);
 
@@ -2618,6 +2796,39 @@ const fn twin_base(index: usize) -> SemanticProfile {
     }
     if index == (X86_16_MEMORY_EXCHANGE_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return X86_16_MEMORY_EXCHANGE;
+    }
+    if index == (X86_16_INTERRUPT_INPUTS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_INTERRUPT_INPUTS;
+    }
+    if index == (X86_16_HELPER_INPUTS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_HELPER_INPUTS;
+    }
+    if index == (X86_16_NARROW_INPUTS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_NARROW_INPUTS;
+    }
+    if index == (X86_16_LOCAL_INPUTS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LOCAL_INPUTS;
+    }
+    if index == (X86_16_EXIT_TEXT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_EXIT_TEXT;
+    }
+    if index == (X86_16_SERVICE_NOTES_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_SERVICE_NOTES;
+    }
+    if index == (X86_16_LEAF_STATE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LEAF_STATE;
+    }
+    if index == (X86_16_LEAF_SLICES_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LEAF_SLICES;
+    }
+    if index == (X86_16_MACHINE_EXIT_STATE_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_MACHINE_EXIT_STATE;
+    }
+    if index == (X86_16_LEAF_AL_EXIT_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LEAF_AL_EXIT;
+    }
+    if index == (X86_16_LOAD_ADDRESS_INPUTS_PROFILE - NATIVE_HIR_PROFILE) as usize {
+        return X86_16_LOAD_ADDRESS_INPUTS;
     }
     if index == (X86_16_ENTER_GROUPED_PROFILE - NATIVE_HIR_PROFILE) as usize {
         return X86_16_ENTER_GROUPED;
@@ -6457,6 +6668,14 @@ pub(crate) fn for_graph_with_callees(
     graph: &crate::analysis::FunctionGraph,
     callees: &dyn super::calls::CalleeSource,
 ) -> &'static SemanticProfile {
+    if requested.id == current().id
+        && crate::dos::is_format(&graph.format)
+        && graph.architecture == crate::dos::ARCHITECTURE
+    {
+        let dos =
+            twin_slot((requested.id & TWIN_OFFSETS) | X86_16_LEAF_AL_EXIT_PROFILE).unwrap();
+        return for_graph_with_callees(dos, graph, callees);
+    }
     super::graph_facts::selected_once(graph, callees, requested, || {
         select_with_callees(requested, graph, callees)
     })
@@ -6865,6 +7084,14 @@ pub(crate) fn for_graph(
     requested: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
+    if requested.id == current().id
+        && crate::dos::is_format(&graph.format)
+        && graph.architecture == crate::dos::ARCHITECTURE
+    {
+        let dos =
+            twin_slot((requested.id & TWIN_OFFSETS) | X86_16_LEAF_AL_EXIT_PROFILE).unwrap();
+        return for_graph(dos, graph);
+    }
     if requested.id & OUTPUTS_027_PROFILE_OFFSET != 0 {
         let base = for_graph(without_outputs_027(requested), graph);
         return with_outputs_027_for_graph(base, graph);

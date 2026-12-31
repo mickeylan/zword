@@ -22,6 +22,7 @@ const MAX_TABLE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ROWS: usize = 262_144;
 const KERNEL: &[u8] = b"com.apple.kernel";
 
+#[derive(Clone)]
 pub(crate) struct OrderedStarts {
     ordinal: usize,
     pub starts: RuntimeStarts,

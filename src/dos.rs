@@ -1124,11 +1124,15 @@ mod tests {
 
         // The entry decodes with the real-mode rules and lifts under the DOS
         // profile: the moves are exact, and `int 21h` lifts as ia.sinc's
-        // `call [intloc]` with its return frame. Because `INT` is a call
-        // through the interrupt vector, the traversal continues past it and the
-        // `Hello$` tail behind it decodes as instructions: `dec ax` and the
-        // `6c`/`6c`/`6f` port string forms lift exactly (schema 91), and the
-        // truncated `24` (`and al, imm8` without its immediate) stays opaque.
+        // `call [intloc]` with its return frame.
+        //
+        // The last `int 21h` follows `mov ax,0x4c00`, and RBIL `INT
+        // 21/AH=4Ch` (`TERMINATE WITH RETURN CODE`) never returns. So the
+        // run ends there and the `Hello$` string behind it is data: no byte
+        // of it is decoded as an instruction, which is why this fixture now
+        // lifts five instructions and nothing opaque. A DOS service this
+        // module does not name still returns, and the fall-through after it
+        // is still decoded (`a_dos_interrupt_returns_to_the_instruction_after_it`).
         let isa = crate::analysis::InstructionSet::for_image(&image).unwrap();
         assert!(isa == crate::analysis::InstructionSet::X86_16);
         let graph = crate::analysis::analyze_function(
@@ -1147,12 +1151,13 @@ mod tests {
             crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
         );
         let ir = crate::ir::lift_function_for_schema(&graph, profile.ir_schema);
-        // From schema 78 `int 21h` and the call lift partially: the pushed
-        // return frame is modelled, the callee effects are not. `int 20h`
-        // terminates, so its block ends there and it is not lifted.
+        // From schema 78 `int 21h` lifts partially: the pushed return frame
+        // is modelled, the callee effects are not. Both interrupts lift that
+        // way; the three moves are exact, and nothing is opaque because no
+        // byte of the `Hello$` string is decoded.
         assert_eq!(
             (ir.exact_count, ir.partial_count, ir.opaque_count),
-            (7, 2, 1)
+            (3, 2, 0)
         );
         std::fs::remove_file(path).unwrap();
     }
@@ -1222,9 +1227,237 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// A store snapshot is always `input.bin`; the import records the source
-    /// extension beside it. Without that record a `.com` cannot be recognised
-    /// at all, because `ComLoader` has no signature to read.
+    /// A test body padded with the DOS service signatures `ComLoader` scores,
+    /// in bytes the scenario's own analysis never depends on: a `.com` is a
+    /// program only at `com::SCORE_THRESHOLD` (12), which one `int 21h` does
+    /// not reach.
+    fn scored_com(body: &[u8]) -> Vec<u8> {
+        let mut bytes = body.to_vec();
+        bytes.extend_from_slice(&[0xb4, 0x09, 0xcd, 0x21, 0xb4, 0x09, 0xcd, 0x21]);
+        bytes.extend_from_slice(b"Hello$");
+        assert!(
+            com::detect(Some("x.com"), &bytes),
+            "the fixture does not score as a COM program: {}",
+            com::score(&bytes)
+        );
+        bytes
+    }
+
+    /// A terminating service never returns: RBIL `INT 21/AH=4Ch`. The bytes
+    /// after the `INT` are data, so none of them is decoded.
+    #[test]
+    fn a_terminating_service_ends_the_run_at_the_interrupt() {
+        let bytes = scored_com(&[
+            0xb4, 0x4c, // mov ah, 0x4c
+            0xcd, 0x21, // int 0x21 (terminate with return code)
+            0x90, // nop: unreachable
+            0xb8, 0x01, 0x00, // mov ax, 0x0001: unreachable
+        ]);
+        let path = write_com_fixture("dos-terminate", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        let reached: Vec<u64> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .map(|instruction| instruction.address)
+            .collect();
+        assert!(reached.contains(&0x102), "the interrupt is not decoded: {reached:x?}");
+        assert!(
+            !reached.contains(&0x104),
+            "the byte after a terminating service is reachable: {reached:x?}"
+        );
+        // Published DosSystem graphs must retain their old fall-through.
+        let legacy = crate::analysis::analyze_function_with_profile(
+            &image,
+            0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 },
+            crate::analysis::AnalysisProfile::DosSystem,
+            None,
+        ).unwrap();
+        assert!(legacy.blocks.iter().flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.address == 0x104),
+            "old analyzer identity silently acquired new service semantics");
+        let terminating = graph.blocks.iter().flat_map(|block| &block.instructions)
+            .find(|instruction| instruction.address == 0x102).unwrap();
+        assert!(terminating.successors.is_empty(), "termination has a fall-through edge");
+        // A termination is a modelled service, not an unresolved trap.
+        assert!(
+            !graph
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("interrupt or exception")),
+            "{:?}",
+            graph.warnings
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A service this module does not reproduce still returns. `AH=09h`
+    /// prints a `$`-terminated string (RBIL `INT 21/AH=09h`), so the byte
+    /// after it is reachable.
+    #[test]
+    fn a_returning_service_keeps_the_fall_through_reachable() {
+        let bytes = scored_com(&[
+            0xb4, 0x09, // mov ah, 0x09
+            0xcd, 0x21, // int 0x21
+            0x90, // nop
+            0xcd, 0x20, // int 0x20 (terminate)
+        ]);
+        let path = write_com_fixture("dos-return", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|instruction| instruction.address == 0x104),
+            "the fall-through after a returning service is unreachable: {:?}",
+            graph.warnings
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// `AH` is known only from the straight-line path that reached the
+    /// `INT`: a `mov ah,4Ch` the run jumped over says nothing about it, so
+    /// the service is unresolved and returns.
+    #[test]
+    fn a_service_number_across_a_branch_does_not_terminate() {
+        let bytes = scored_com(&[
+            0xeb, 0x03, // 0x100: jmp 0x105
+            0xb4, 0x4c, // 0x102: mov ah,4ch -- actually skipped
+            0x90, // 0x104: also skipped
+            0xcd, 0x21, // 0x105: int 0x21, AH unknown on this path
+            0x90, // 0x107: reachable, because the service returns
+        ]);
+        let path = write_com_fixture("dos-branch", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .any(|instruction| instruction.address == 0x107),
+            "an unresolved service was treated as terminating: {:?}",
+            graph.warnings
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// `mov ax,251Bh`; `mov dx,0x0112`; `int 21h`: `SET INTERRUPT VECTOR`
+    /// names the handler at `0x112`, which no branch of the program reaches.
+    #[test]
+    fn set_interrupt_vector_names_the_handler_to_discover() {
+        let bytes = scored_com(&[
+            0xb8, 0x1b, 0x25, // mov ax, 0x251b
+            0xba, 0x12, 0x01, // mov dx, 0x0112
+            0xcd, 0x21, // int 0x21 (set interrupt vector 1Bh)
+            0xcd, 0x20, // int 0x20 (terminate)
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, // padding
+            0xb8, 0x01, 0x00, // 0x112: mov ax, 0x0001, the handler
+            0xc3, // 0x115: ret
+        ]);
+        let path = write_com_fixture("dos-register", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let discovery = crate::discovery::discover(
+            &image,
+            crate::discovery::DiscoveryLimits::default(),
+        );
+        let handler = discovery
+            .candidates
+            .iter()
+            .find(|candidate| candidate.address == 0x112)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the installed handler is not a candidate: {:?}",
+                    discovery.warnings
+                )
+            });
+        let evidence = handler
+            .evidence
+            .iter()
+            .find_map(|evidence| match evidence {
+                crate::discovery::CandidateEvidence::DosVectorRegistration { witness } => {
+                    Some(**witness)
+                }
+                _ => None,
+            })
+            .expect("the handler is discovered through the registration");
+        assert_eq!(evidence.source, 0x106);
+        assert_eq!(evidence.code_base, 0x0);
+        assert_eq!(evidence.handler_offset, 0x112);
+        assert_eq!(evidence.vector, Some(0x1b));
+        // `DX` alone does not make a registration: the `INT 21/AH=35h`
+        // reader is not a registration, and neither is a bare `INT 21h`.
+        let bytes = scored_com(&[0xba, 0x12, 0x01, 0xcd, 0x21, 0x90]);
+        let path = write_com_fixture("dos-no-register", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let discovery = crate::discovery::discover(
+            &image,
+            crate::discovery::DiscoveryLimits::default(),
+        );
+        assert!(
+            !discovery.candidates.iter().any(|candidate| candidate.address == 0x112),
+            "an interrupt with no proven service names a handler: {:?}",
+            discovery.warnings
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn vector_registration_does_not_assume_ds_is_the_code_segment() {
+        // COM starts with DS=CS, but an unknown write to DS invalidates it.
+        // The valid-looking code at 0112h must not become a handler root.
+        let bytes = scored_com(&[
+            0x8e, 0xdb, // mov ds,bx: unknown selector
+            0xb8, 0x1b, 0x25, // mov ax,251bh
+            0xba, 0x12, 0x01, // mov dx,0112h
+            0xcd, 0x21, // set vector
+            0xcd, 0x20, // terminate
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0xb8, 0x01, 0x00, 0xc3, // 0112h: plausible but unproven handler
+        ]);
+        let path = write_com_fixture("dos-register-unknown-ds", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let discovery = crate::discovery::discover(
+            &image,
+            crate::discovery::DiscoveryLimits::default(),
+        );
+        assert!(!discovery.candidates.iter().any(|candidate| {
+            candidate.evidence.iter().any(|evidence| matches!(
+                evidence,
+                crate::discovery::CandidateEvidence::DosVectorRegistration { .. }
+            ))
+        }), "unknown DS manufactured a callback root");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn a_snapshot_named_input_bin_is_still_a_com_through_its_recorded_name() {
         let dir = std::env::temp_dir().join(format!(
@@ -3585,7 +3818,7 @@ mod tests {
         );
         assert_eq!(
             crate::decompile::profile::base_profile_id(profile.id),
-            crate::decompile::profile::X86_16_MEMORY_EXCHANGE_PROFILE
+            crate::decompile::profile::X86_16_LEAF_AL_EXIT_PROFILE
         );
         let ir = crate::ir::lift_function_for_schema(&graph, profile.ir_schema);
         let effects: Vec<_> = ir
@@ -4085,11 +4318,33 @@ mod tests {
                     max_scan_bytes: 0,
                 },
             );
+            let expected_callback = match name {
+                "TFDED.COM" => Some((0x104, 0x776, 0, 0x104, 0x62)),
+                "END.EXE" => Some((0x12c17, 0x10194, 0x10000, 0x2c17, 0x1c)),
+                "MAIN.EXE" => Some((0x1c6bf, 0x1b316, 0x10000, 0xc6bf, 0x1c)),
+                "OPEN.EXE" => Some((0x1289f, 0x10194, 0x10000, 0x289f, 0x1c)),
+                _ => None,
+            };
+            if let Some((target, source, base, offset, vector)) = expected_callback {
+                assert!(discovery.candidates.iter().any(|candidate| candidate.address == target
+                    && candidate.evidence.iter().any(|evidence| matches!(evidence,
+                        crate::discovery::CandidateEvidence::DosVectorRegistration { witness }
+                            if witness.source == source && witness.code_base == base
+                                && witness.handler_offset == offset && witness.vector == Some(vector)))),
+                    "{name}: expected registered callback {target:#x} missing");
+            }
             let mut counts = [0usize; 3];
             let mut opaque = BTreeMap::<String, usize>::new();
             let mut complete_ssa = 0;
             let mut warnings = 0;
             for candidate in &discovery.candidates {
+                for evidence in &candidate.evidence {
+                    if let crate::discovery::CandidateEvidence::DosVectorRegistration { witness } = evidence {
+                        println!("CALLBACK {name}: target={:#x} source={:#x} ds_base={:#x} offset={:#x} vector={:?}",
+                            candidate.address, witness.source, witness.code_base,
+                            witness.handler_offset, witness.vector);
+                    }
+                }
                 let graph = crate::analysis::analyze_function(
                     &image,
                     candidate.address,
@@ -4143,6 +4398,2357 @@ mod tests {
                 counts[2],
                 complete_ssa,
                 warnings
+            );
+        }
+    }
+
+    /// Local acceptance probe for one real program. Diagnostic output only:
+    /// it reports what discovery and analysis actually reached in TFDED.COM
+    /// around `INT 21h`, rather than asserting completeness.
+    #[test]
+    #[ignore = "requires local F:/test/SGYJ DOS corpus"]
+    fn local_tfded_registration_probe() {
+        let path = std::path::Path::new("F:/test/SGYJ").join("TFDED.COM");
+        let image = crate::image::Image::open(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        println!(
+            "IMAGE size={} entry={:?} format={} segments={:?}",
+            bytes.len(),
+            image.native_entry(),
+            image.info.format,
+            image.info.segments
+        );
+        let mut sites = Vec::new();
+        for offset in 0..bytes.len().saturating_sub(1) {
+            if bytes[offset] == 0xcd && bytes[offset + 1] == 0x21 {
+                let start = offset.saturating_sub(24);
+                let hex = bytes[start..offset + 2]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                sites.push(format!(
+                    "int21 file={offset:#06x} addr={addr:#06x} before=[{hex}]",
+                    addr = offset as u64 + 0x100,
+                ));
+            }
+        }
+        println!("INT21 SITES {}\n{}", sites.len(), sites.join("\n"));
+
+        let limits = crate::discovery::DiscoveryLimits {
+            max_candidates: 20_000,
+            max_instructions: 1_000_000,
+            max_scan_bytes: 0,
+        };
+        let discovery = crate::discovery::discover(&image, limits);
+        let handler = discovery.candidates.iter().find(|candidate| candidate.address == 0x104)
+            .expect("real INT 62h handler was not recovered");
+        assert!(handler.evidence.iter().any(|evidence| matches!(evidence,
+            crate::discovery::CandidateEvidence::DosVectorRegistration { witness }
+                if witness.source == 0x776 && witness.code_base == 0
+                    && witness.handler_offset == 0x104 && witness.vector == Some(0x62))));
+        assert_eq!(discovery.candidates.len(), 4);
+        assert!(crate::dos_service::function_preserves_ds(&image, 0x7b0));
+        assert!(crate::dos_service::function_preserves_ds(&image, 0x7d0));
+        println!(
+            "DISCOVERY status={:?} candidates={} warnings={:?}",
+            discovery.status,
+            discovery.candidates.len(),
+            discovery.warnings
+        );
+        for candidate in &discovery.candidates {
+            println!(
+                "CANDIDATE {:#06x} {:?} evidence={:?}",
+                candidate.address, candidate.confidence, candidate.evidence
+            );
+        }
+        let mut reached_int21 = 0usize;
+        for candidate in &discovery.candidates {
+            let graph = crate::analysis::analyze_function(
+                &image,
+                candidate.address,
+                crate::analysis::Limits {
+                    max_instructions: 4000,
+                    max_blocks: 1000,
+                },
+            )
+            .unwrap();
+            println!(
+                "GRAPH {:#06x} blocks={} status={:?} warnings={:?}",
+                candidate.address,
+                graph.blocks.len(),
+                graph.status,
+                graph.warnings
+            );
+            let facts =
+                crate::dos_service::function_entry_facts(&image, candidate.address, &graph.blocks);
+            for block in &graph.blocks {
+                println!(
+                    "  BLOCK {:#06x} succ={:x?} entry_facts={:?}",
+                    block.start,
+                    block.successors,
+                    facts.get(&block.start)
+                );
+                if candidate.address == 0x100 {
+                    for instruction in &block.instructions {
+                        if instruction.text.contains("int 21") {
+                            reached_int21 += 1;
+                        }
+                        println!(
+                            "    {:#06x}:{} {}",
+                            instruction.address, instruction.bytes, instruction.text
+                        );
+                    }
+                } else {
+                    let text = block
+                        .instructions
+                        .iter()
+                        .map(|instruction| {
+                            format!("{:#06x}:{} {}", instruction.address, instruction.bytes, instruction.text)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    println!("    {text}");
+                }
+            }
+        }
+        println!("REACHED INT21 IN GRAPHS {reached_int21}");
+
+        let handler_graph = crate::analysis::analyze_function(&image, 0x104,
+            crate::analysis::Limits { max_instructions: 4000, max_blocks: 1000 }).unwrap();
+        for (jump, table, rows) in [(0x16e, 0x6c8, 8), (0x340, 0x688, 16), (0x35f, 0x6a8, 24)] {
+            let evidence = handler_graph.blocks.iter().flat_map(|block| &block.instructions)
+                .find(|record| record.address == jump).and_then(|record| record.jump_table.as_deref())
+                .expect("conditional static-image dispatch missing");
+            assert_eq!(evidence.table_address, table);
+            assert_eq!(evidence.entries.len(), rows);
+            assert!(crate::dos_switch::open_selector(evidence));
+            assert!(evidence.assumptions.iter().any(|text| text.contains("runtime writes")));
+        }
+        assert_eq!(handler_graph.status, crate::analysis::AnalysisStatus::Partial);
+        assert!(handler_graph.warnings.iter().any(|warning| warning.contains("conditional static-image")));
+    }
+
+    /// Local acceptance evidence for TFDED.COM's three CS-relative dispatch
+    /// tables: which words are static, which reachable stores provably patch
+    /// them, and what the INT 62h installation proves about the handler's CS.
+    ///
+    /// This does not close any dispatch. It records the opposite for the
+    /// "runtime stability" assumption: a reachable `stosb` stores through
+    /// `ES:DI` with a caller-derived DI. A local arithmetic witness aliases
+    /// a table offset. This is not a complete executed call/redispatch trace;
+    /// path feasibility and callee state still need independent validation.
+    #[test]
+    #[ignore = "requires local F:/test/SGYJ DOS corpus"]
+    fn local_tfded_dispatch_table_write_and_cs_evidence() {
+        use iced_x86::{
+            Decoder, DecoderOptions, InstructionInfoFactory, OpAccess, OpKind, Register,
+        };
+
+        const LOAD: u64 = 0x100;
+        let path = std::path::Path::new("F:/test/SGYJ").join("TFDED.COM");
+        let image = crate::image::Image::open(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let word_at = |at: &[u8], address: u64| -> u16 {
+            let offset = (address - LOAD) as usize;
+            u16::from_le_bytes([at[offset], at[offset + 1]])
+        };
+        let executable = |value: u16| -> bool {
+            u64::from(value) >= LOAD && u64::from(value) < LOAD + bytes.len() as u64
+        };
+        let decode = |record: &crate::analysis::InstructionRecord| -> iced_x86::Instruction {
+            let mut decoder = Decoder::with_ip(
+                16,
+                record.bytes.as_slice(),
+                record.address,
+                DecoderOptions::NONE,
+            );
+            let instruction = decoder.decode();
+            assert!(!instruction.is_invalid(), "{:#x}", record.address);
+            assert_eq!(instruction.len() as u32, record.size, "{:#x}", record.address);
+            instruction
+        };
+        let constant_offsets = |address: u64, code: &[u8], size: u32| -> Vec<u64> {
+            let mut decoder = Decoder::with_ip(16, code, address, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            assert!(!instruction.is_invalid(), "{address:#x}");
+            assert_eq!(instruction.len() as u32, size, "{address:#x}");
+            let mut info = InstructionInfoFactory::new();
+            let details = info.info(&instruction);
+            let mut found = Vec::new();
+            for index in 0..instruction.op_count() {
+                if instruction.op_kind(index) != OpKind::Memory
+                    || !matches!(
+                        details.op_access(index),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                {
+                    continue;
+                }
+                // Only an address with no register term is proved by the
+                // instruction itself; `[bx]`, `[bx+di]` and strings stay out.
+                if instruction.memory_base() == Register::None
+                    && instruction.memory_index() == Register::None
+                {
+                    found.push(instruction.memory_displacement64());
+                }
+            }
+            found
+        };
+
+        let limits = crate::analysis::Limits {
+            max_instructions: 4000,
+            max_blocks: 1000,
+        };
+        let mut entries = vec![0x104_u64];
+        let mut seen = BTreeSet::new();
+        let mut graphs = Vec::new();
+        while let Some(entry) = entries.pop() {
+            if !seen.insert(entry) || seen.len() > 16 {
+                continue;
+            }
+            let graph = crate::analysis::analyze_function(&image, entry, limits).unwrap();
+            for target in &graph.call_targets {
+                if !seen.contains(target) {
+                    entries.push(*target);
+                }
+            }
+            graphs.push(graph);
+        }
+        let handler = graphs
+            .iter()
+            .find(|graph| graph.entry == 0x104)
+            .expect("the handler graph was analyzed");
+        assert_eq!(handler.status, crate::analysis::AnalysisStatus::Partial);
+
+        let audit = crate::dos_switch::write_audit(handler, 0x688, 0x6e7);
+        assert!(audit.unresolved_sites.contains(&0x124)); // implicit MOVSW write
+        assert!(audit.unresolved_sites.contains(&0x396)); // ES:DI STOSB may alias
+        assert!(audit.unresolved_sites.contains(&0x46f)); // DS store, not assumed CS
+        println!("HANDLER WRITE AUDIT {audit:?}");
+        let mut records = Vec::new();
+        for graph in &graphs {
+            records.extend(graph.blocks.iter().flat_map(|block| &block.instructions));
+        }
+        records.sort_by_key(|record| record.address);
+        records.dedup_by_key(|record| record.address);
+        let record_at = |address: u64| {
+            records
+                .iter()
+                .copied()
+                .find(|record| record.address == address)
+                .unwrap_or_else(|| panic!("{address:#x} was not decoded"))
+        };
+
+        // 1. Each dispatch's static target rows are the image words.
+        for (jump, table, rows) in [(0x16e_u64, 0x6c8_u64, 8_usize), (0x340, 0x688, 16), (0x35f, 0x6a8, 24)] {
+            let evidence = record_at(jump)
+                .jump_table
+                .as_deref()
+                .unwrap_or_else(|| panic!("{jump:#x}: dispatch evidence missing"));
+            assert_eq!(evidence.table_address, table, "{jump:#x}");
+            assert_eq!(evidence.entries.len(), rows, "{jump:#x}");
+            assert!(crate::dos_switch::open_selector(evidence), "{jump:#x}");
+            for (index, entry) in evidence.entries.iter().enumerate() {
+                let address = table + 2 * index as u64;
+                assert_eq!(entry.entry_address, address, "{jump:#x} row {index}");
+                assert_eq!(
+                    entry.target_address,
+                    u64::from(word_at(&bytes, address)),
+                    "{jump:#x} row {index}"
+                );
+            }
+        }
+        // The selector spans, from the instructions at each dispatch: a word
+        // byte (256 rows), a masked byte (16 rows) and a masked low byte
+        // (32 rows). Only the mapped prefix is listed above.
+        assert_eq!(&bytes[0x160 - LOAD as usize..0x16e - LOAD as usize],
+            &[0x32, 0xe4, 0x2e, 0x88, 0x26, 0x51, 0x02, 0x03, 0xc0, 0x05, 0xc8, 0x06, 0x8b, 0xd8]);
+        assert_eq!(0x6c8_u64 + 2 * 0xff, 0x8c6);
+        assert_eq!(0x688_u64 + 0x1e, 0x6a6);
+        assert_eq!(0x6a8_u64 + 0x3e, 0x6e6);
+
+        // 2. The handler prologue copies four bytes into 0x6d8..0x6db, which
+        // is rows 8-9 of the 0x6c8 span and rows 24-25 of the 0x6a8 span.
+        assert_eq!(
+            &bytes[0x118 - LOAD as usize..0x126 - LOAD as usize],
+            &[0x8c, 0xce, 0x8e, 0xde, 0x8e, 0xc6, 0xbe, 0xdc, 0x06, 0xbf, 0xd8, 0x06, 0xa5, 0xa5]
+        );
+        assert_eq!(word_at(&bytes, 0x6dc), 0xff00);
+        assert_eq!(word_at(&bytes, 0x6de), 0xaa55);
+        let mut patched = bytes.clone();
+        let source = 0x6dc - LOAD as usize;
+        let destination = 0x6d8 - LOAD as usize;
+        let copied = patched[source..source + 4].to_vec();
+        patched[destination..destination + 4].copy_from_slice(&copied);
+        assert_eq!(word_at(&bytes, 0x6d8), 0x0000);
+        assert_eq!(word_at(&bytes, 0x6da), 0x0000);
+        assert_eq!(word_at(&patched, 0x6d8), 0xff00);
+        assert_eq!(word_at(&patched, 0x6da), 0xaa55);
+        for address in (0x6d8_u64..=0x6e6).step_by(2) {
+            assert!(
+                !executable(word_at(&patched, address)),
+                "{address:#x} becomes an executable target after the prologue copy"
+            );
+        }
+
+        // 3. Constant-address stores in the reachable handler code. The two
+        // DS stores are code-segment writes because the same block executes
+        // `push cs; pop ds` first.
+        let mut constant_stores = Vec::new();
+        for record in &records {
+            for displacement in constant_offsets(
+                record.address,
+                record.bytes.as_slice(),
+                record.size,
+            ) {
+                if (0x688..=0x6e7).contains(&displacement) {
+                    constant_stores.push((record.address, displacement, record.text.clone()));
+                }
+            }
+        }
+        constant_stores.sort();
+        constant_stores.dedup();
+        println!("CONSTANT STORES IN 0x688..=0x6e7: {constant_stores:?}");
+        assert_eq!(
+            constant_stores
+                .iter()
+                .map(|(_, displacement, _)| *displacement)
+                .collect::<Vec<_>>(),
+            vec![0x6da_u64, 0x6db]
+        );
+        assert_eq!(constant_stores[0].0, 0x46f);
+        assert_eq!(constant_stores[1].0, 0x473);
+        assert_eq!(&bytes[0x46d - LOAD as usize..0x477 - LOAD as usize],
+            &[0x0e, 0x1f, 0x86, 0x1e, 0xda, 0x06, 0x88, 0x1e, 0xdb, 0x06]);
+        // No constant store writes rows 0-23 of the 0x6a8 span (0x688..0x6d7).
+        assert!(constant_stores.iter().all(|(_, displacement, _)| *displacement >= 0x6d8));
+
+        // Control: the same check reports a constant CS store into a table
+        // row, so the empty 0x688..0x6d7 result is not vacuous.
+        assert_eq!(
+            constant_offsets(LOAD, &[0x2e, 0xa3, 0xd8, 0x06], 4),
+            vec![0x6d8]
+        );
+
+        // 4. ES at the table writes. The handler graph's own ES writes are
+        // the entry normalization (ES=CS), `push cs; pop es`, the palette
+        // setup (AX=CS), and the final `pop es` of the IRET path. The only
+        // ES=A000 write is in the 0x266 callee reached from the 0x18c path,
+        // which ends at 0x24d and never reaches the render loop.
+        let mut handler_es_writes = Vec::new();
+        let mut info = InstructionInfoFactory::new();
+        for record in handler.blocks.iter().flat_map(|block| &block.instructions) {
+            let instruction = decode(record);
+            for used in info.info(&instruction).used_registers() {
+                if used.register() == Register::ES
+                    && matches!(
+                        used.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                {
+                    handler_es_writes.push(record.address);
+                }
+            }
+        }
+        handler_es_writes.sort();
+        handler_es_writes.dedup();
+        assert_eq!(handler_es_writes, vec![0x11c, 0x176, 0x1f8, 0x24d]);
+        assert_eq!(&bytes[0x118 - LOAD as usize..0x11e - LOAD as usize],
+            &[0x8c, 0xce, 0x8e, 0xde, 0x8e, 0xc6]);
+        assert_eq!(&bytes[0x175 - LOAD as usize..0x177 - LOAD as usize], &[0x0e, 0x07]);
+        assert_eq!(&bytes[0x1f6 - LOAD as usize..0x1fa - LOAD as usize],
+            &[0x8c, 0xc8, 0x8e, 0xc0]);
+        assert_eq!(&bytes[0x24d - LOAD as usize..0x25e - LOAD as usize],
+            &[0x07, 0x1f, 0x61, 0xb0, 0x00, 0xfa, 0x2e, 0x8b, 0x26, 0x64, 0x02,
+              0x2e, 0x8e, 0x16, 0x62, 0x02, 0xcf]);
+        assert_eq!(&bytes[0x278 - LOAD as usize..0x27d - LOAD as usize],
+            &[0xb8, 0x00, 0xa0, 0x8e, 0xc0]);
+        assert_eq!(record_at(0x24a).text, "call 0298h");
+        assert_eq!(record_at(0x297).text, "ret");
+
+        // Bounded ES dataflow over the handler CFG: `ES=CS` is the only state
+        // at the prologue copy and at the render store.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Es {
+            Cs,
+            Other,
+        }
+        let es_effect = |address: u64| -> Option<Es> {
+            match address {
+                0x11c | 0x176 | 0x1f8 => Some(Es::Cs),
+                0x24d => Some(Es::Other),
+                _ => None,
+            }
+        };
+        let block_at = |start: u64| {
+            handler
+                .blocks
+                .iter()
+                .find(|block| block.start == start)
+                .unwrap_or_else(|| panic!("block {start:#x} missing"))
+        };
+        let mut es_state = std::collections::BTreeMap::new();
+        es_state.insert(handler.entry, Es::Other);
+        let mut queue = vec![handler.entry];
+        while let Some(start) = queue.pop() {
+            let incoming = es_state[&start];
+            let mut leaving = incoming;
+            for record in &block_at(start).instructions {
+                if let Some(effect) = es_effect(record.address) {
+                    leaving = effect;
+                }
+                if record.address == 0x124 {
+                    assert_eq!(leaving, Es::Cs, "prologue movsw does not run with ES=CS");
+                }
+                if record.address == 0x396 {
+                    assert_eq!(leaving, Es::Cs, "render stosb does not run with ES=CS");
+                }
+            }
+            for successor in &block_at(start).successors {
+                let joined = match es_state.get(successor) {
+                    Some(previous) if *previous != leaving => Es::Other,
+                    _ => leaving,
+                };
+                if es_state.get(successor) != Some(&joined) {
+                    es_state.insert(*successor, joined);
+                    queue.push(*successor);
+                }
+            }
+        }
+        assert_eq!(es_state.get(&0x396), Some(&Es::Cs));
+        assert_eq!(es_state.get(&0x32e), Some(&Es::Cs));
+
+        // 5. The aliasing witness. `DI` at the render stores is computed from
+        // a caller-supplied word (SI stream) and byte, and the arithmetic
+        // covers the whole 16-bit offset space: for w0=0x0008, w1=0x0320 the
+        // word at 0x142 is 0x688, the first row of the 0x688 table.
+        assert_eq!(&bytes[0x138 - LOAD as usize..0x146 - LOAD as usize],
+            &[0x8b, 0xf8, 0xd1, 0xe0, 0xd1, 0xe0, 0x03, 0xf8, 0x03, 0xf9, 0x81, 0xc7, 0x80, 0x0c]);
+        let mut ax = 0x0320_u16;
+        for _ in 0..4 {
+            ax = ax.wrapping_shl(1);
+        }
+        let mut di = ax;
+        for _ in 0..2 {
+            ax = ax.wrapping_shl(1);
+        }
+        di = di.wrapping_add(ax);
+        di = di.wrapping_add(0x0008);
+        di = di.wrapping_add(0x0c80);
+        assert_eq!(di, 0x0688);
+        // Command 6 of the 0x16e table reaches 0x326 and the 0x340 subcommand
+        // 0xA0 selects table row 10 (0x392), whose fall-through is the store.
+        assert_eq!(record_at(0x16e).jump_table.as_deref().unwrap().entries[6].target_address, 0x326);
+        assert_eq!(record_at(0x340).jump_table.as_deref().unwrap().entries[10].target_address, 0x392);
+        assert_eq!(&bytes[0x392 - LOAD as usize..0x397 - LOAD as usize],
+            &[0x80, 0xe9, 0x9e, 0xac, 0xaa]);
+        // One written byte changes entry 0 from 0x344 to 0x3b7, which is a
+        // decoded instruction inside another block. This is a local alias
+        // calculation, not an executed end-to-end mutation/redispatch proof.
+        assert_eq!(word_at(&bytes, 0x688), 0x0344);
+        let redirected = (word_at(&bytes, 0x688) & 0xff00) | 0x00b7;
+        assert_eq!(redirected, 0x03b7);
+        assert!(executable(redirected));
+        record_at(0x3b7);
+        // The existing 16-bit IR already models both stores as exact
+        // real-mode ES:DI string effects; this test supplies the concrete
+        // CS/DI values it does not evaluate.
+        let ir = crate::ir::lift_function_for_schema(
+            handler,
+            crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
+        );
+        for (address, op, bits) in [
+            (0x124_u64, crate::ir::X86StringOp::Move, 16_u16),
+            (0x396, crate::ir::X86StringOp::Store, 8),
+        ] {
+            let lifted = ir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .find(|instruction| instruction.address == address)
+                .unwrap_or_else(|| panic!("{address:#x} was not lifted"));
+            assert_eq!(lifted.status, crate::ir::LiftStatus::Exact, "{address:#x}");
+            assert!(
+                lifted.effects.iter().any(|effect| matches!(effect,
+                    crate::ir::Effect::X86StringReal { op: found, element_bits, .. }
+                        if *found == op && *element_bits == bits)),
+                "{address:#x}: {:?}",
+                lifted.effects
+            );
+        }
+
+        // 6. The installation proves CS for the INT entry. DS:DX is the COM
+        // load segment:0x104, the TSR keep size covers every handler/table
+        // address below 0x710, and the handler itself normalizes DS=ES=CS.
+        assert_eq!(&bytes[0x770 - LOAD as usize..0x778 - LOAD as usize],
+            &[0xb8, 0x62, 0x25, 0xba, 0x04, 0x01, 0xcd, 0x21]);
+        assert_eq!(&bytes[0x7a0 - LOAD as usize..0x7b0 - LOAD as usize],
+            &[0xba, 0x18, 0x07, 0xd1, 0xea, 0xd1, 0xea, 0xd1, 0xea, 0xd1, 0xea,
+              0xb8, 0x00, 0x31, 0xcd, 0x21]);
+        assert_eq!(0x718_u16 >> 4, 0x71);
+        assert_eq!(0x71_u64 * 16, 0x710);
+        for address in [0x104_u64, 0x16e, 0x340, 0x35f, 0x396, 0x46f, 0x6e7] {
+            assert!(address < 0x710, "{address:#x} is outside the TSR resident region");
+        }
+        assert_eq!(&bytes[0x118 - LOAD as usize..0x11e - LOAD as usize],
+            &[0x8c, 0xce, 0x8e, 0xde, 0x8e, 0xc6]);
+        let discovery = crate::discovery::discover(
+            &image,
+            crate::discovery::DiscoveryLimits {
+                max_candidates: 20_000,
+                max_instructions: 1_000_000,
+                max_scan_bytes: 0,
+            },
+        );
+        assert!(
+            discovery.candidates.iter().any(|candidate| candidate.address == 0x104
+                && candidate.evidence.iter().any(|evidence| matches!(evidence,
+                    crate::discovery::CandidateEvidence::DosVectorRegistration { witness }
+                        if witness.source == 0x776 && witness.code_base == 0
+                            && witness.handler_offset == 0x104 && witness.vector == Some(0x62)))),
+            "the INT 62h registration witness is missing"
+        );
+
+        println!(
+            "TFDED TABLES jump/base/listed/span: 0x16e/0x6c8/8/0x6c8..=0x8c6, \
+             0x340/0x688/16/0x688..=0x6a6, 0x35f/0x6a8/24/0x6a8..=0x6e6"
+        );
+        println!(
+            "PROLOGUE 0x124..=0x125 copies 0x6dc..0x6df to 0x6d8..0x6db \
+             (non-executable after the copy)"
+        );
+        println!(
+            "LOCAL ALIAS CALCULATION w0=0x0008 w1=0x0320 command=6 subcommand=0xa0 -> DI=0x688; \
+             candidate stosb at 0x396; full call-path feasibility not executed"
+        );
+        println!(
+            "CS evidence: install 0x770/0x776 DS:DX=load:0x104, entry normalizes DS=ES=CS, \
+             TSR keep 0x710 bytes > highest dispatch address"
+        );
+    }
+
+    #[test]
+    fn current_decompile_pipeline_selects_real_mode_without_rewriting_frozen_rows() {
+        use crate::decompile::{pipeline, profile};
+        let bytes = scored_com(&[0xb8, 1, 0, 0x05, 2, 0, 0xa3, 0, 2, 0xc3]);
+        let path = write_com_fixture("dos-native-pipeline", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let mut graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 64, max_blocks: 16 }).unwrap();
+        for format in [com::FORMAT, FORMAT] {
+            graph.format = format.to_owned();
+            let output = pipeline::run(&graph, &pipeline::Context::current());
+            assert_eq!(profile::base_profile_id(output.profile.id), profile::X86_16_LEAF_AL_EXIT_PROFILE);
+            assert_eq!(output.ir.schema_version, crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION);
+            assert!(output.fallback.is_none(), "{:?}", output.fallback);
+            assert_eq!(output.ir.opaque_count, 0);
+            let text = output.decompilation.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(!text.contains("unsupported instruction architecture"), "{text}");
+            assert!(text.contains("= 3;"), "{text}");
+            let frozen = profile::profile(profile::X86_16_PROFILE).unwrap();
+            assert_eq!(profile::for_graph(frozen, &graph).id, frozen.id);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn current_decompile_keeps_interrupt_inputs_and_row_129_stays_frozen() {
+        use crate::decompile::{pipeline, profile};
+        // INT 21h AH=09h with DS:DX, and INT 16h AH=0: the writes that
+        // define AX and DX were dead before row 130.
+        for (name, code, needles) in [
+            (
+                "dos-int-21-inputs",
+                &[0xba, 0xd2, 0x05, 0xb4, 0x09, 0xcd, 0x21, 0xc3][..],
+                &["0x84", "__insert8_into16_at8(ax, 9)", "ds_base", "0x5d2"][..],
+            ),
+            (
+                "dos-int-21-exec-pointer-inputs",
+                // REKO3 08CAh: BX=056Dh, ES=DS, AX=4B00h.
+                &[0xbb, 0x6d, 0x05, 0x8c, 0xd8, 0x8e, 0xc0,
+                  0xb8, 0x00, 0x4b, 0xcd, 0x21, 0xc3][..],
+                &["0x4b00", "ds_base", "0x56d"][..],
+            ),
+            (
+                "dos-int-16-inputs",
+                &[0x32, 0xe4, 0xcd, 0x16, 0xc3][..],
+                &["0x58", "__insert8_into16_at8(ax, 0)"][..],
+            ),
+            (
+                "dos-consecutive-int-inputs",
+                // The first handler makes DS unknown. The second call
+                // must still read that symbolic DS, not drop the argument.
+                &[0xba, 0xd2, 0x05, 0xb4, 0x09, 0xcd, 0x21,
+                  0xb4, 0x09, 0xcd, 0x21, 0xc3][..],
+                &["unknown_ds_base_105", "__insert8_into16_at8(ax, 9)", "0x5d2"][..],
+            ),
+        ] {
+            let path = write_com_fixture(name, &scored_com(code));
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(
+                &image,
+                0x100,
+                crate::analysis::Limits {
+                    max_instructions: 64,
+                    max_blocks: 16,
+                },
+            )
+            .unwrap();
+            let current = pipeline::run(&graph, &pipeline::Context::current());
+            assert_eq!(
+                profile::base_profile_id(current.profile.id),
+                profile::X86_16_LEAF_AL_EXIT_PROFILE
+            );
+            let text = current
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for needle in needles {
+                assert!(text.contains(needle), "{name}: {text}");
+            }
+            assert!(!text.contains("/* unknown arguments */"), "{name}: {text}");
+
+            // The same graph under frozen row 129 keeps its old text: the
+            // call lists no inputs and the writes stay dead. (Row 129 also
+            // lacks call-site evidence, so its call prints no argument
+            // marker at all: the absence of the value is the freeze.)
+            let frozen = profile::profile(profile::X86_16_MEMORY_EXCHANGE_PROFILE).unwrap();
+            let old = pipeline::run(&graph, &pipeline::Context::for_profile(frozen));
+            assert_eq!(
+                profile::base_profile_id(old.profile.id),
+                profile::X86_16_MEMORY_EXCHANGE_PROFILE
+            );
+            assert_eq!(
+                old.ir.schema_version,
+                crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+            );
+            let old_text = old
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!old_text.contains(needles[needles.len() - 1]), "{name}: {old_text}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn named_dos_services_preserve_only_their_documented_segment_bases() {
+        use crate::decompile::{pipeline, profile};
+        // After the interrupt the code reads both DS and ES, so an unpreserved
+        // base is named as the handler's result. AH=30h and AH=4Ah document no
+        // DS/ES output; AH=35h returns ES:BX and keeps only DS; AH=09h keeps
+        // neither under this model.
+        for (name, ah, ds_preserved, es_preserved) in [
+            ("dos-int-30-segments", 0x30, true, true),
+            ("dos-int-4a-segments", 0x4a, true, true),
+            ("dos-int-35-segments", 0x35, true, false),
+            ("dos-int-09-segments", 0x09, false, false),
+        ] {
+            let path = write_com_fixture(
+                name,
+                &scored_com(&[
+                    0xb4, ah, 0xcd, 0x21, // mov ah, <service>; int 21h
+                    0x8c, 0xd8, 0x26, 0xa3, 0x34, 0x12, // mov ax,ds; mov es:[1234h],ax
+                    0x8c, 0xc0, 0xa3, 0x36, 0x12, // mov ax,es; mov [1236h],ax
+                    0xc3, // ret
+                ]),
+            );
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(
+                &image,
+                0x100,
+                crate::analysis::Limits {
+                    max_instructions: 64,
+                    max_blocks: 16,
+                },
+            )
+            .unwrap();
+            let current = pipeline::run(&graph, &pipeline::Context::current());
+            assert_eq!(
+                profile::base_profile_id(current.profile.id),
+                profile::X86_16_LEAF_AL_EXIT_PROFILE
+            );
+            let text = current
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                !text.contains("__result_ds_base"),
+                ds_preserved,
+                "{name}: {text}"
+            );
+            assert_eq!(
+                !text.contains("__result_es_base"),
+                es_preserved,
+                "{name}: {text}"
+            );
+            if ds_preserved {
+                assert!(text.contains("ds_base >> 4"), "{name}: {text}");
+            }
+            if es_preserved {
+                assert!(text.contains("es_base >> 4"), "{name}: {text}");
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// A callee source that answers one function's observed entry reads, as
+    /// the stored reader does.
+    struct HelperInputs {
+        entry: u64,
+        inputs: std::sync::Arc<crate::decompile::callee_reads::RealModeInputs>,
+    }
+
+    impl crate::decompile::calls::CalleeSource for HelperInputs {
+        fn real_mode_inputs(
+            &self,
+            address: u64,
+            profile: &'static crate::decompile::profile::SemanticProfile,
+        ) -> Option<std::sync::Arc<crate::decompile::callee_reads::RealModeInputs>> {
+            (address == self.entry && profile.has_real_mode_inputs()).then(|| self.inputs.clone())
+        }
+    }
+
+    #[test]
+    fn a_proven_near_leaf_keeps_untouched_dx_but_not_written_ax() {
+        use crate::decompile::{callee_reads, pipeline, profile};
+        let helper = [0x3c,0x61,0x72,0x06,0x3c,0x7a,0x77,0x02,0x2c,0x20,0xc3];
+        let mut body = vec![0xba,0x56,0x05,0xe8,0x0a,0x00,0x89,0x16,0x34,0x12,0xc3];
+        body.resize(16,0x90);
+        body.extend_from_slice(&helper);
+        let path = write_com_fixture("dos-leaf-state", &scored_com(&body));
+        let image = crate::image::Image::open(&path).unwrap();
+        let row = profile::profile(profile::X86_16_LEAF_STATE_PROFILE).unwrap();
+        let inputs = callee_reads::real_mode_inputs(&image,0x110,row).unwrap();
+        assert!(inputs.preserved.iter().any(|p| p.name == "edx" && !p.segment));
+        assert!(inputs.preserved.iter().any(|p| p.name == "ds" && p.segment));
+        assert!(!inputs.preserved.iter().any(|p| p.name == "eax"));
+        let answers = HelperInputs { entry:0x110, inputs:std::sync::Arc::new(inputs) };
+        let graph = crate::analysis::analyze_function(&image,0x100,
+            crate::analysis::Limits {max_instructions:64,max_blocks:16}).unwrap();
+        let text = |id| pipeline::run_with(&graph,&pipeline::Context::for_profile(profile::profile(id).unwrap()),&answers)
+            .decompilation.lines.iter().map(|l|l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let current = text(profile::X86_16_LEAF_STATE_PROFILE);
+        assert!(current.contains("= 0x556;"),"{current}");
+        assert!(!current.contains("__result_edx"),"{current}");
+        assert!(current.contains("real-mode callee effects are not modeled"),"{current}");
+        let old = text(profile::X86_16_SERVICE_NOTES_PROFILE);
+        assert!(old.contains("__result_edx"),"{old}");
+        assert!(!old.contains("= 0x556;"),"{old}");
+        let frozen = callee_reads::real_mode_inputs(&image,0x110,
+            profile::profile(profile::X86_16_SERVICE_NOTES_PROFILE).unwrap()).unwrap();
+        assert!(frozen.preserved.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A complete near leaf that writes only `AL` leaves `AH` proved: row137
+    /// merges that preserved slice into the call's symbolic result, so `AL`
+    /// stays a call result while `AH` is the value from before the call.
+    /// Row136 keeps its whole-register certificate unchanged.
+    #[test]
+    fn a_leaf_that_writes_al_only_keeps_ah_across_the_call() {
+        use crate::decompile::hir::Op;
+        use crate::decompile::{callee_reads, pipeline, profile};
+        // 0x100: mov ah,[0x1234]; mov al,7; call 0x115; mov dl,ah;
+        //        mov [0x1234],dl; mov [0x1235],al; ret
+        // 0x115: inc al; ret
+        let body = [
+            0x8a, 0x26, 0x34, 0x12, // mov ah, [0x1234]
+            0xb0, 0x07, // mov al, 7
+            0xe8, 0x0c, 0x00, // call 0x115
+            0x88, 0xe2, // mov dl, ah
+            0x88, 0x16, 0x34, 0x12, // mov [0x1234], dl
+            0x88, 0x06, 0x35, 0x12, // mov [0x1235], al
+            0xc3, // ret
+            0x90, // filler
+            0xfe, 0xc0, // inc al
+            0xc3, // ret
+        ];
+        let path = write_com_fixture("dos-leaf-slices", &scored_com(&body));
+        let image = crate::image::Image::open(&path).unwrap();
+        let slices = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        let inputs = callee_reads::real_mode_inputs(&image, 0x115, slices).unwrap();
+        let ah = inputs
+            .preserved
+            .iter()
+            .find(|input| input.name == "eax" && !input.segment)
+            .expect("AH is untouched by a leaf that writes only AL");
+        assert_eq!((ah.low_bit, ah.bits), (8, 24), "{inputs:?}");
+        assert!(
+            !inputs
+                .preserved
+                .iter()
+                .any(|input| input.name == "eax" && input.low_bit == 0 && input.bits == 8)
+        );
+        let whole = profile::profile(profile::X86_16_LEAF_STATE_PROFILE).unwrap();
+        let frozen = callee_reads::real_mode_inputs(&image, 0x115, whole).unwrap();
+        assert!(!frozen.preserved.iter().any(|input| input.name == "eax"));
+        // Row 138 inherits row 137's bit-range certificate unchanged.
+        let inherited =
+            callee_reads::real_mode_inputs(&image, 0x115,
+                profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap()).unwrap();
+        assert_eq!(inherited.preserved, inputs.preserved, "{inherited:?}");
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        let answers = HelperInputs {
+            entry: 0x115,
+            inputs: std::sync::Arc::new(inputs),
+        };
+        let run = |id| {
+            pipeline::run_with(
+                &graph,
+                &pipeline::Context::for_profile(profile::profile(id).unwrap()),
+                &answers,
+            )
+        };
+        // Which value the store at `address` writes, traced through the
+        // operations simplification leaves.
+        fn contains(
+            function: &crate::decompile::hir::Function,
+            root: crate::decompile::hir::ValueId,
+            want: impl Fn(&Op) -> bool + Copy,
+        ) -> bool {
+            let mut stack = vec![root];
+            let mut seen = vec![false; function.values.len()];
+            while let Some(id) = stack.pop() {
+                let Some(flag) = seen.get_mut(id as usize) else {
+                    continue;
+                };
+                if *flag {
+                    continue;
+                }
+                *flag = true;
+                match &function.values[id as usize].op {
+                    op if want(op) => return true,
+                    Op::Not(v) | Op::Neg(v) | Op::Ext { v, .. } | Op::Extract { v, .. } => {
+                        stack.push(*v)
+                    }
+                    Op::Bin(_, a, b) => {
+                        stack.push(*a);
+                        stack.push(*b);
+                    }
+                    Op::Insert { into, v, .. } => {
+                        stack.push(*into);
+                        stack.push(*v);
+                    }
+                    Op::Select { c, t, f } => {
+                        stack.push(*c);
+                        stack.push(*t);
+                        stack.push(*f);
+                    }
+                    Op::Phi { inputs, .. } => {
+                        stack.extend(inputs.iter().map(|(_, value)| *value));
+                    }
+                    Op::Load { addr, .. } => stack.push(*addr),
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn function_of(output: &pipeline::Output) -> &crate::decompile::hir::Function {
+            match &output.ssa {
+                pipeline::SsaDocument::Pruned(ssa) => &ssa.function,
+                _ => panic!("DOS profiles keep a pruned SSA document"),
+            }
+        }
+        let stored_at =
+            |function: &crate::decompile::hir::Function, address: u128| {
+                function.values.iter().find_map(|value| match &value.op {
+                    Op::Store { addr, v, .. }
+                        if contains(function, *addr, |op| {
+                            matches!(op, Op::Const(c) if c.get() == address)
+                        }) =>
+                    {
+                        Some(*v)
+                    }
+                    _ => None,
+                })
+            };
+        let from_call = |function: &crate::decompile::hir::Function, id| {
+            contains(function, id, |op| matches!(op, Op::CallResult { .. }))
+        };
+        let current = run(profile::X86_16_LEAF_SLICES_PROFILE);
+        let text = current
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = run(profile::X86_16_LEAF_STATE_PROFILE);
+        let old_text = old
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Row136 keeps AH from the whole call result; row137 takes AH from the
+        // value before the call and only AL from the symbolic result.
+        let ah = stored_at(function_of(&old), 0x1234).expect("row136 stores AH");
+        assert!(from_call(function_of(&old), ah), "row136: {old_text}");
+        let al = stored_at(function_of(&old), 0x1235).expect("row136 stores AL");
+        assert!(from_call(function_of(&old), al), "row136: {old_text}");
+        let ah = stored_at(function_of(&current), 0x1234).expect("row137 stores AH");
+        assert!(!from_call(function_of(&current), ah), "row137: {text}");
+        let al = stored_at(function_of(&current), 0x1235).expect("row137 stores AL");
+        assert!(from_call(function_of(&current), al), "row137: {text}");
+        assert!(text.contains("__result_eax"), "{text}");
+        assert!(old_text.contains("__result_eax"), "{old_text}");
+        // Malformed/replayed ranges never reach Extract/Insert or preserve AH.
+        for (low_bit, bits) in [(8, 0), (32, 8), (8, 255), (255, 8)] {
+            let invalid = HelperInputs { entry: 0x115, inputs: std::sync::Arc::new(
+                callee_reads::RealModeInputs { inputs: Vec::new(), preserved: vec![
+                    callee_reads::RealModeInput { name: "eax".into(), segment: false, low_bit, bits }
+                ] }) };
+            let output = pipeline::run_with(&graph, &pipeline::Context::for_profile(slices), &invalid);
+            let f = function_of(&output);
+            let ah = stored_at(f, 0x1234).unwrap();
+            assert!(from_call(f, ah), "invalid range {low_bit}/{bits}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Row138's load-address seed: a register that forms a modeled load's
+    /// address is an entry read even when an unknown near call kills the
+    /// loaded value. A pointer written first, or one an earlier call left
+    /// unknown, is not entry state. Row137 keeps its answer.
+    #[test]
+    fn a_load_address_is_entry_state_only_under_row_138() {
+        use crate::decompile::{callee_reads, pipeline, profile};
+        // 0x10A: mov ah,[di]; call 0x117; mov [0x200],ah; ret
+        let pre_call = &[
+            0x8a, 0x25, // mov ah, [di]
+            0xe8, 0x08, 0x00, // call 0x117
+            0x88, 0x26, 0x00, 0x02, // mov [0x200], ah
+            0xc3, // ret
+            0x90, 0x90, 0x90, // filler
+            0xc3, // 0x117: ret
+        ][..];
+        // 0x10A: mov di,0x1234; mov ah,[di]; call 0x118; mov [0x200],ah; ret
+        let written = &[
+            0xbf, 0x34, 0x12, // mov di, 0x1234
+            0x8a, 0x25,
+            0xe8, 0x06, 0x00, // call 0x118
+            0x88, 0x26, 0x00, 0x02,
+            0xc3,
+            0x90, // filler
+            0xc3, // 0x118: ret
+        ][..];
+        // 0x10A: call 0x115; mov ah,[di]; mov [0x200],ah; ret
+        let after_call = &[
+            0xe8, 0x08, 0x00, // call 0x115
+            0x8a, 0x25,
+            0x88, 0x26, 0x00, 0x02,
+            0xc3,
+            0x90, // filler
+            0xc3, // 0x115: ret
+        ][..];
+        let row137 = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        let row138 = profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap();
+        for (name, body, keeps) in [
+            ("load-address-pre-call", pre_call, true),
+            ("load-address-overwritten", written, false),
+            ("load-address-post-call", after_call, false),
+        ] {
+            let path = write_com_fixture(name, &helper_caller(body));
+            let image = crate::image::Image::open(&path).unwrap();
+            let frozen = callee_reads::real_mode_inputs(&image, 0x10a, row137).unwrap();
+            assert!(
+                !frozen.inputs.iter().any(|input| input.name == "edi"),
+                "{name} row137: {frozen:?}"
+            );
+            let observed = callee_reads::real_mode_inputs(&image, 0x10a, row138).unwrap();
+            let di = observed
+                .inputs
+                .iter()
+                .find(|input| input.name == "edi" && !input.segment);
+            assert_eq!(di.is_some(), keeps, "{name} row138: {observed:?}");
+            if let Some(di) = di {
+                assert_eq!(di.low_bit, 0, "{name}: {observed:?}");
+                assert!(di.bits >= 16, "{name}: {observed:?}");
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        // The caller's `mov di,0x1391` stays live because the callee's own
+        // body reads DI to form a load address.
+        let mut body = vec![
+            0xbf, 0x91, 0x13, // mov di, 0x1391
+            0xe8, 0x04, 0x00, // call 0x10a
+            0xc3, // ret
+            0x90, 0x90, 0x90,
+        ];
+        body.extend_from_slice(pre_call);
+        let path = write_com_fixture("load-address-caller", &scored_com(&body));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        let observed = callee_reads::real_mode_inputs(&image, 0x10a, row138).unwrap();
+        let answers = HelperInputs {
+            entry: 0x10a,
+            inputs: std::sync::Arc::new(observed),
+        };
+        let output = pipeline::run_with(&graph, &pipeline::Context::current(), &answers);
+        let text = output
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let call = text.lines().find(|line| line.contains("sub_10a(")).unwrap_or(&text);
+        assert!(call.contains("di input"), "{text}");
+        assert!(call.contains("0x1391"), "{text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A leaf that writes `AH`, `AX`, or `EAX` cannot certify AH,
+    /// and a partial, transferred, or storing body proves nothing at all.
+    #[test]
+    fn leaf_slices_refuse_any_write_that_overlaps_ah() {
+        use crate::decompile::{callee_reads, profile};
+        let row = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        for (name, helper) in [
+            ("write-ah", &[0xb4, 0x01, 0xc3][..]),
+            ("write-ax", &[0xb8, 0x01, 0x00, 0xc3][..]),
+            ("write-eax", &[0x66, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3][..]),
+            ("interrupt", &[0xb4, 0x30, 0xcd, 0x21, 0xc3][..]),
+            ("nested", &[0xe8, 0x00, 0x00, 0xc3][..]),
+            ("store", &[0x89, 0x16, 0x34, 0x12, 0xc3][..]),
+            ("far-ret", &[0xcb][..]),
+            ("indirect", &[0xff, 0xe0][..]),
+            ("far-jump", &[0xea, 0x0a, 0x01, 0, 0][..]),
+            ("partial", &[0xd9, 0xe8, 0xc3][..]),
+            ("implicit-ax", &[0xf6, 0xe3, 0xc3][..]),
+            ("implicit-ah", &[0x9f, 0xc3][..]),
+            ("popa", &[0x61, 0xc3][..]),
+        ] {
+            let path = write_com_fixture(&format!("dos-leaf-slice-negative-{name}"), &helper_caller(helper));
+            let image = crate::image::Image::open(&path).unwrap();
+            let summary = callee_reads::real_mode_inputs(&image, 0x10a, row);
+            // The write overlaps AH, so no preserved range may cover bit 8.
+            let overlaps_ah = |inputs: &callee_reads::RealModeInputs| inputs.preserved.iter().any(|input| {
+                input.name == "eax" && !input.segment
+                    && input.low_bit <= 8
+                    && u16::from(input.low_bit) + u16::from(input.bits) > 8
+            });
+            assert!(
+                summary.as_ref().is_none_or(|summary| !overlaps_ah(summary)),
+                "{name}: {summary:?}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        // `INC AL` alone still certifies the rest of EAX.
+        let path = write_com_fixture("dos-leaf-slice-inc-al", &helper_caller(&[0xfe, 0xc0, 0xc3]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let summary = callee_reads::real_mode_inputs(&image, 0x10a, row).unwrap();
+        assert!(summary.preserved.iter().any(|input| input.name == "eax" && !input.segment));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The actual `11CA` body of SBOPL2, at `0x100`: `MOV AX,ES:[DI]` or
+    /// zero, selected by the flags of `REPE CMPSB`. Row 139 prints the low
+    /// 16 bits of EAX at the return as machine exit state, keeping the
+    /// branch and the memory operand. Row 138 keeps `return;` alone, and the
+    /// function stays `void`: the observation is not a result.
+    #[test]
+    fn a_real_mode_return_shows_its_machine_exit_state_only_under_row_139() {
+        use crate::decompile::hir::{Op, RetLoc, Terminator};
+        use crate::decompile::{pipeline, profile};
+        let body: &[u8] = &[
+            0x06, 0x56, 0x57, // push es, si, di
+            0xb8, 0x65, 0x35, // mov ax, 0x3565
+            0xcd, 0x21, // int 21h (get vector 0x65)
+            0xb9, 0x13, 0x00, // mov cx, 0x13
+            0xbe, 0x6e, 0x13, // mov si, 0x136e
+            0x8b, 0xfb, // mov di, bx
+            0x83, 0xef, 0x18, // sub di, 0x18
+            0x26, 0x8b, 0x05, // mov ax, es:[di]
+            0x83, 0xc7, 0x02, // add di, 2
+            0xf3, 0xa6, // repe cmpsb
+            0x74, 0x02, // je +2
+            0x2b, 0xc0, // sub ax, ax
+            0x5f, 0x5e, 0x07, // pop di, si, es
+            0xc3, // ret
+        ];
+        let path = write_com_fixture("dos-machine-exit-11ca", &scored_com(body));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .unwrap();
+        assert_eq!(graph.instruction_count, 18, "{:?}", graph.warnings);
+        let joined = |output: &pipeline::Output| {
+            output
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let live = pipeline::run(&graph, &pipeline::Context::current());
+        assert_eq!(
+            profile::base_profile_id(live.profile.id),
+            profile::X86_16_LEAF_AL_EXIT_PROFILE
+        );
+        let text = joined(&live);
+        assert!(text.contains("void sub_100("), "{text}");
+        assert!(
+            text.contains("machine exit state: ax = (uint16_t)"),
+            "{text}"
+        );
+        assert!(text.contains("not a result */"), "{text}");
+        // The live row is 140; the whole word is proved for `11CA`, so the
+        // full-word comment is kept and the low byte is not narrowed.
+        assert!(!text.contains("al = (uint8_t)"), "{text}");
+        // The value keeps the branch and the memory operand: both the load
+        // and the zero reach the observation.
+        assert!(text.contains("es_base"), "{text}");
+        // It is a comment after `return;`, never a C result.
+        assert!(text.contains("return; /* machine exit state"), "{text}");
+        assert!(!text.contains("return (uint16_t)"), "{text}");
+        let function = match &live.ssa {
+            pipeline::SsaDocument::Pruned(ssa) => &ssa.function,
+            _ => panic!("DOS profiles keep a pruned SSA document"),
+        };
+        let (state, value) = function
+            .blocks
+            .iter()
+            .find_map(|block| match &block.term {
+                Terminator::Return { values, .. } => values
+                    .iter()
+                    .find(|(loc, _)| matches!(loc, RetLoc::Machine(_)))
+                    .copied(),
+                _ => None,
+            })
+            .expect("row 139 observes the machine exit state");
+        assert!(matches!(
+            function.value(value).op,
+            Op::Phi { .. } | Op::Select { .. } | Op::Insert { .. }
+        ));
+        assert!(function.var_is(state.var(), "eax"), "{state:?}");
+
+        let frozen = profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap();
+        let old = pipeline::run(&graph, &pipeline::Context::for_profile(frozen));
+        let old_text = joined(&old);
+        assert!(!old_text.contains("machine exit state"), "{old_text}");
+        // Frozen138 elides the final empty return, as the actual baseline
+        // does; a new test must not force that historical text to change.
+        assert!(old_text.contains("void sub_100("), "{old_text}");
+        assert!(!old_text.contains("return (uint16_t)"), "{old_text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Machine exit state needs a write of all 16 low bits on every path: a
+    /// whole `AX` write shows it; the entry value, a partial `AL`/`AH` write,
+    /// a call's result and a join with an unwritten path do not.
+    #[test]
+    fn machine_exit_state_needs_a_known_low_16_bit_write_on_every_path() {
+        use crate::decompile::{pipeline, profile};
+        let row = profile::profile(profile::X86_16_MACHINE_EXIT_STATE_PROFILE).unwrap();
+        for (name, body, shown) in [
+            ("known", &[0xb8, 1, 0, 0xc3][..], true),
+            ("zero-identical-slices", &[0x2b, 0xc0, 0xc3][..], true),
+            ("different-register-slices", &[0x2b, 0xc3, 0xc3][..], false),
+            ("ret-imm16", &[0xb8, 1, 0, 0xc2, 2, 0][..], true),
+            ("ret-operand32", &[0xb8, 1, 0, 0x66, 0xc3][..], false),
+            ("entry", &[0xc3][..], false),
+            ("partial-al", &[0xb0, 1, 0xc3][..], false),
+            ("partial-ah", &[0xb4, 1, 0xc3][..], false),
+            ("call-result", &[0xcd, 0x21, 0xc3][..], false),
+            ("far-return", &[0xb8, 1, 0, 0xcb][..], false),
+            ("interrupt-return", &[0xb8, 1, 0, 0xcf][..], false),
+            // IN AL's whole-EAX intrinsic result still carries old AH.
+            ("port-partial-al", &[0xe4, 0x60, 0xc3][..], false),
+            ("port-after-unknown", &[0xcd, 0x21, 0xe4, 0x60, 0x24, 0xfe, 0xc3][..], false),
+            // `test bx,bx; je +3; mov ax,1; ret`: one path leaves AX alone.
+            ("join-with-entry", &[0x85, 0xdb, 0x74, 0x03, 0xb8, 1, 0, 0xc3][..], false),
+        ] {
+            let path = write_com_fixture(
+                &format!("dos-machine-exit-negative-{name}"),
+                &scored_com(body),
+            );
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(
+                &image,
+                0x100,
+                crate::analysis::Limits {
+                    max_instructions: 32,
+                    max_blocks: 8,
+                },
+            )
+            .unwrap();
+            let output = pipeline::run(&graph, &pipeline::Context::for_profile(row));
+            let text = output
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                text.contains("machine exit state"),
+                shown,
+                "{name}: {text}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// The actual `125B` body of SBOPL2, at `0x100`: `CMP AL,61h; JB ret;
+    /// CMP AL,7Ah; JA ret; SUB AL,20h; RET`. Row 139's whole-word proof
+    /// refuses it (AL is written on one branch only), so `SUB AL,20h` is
+    /// unobserved and dropped. Row 140 observes the low byte as machine exit
+    /// state: the subtraction becomes a real use, and the comment says what
+    /// AL holds without making the function return anything.
+    #[test]
+    fn a_real_mode_al_exit_keeps_the_subtraction_row_139_drops() {
+        use crate::decompile::hir::{RetLoc, Terminator};
+        use crate::decompile::{pipeline, profile};
+        let body: &[u8] = &[
+            0x3c, 0x61, // cmp al, 0x61
+            0x72, 0x06, // jb 0x10a
+            0x3c, 0x7a, // cmp al, 0x7a
+            0x77, 0x02, // ja 0x10a
+            0x2c, 0x20, // sub al, 0x20
+            0xc3, // ret
+        ];
+        let path = write_com_fixture("dos-machine-al-exit-125b", &scored_com(body));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        let joined = |output: &pipeline::Output| {
+            output
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let live = pipeline::run(&graph, &pipeline::Context::current());
+        assert_eq!(
+            profile::base_profile_id(live.profile.id),
+            profile::X86_16_LEAF_AL_EXIT_PROFILE
+        );
+        let text = joined(&live);
+        // The function is still `void` and the observation is a comment.
+        assert!(text.contains("void sub_100("), "{text}");
+        assert!(text.contains("return; /* machine exit state"), "{text}");
+        assert!(text.contains("machine exit state: al = (uint8_t)("), "{text}");
+        assert!(text.contains("not a result */"), "{text}");
+        assert!(!text.contains("return (uint8_t)"), "{text}");
+        assert!(!text.contains("ax = (uint16_t)"), "{text}");
+        // The subtraction is now observed, so it survives DCE and the two
+        // bounds that guard it stay live as well.
+        assert!(text.contains("- 0x20"), "{text}");
+        assert!(text.contains("0x61") && text.contains("0x7a"), "{text}");
+        let function = match &live.ssa {
+            pipeline::SsaDocument::Pruned(ssa) => &ssa.function,
+            _ => panic!("DOS profiles keep a pruned SSA document"),
+        };
+        let (state, value) = function
+            .blocks
+            .iter()
+            .find_map(|block| match &block.term {
+                Terminator::Return { values, .. } => values
+                    .iter()
+                    .find(|(loc, _)| matches!(loc, RetLoc::MachineAl(_)))
+                    .copied(),
+                _ => None,
+            })
+            .expect("row 140 observes the low byte of the exit state");
+        assert!(function.var_is(state.var(), "eax"), "{state:?}");
+        assert!(
+            !matches!(function.value(value).op, crate::decompile::hir::Op::LiveIn(_)),
+            "the observation is a value, not the entry state"
+        );
+        assert!(
+            !function.blocks.iter().any(|block| matches!(&block.term,
+                Terminator::Return { values, .. }
+                    if values.iter().any(|(loc, _)| matches!(loc, RetLoc::Machine(_))))),
+            "row 140 does not also claim the whole word"
+        );
+
+        // Row 139 keeps its frozen text: no observation, and `SUB AL,20h` is
+        // dropped because nothing observes it.
+        let row139 = profile::profile(profile::X86_16_MACHINE_EXIT_STATE_PROFILE).unwrap();
+        let old = joined(&pipeline::run(&graph, &pipeline::Context::for_profile(row139)));
+        assert!(!old.contains("machine exit state"), "{old}");
+        assert!(!old.contains("- 0x20"), "{old}");
+        assert!(old.contains("void sub_100("), "{old}");
+        // Row 138 prints neither.
+        let row138 = profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap();
+        let older = joined(&pipeline::run(&graph, &pipeline::Context::for_profile(row138)));
+        assert!(!older.contains("machine exit state"), "{older}");
+        assert!(!older.contains("- 0x20"), "{older}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The row-140 observation is bounded: it needs a near return, a complete
+    /// exact leaf, an `AL` that is the entry value or this body's own
+    /// arithmetic, and an untouched `AH`. The full word, when the body wrote
+    /// it on every path, keeps row 139's `ax` comment instead.
+    #[test]
+    fn a_leaf_al_exit_needs_an_entry_or_body_al_and_an_untouched_ah() {
+        use crate::decompile::{pipeline, profile};
+        let row = profile::profile(profile::X86_16_LEAF_AL_EXIT_PROFILE).unwrap();
+        for (name, body, shown) in [
+            // The `125B` shape, and its unconditional counterpart.
+            ("conditional-sub", &[0x3c, 0x61, 0x72, 0x06, 0x3c, 0x7a, 0x77, 0x02, 0x2c, 0x20, 0xc3][..], "al"),
+            ("sub-al", &[0x2c, 0x20, 0xc3][..], "al"),
+            // The full word is proved, so row 139's comment is kept and the
+            // low byte is not narrowed to `al`.
+            ("whole-ax", &[0xb8, 1, 0, 0xc3][..], "ax"),
+            // No write at all: the entry value alone is not observed.
+            ("entry", &[0xc3][..], ""),
+            ("flags-only", &[0xf9, 0xc3][..], ""),
+            // `mov al,al` computes nothing.
+            ("self-copy", &[0x8a, 0xc0, 0xc3][..], ""),
+            // AH is written, so the word is only partly the body's.
+            ("partial-ah", &[0xb4, 1, 0xc3][..], ""),
+            // A call, a store, an intrinsic, and an unmodeled port read all
+            // leave the leaf gate or the AL walk without a proof.
+            ("call", &[0xcd, 0x21, 0xc3][..], ""),
+            ("store", &[0x89, 0x16, 0x34, 0x12, 0xc3][..], ""),
+            ("store-with-sub", &[0x89, 0x16, 0x34, 0x12, 0x2c, 0x20, 0xc3][..], ""),
+            ("port-al", &[0xe4, 0x60, 0xc3][..], ""),
+            // Only an unprefixed 16-bit near return is certified.
+            ("far-return", &[0xb8, 1, 0, 0xcb][..], ""),
+            ("interrupt-return", &[0xb8, 1, 0, 0xcf][..], ""),
+            ("ret-operand32", &[0xb8, 1, 0, 0x66, 0xc3][..], ""),
+        ] {
+            let path = write_com_fixture(
+                &format!("dos-leaf-al-exit-{name}"),
+                &scored_com(body),
+            );
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(
+                &image,
+                0x100,
+                crate::analysis::Limits {
+                    max_instructions: 32,
+                    max_blocks: 8,
+                },
+            )
+            .unwrap();
+            let output = pipeline::run(&graph, &pipeline::Context::for_profile(row));
+            let text = output
+                .decompilation
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let needle = match shown {
+                "al" => "machine exit state: al = (uint8_t)(",
+                "ax" => "machine exit state: ax = (uint16_t)(",
+                _ => "",
+            };
+            if needle.is_empty() {
+                assert!(!text.contains("machine exit state"), "{name}: {text}");
+            } else {
+                assert!(text.contains(needle), "{name}: {text}");
+                // One role per return: every printed return carries this
+                // comment and never the other width's.
+                assert_eq!(
+                    text.matches("return;").count(),
+                    text.matches(needle).count(),
+                    "{name}: {text}"
+                );
+                let other = if shown == "al" { "ax = (uint16_t)" } else { "al = (uint8_t)" };
+                assert!(!text.contains(other), "{name}: {text}");
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn leaf_state_certificates_refuse_transfers_stores_and_partial_writes() {
+        use crate::decompile::{callee_reads, profile};
+        let row=profile::profile(profile::X86_16_LEAF_STATE_PROFILE).unwrap();
+        for (name,helper,dx_kept) in [
+            ("write-dl", &[0xb2,1,0xc3][..], false),
+            ("interrupt", &[0xb4,0x30,0xcd,0x21,0xc3][..], false),
+            ("nested", &[0xe8,0,0,0xc3][..], false),
+            ("far", &[0xcb][..], false),
+            ("store", &[0x89,0x16,0x34,0x12,0xc3][..], false),
+        ] {
+            let path=write_com_fixture(&format!("dos-leaf-negative-{name}"),&helper_caller(helper));
+            let image=crate::image::Image::open(&path).unwrap();
+            let summary=callee_reads::real_mode_inputs(&image,0x10a,row);
+            assert_eq!(summary.as_ref().is_some_and(|s|s.preserved.iter().any(|p|p.name=="edx")),dx_kept,"{name}: {summary:?}");
+            if name != "write-dl" {assert!(summary.as_ref().is_none_or(|s|s.preserved.is_empty()),"{name}: {summary:?}");}
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local SGYJ corpus; diagnostic, not a production repair"]
+    fn local_sbopl2_helper_di_input_boundary_diagnostic() {
+        use crate::decompile::{callee_reads, profile};
+        let original = std::path::Path::new("F:/test/SGYJ/SBOPL2.COM");
+        let row = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        let image = crate::image::Image::open(original).unwrap();
+        let baseline = callee_reads::real_mode_inputs(&image, 0x1266, row).unwrap();
+        println!("SBOPL2_DI_BASELINE {baseline:?}");
+        assert!(!baseline.inputs.iter().any(|p| p.name == "edi"));
+        let mut bytes = std::fs::read(original).unwrap();
+        assert_eq!(&bytes[0x117a..0x1182], &[0x8a,0x25,0xe8,0xdc,0xff,0x47,0x3a,0xc4]);
+        // Controlled diagnostic only: never modify the original corpus file.
+        // Removing the opaque boundary tests whether the pre-call AH load
+        // becomes observable without installing any callee preservation facts.
+        bytes[0x117c..0x117f].copy_from_slice(&[0x90,0x90,0x90]);
+        let path = write_com_fixture("sbopl2-di-boundary-diagnostic", &bytes);
+        let changed = crate::image::Image::open(&path).unwrap();
+        let without_call = callee_reads::real_mode_inputs(&changed, 0x1266, row).unwrap();
+        println!("SBOPL2_DI_WITHOUT_CALL {without_call:?}");
+        assert!(without_call.inputs.iter().any(|p| p.name == "edi" && p.low_bit == 0 && p.bits >= 16));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The actual indexed SBOPL2 caller sets DI to 0x1391/0x1395 before its
+    /// two calls to 0x1266. Row138's observed DI input keeps both values in
+    /// the caller text. Ignored: requires the local SGYJ corpus.
+    #[test]
+    #[ignore = "requires the local SGYJ corpus; actual caller witness"]
+    fn local_sbopl2_caller_keeps_the_observed_di_input() {
+        use crate::decompile::{callee_reads, pipeline, profile};
+        let image =
+            crate::image::Image::open(std::path::Path::new("F:/test/SGYJ/SBOPL2.COM")).unwrap();
+        let row137 = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        let row138 = profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap();
+        let frozen = callee_reads::real_mode_inputs(&image, 0x1266, row137).unwrap();
+        assert!(!frozen.inputs.iter().any(|p| p.name == "edi"), "{frozen:?}");
+        let observed = callee_reads::real_mode_inputs(&image, 0x1266, row138).unwrap();
+        let di = observed
+            .inputs
+            .iter()
+            .find(|p| p.name == "edi" && !p.segment)
+            .expect("0x127a MOV AH,[DI] reads DI");
+        assert_eq!(di.low_bit, 0);
+        assert!(di.bits >= 16);
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 512,
+                max_blocks: 64,
+            },
+        )
+        .unwrap();
+        let answers = HelperInputs {
+            entry: 0x1266,
+            inputs: std::sync::Arc::new(observed),
+        };
+        let output = pipeline::run_with(&graph, &pipeline::Context::current(), &answers);
+        let text = output
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for value in ["0x1391", "0x1395"] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("edi input") && line.contains(value)),
+                "{value} is not an observed DI input:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local SGYJ corpus"]
+    fn local_sbopl2_leaf_state_keeps_scan_pointer_and_count() {
+        use crate::decompile::{callee_reads, pipeline, profile};
+        let image = crate::image::Image::open(std::path::Path::new("F:/test/SGYJ/SBOPL2.COM")).unwrap();
+        let row = profile::profile(profile::X86_16_LEAF_STATE_PROFILE).unwrap();
+        let answer = callee_reads::real_mode_inputs(&image,0x125b,row).unwrap();
+        for root in ["ecx","esi","edi","ds","es"] {
+            assert!(answer.preserved.iter().any(|p|p.name==root),"{root}: {answer:?}");
+        }
+        assert!(!answer.preserved.iter().any(|p|p.name=="eax"));
+        let source=HelperInputs {entry:0x125b,inputs:std::sync::Arc::new(answer)};
+        let graph=crate::analysis::analyze_function(&image,0x1266,
+            crate::analysis::Limits {max_instructions:512,max_blocks:64}).unwrap();
+        let render=|id| pipeline::run_with(&graph,&pipeline::Context::for_profile(profile::profile(id).unwrap()),&source)
+            .decompilation.lines.iter().map(|l|l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let before=render(profile::X86_16_SERVICE_NOTES_PROFILE);
+        let after=render(profile::X86_16_LEAF_STATE_PROFILE);
+        assert!(before.contains("__result_esi") && before.contains("__result_ecx") && before.contains("__result_edi"),"{before}");
+        assert!(!after.contains("__result_esi") && !after.contains("__result_ecx") && !after.contains("__result_edi"),"{after}");
+        assert!(!after.contains("unknown_ds_base_127c"),"{after}");
+        assert!(after.contains("__result_eax"),"{after}");
+        println!("SBOPL2 1266 BEFORE:\n{before}\nAFTER:\n{after}");
+    }
+
+    #[test]
+    fn dos_service_notes_require_local_selectors_and_preserve_unknown_effects() {
+        use crate::decompile::{pipeline, profile};
+        for (name, code, expected) in [
+            ("string", &[0xba,0xd2,0x05,0xb4,0x09,0xcd,0x21,0xc3][..], Some("write '$'-terminated string at DS:DX")),
+            ("version", &[0xb4,0x30,0xcd,0x21,0xc3][..], Some("returned AL=major/AH=minor")),
+            ("child", &[0xb4,0x4d,0xcd,0x21,0xc3][..], Some("returned AL=code/AH=termination type")),
+            ("bios", &[0xb4,0x09,0xcd,0x10,0xc3][..], None),
+            ("unknown", &[0xcd,0x21,0xc3][..], None),
+            ("overwrite", &[0xb4,0x09,0xb4,0x42,0xcd,0x21,0xc3][..], None),
+        ] {
+            let path = write_com_fixture(&format!("dos-service-note-{name}"), &scored_com(code));
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(&image, 0x100,
+                crate::analysis::Limits { max_instructions: 64, max_blocks: 16 }).unwrap();
+            let text = |id| pipeline::run(&graph, &pipeline::Context::for_profile(profile::profile(id).unwrap()))
+                .decompilation.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+            let current = text(profile::X86_16_SERVICE_NOTES_PROFILE);
+            assert_eq!(current.contains("DOS convention"), expected.is_some(), "{name}: {current}");
+            if let Some(expected) = expected { assert!(current.contains(expected), "{current}"); }
+            assert!(current.contains("interrupt handler effects are not modeled"), "{current}");
+            let old = text(profile::X86_16_EXIT_TEXT_PROFILE);
+            assert!(!old.contains("DOS convention"), "{old}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn dos_exit_text_labels_only_a_proven_terminal_ah4c() {
+        use crate::decompile::{pipeline, profile};
+        for (name, code, exit) in [
+            ("known", &[0xb4,0x4c,0xcd,0x21,0xc3][..], true),
+            ("written-away", &[0xb4,0x4c,0xb4,0x09,0xcd,0x21,0xc3][..], false),
+            ("unknown", &[0xcd,0x21,0xc3][..], false),
+            ("bios", &[0xb4,0x4c,0xcd,0x16,0xc3][..], false),
+        ] {
+            let path = write_com_fixture(&format!("dos-exit-{name}"), &scored_com(code));
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(&image, 0x100,
+                crate::analysis::Limits { max_instructions: 64, max_blocks: 16 }).unwrap();
+            let text_of = |id| {
+                let row = profile::profile(id).unwrap();
+                pipeline::run(&graph, &pipeline::Context::for_profile(row))
+                    .decompilation.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+            };
+            let current = text_of(profile::X86_16_EXIT_TEXT_PROFILE);
+            assert_eq!(current.contains("DOS INT 21h/AH=4Ch terminates"), exit, "{name}: {current}");
+            assert!(current.contains("interrupt handler effects are not modeled"), "{current}");
+            let old = text_of(profile::X86_16_LOCAL_INPUTS_PROFILE);
+            assert!(!old.contains("DOS INT 21h/AH=4Ch terminates"), "{old}");
+            if exit { assert!(old.contains("__trap()"), "{old}"); assert!(!current.contains("__trap()"), "{current}"); }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn real_mode_helper_keeps_reads_before_a_nested_near_call() {
+        use crate::decompile::{callee_reads, profile};
+        // MOV BX,DX; MOV DL,[BX]; MOV [1234h],DL; CALL leaf; RET;
+        // leaf: RET. DX is visibly consumed before the unknown call.
+        let helper = [0x8b,0xda, 0x8a,0x17, 0x88,0x16,0x34,0x12,
+                      0xe8,0x01,0x00, 0xc3, 0xc3];
+        let path = write_com_fixture("dos-helper-nested-near", &helper_caller(&helper));
+        let image = crate::image::Image::open(&path).unwrap();
+        let old = profile::profile(profile::X86_16_NARROW_INPUTS_PROFILE).unwrap();
+        assert!(callee_reads::real_mode_inputs(&image, 0x10a, old).is_none());
+        let row = profile::profile(profile::X86_16_EXIT_TEXT_PROFILE).unwrap();
+        let inputs = callee_reads::real_mode_inputs(&image, 0x10a, row)
+            .expect("local reads survive a later unresolved callee effect");
+        assert!(inputs.inputs.iter().any(|i| i.name == "edx" && i.bits >= 16), "{inputs:?}");
+        // Reject a nested indirect call: this layer does not infer its targets.
+        let mut indirect = helper.to_vec();
+        indirect[8..11].copy_from_slice(&[0xff, 0x17, 0x90]);
+        let other = write_com_fixture("dos-helper-nested-indirect", &helper_caller(&indirect));
+        let other_image = crate::image::Image::open(&other).unwrap();
+        assert!(callee_reads::real_mode_inputs(&other_image, 0x10a, row).is_none());
+        std::fs::remove_file(other).unwrap();
+        // A far callee is not covered by this narrowly modeled boundary.
+        let mut far = helper[..8].to_vec();
+        far.extend_from_slice(&[0x9a,0,0,0,0,0xc3]);
+        let other = write_com_fixture("dos-helper-nested-far", &helper_caller(&far));
+        let other_image = crate::image::Image::open(&other).unwrap();
+        assert!(callee_reads::real_mode_inputs(&other_image, 0x10a, row).is_none());
+        std::fs::remove_file(other).unwrap();
+        // Reads AFTER a call are its unknown post-state, not helper entry
+        // inputs. No recursive preservation/forwarding inference is allowed.
+        let after = [0xe8,0x09,0x00, 0x8b,0xda, 0x8a,0x17,
+                     0x88,0x16,0x34,0x12, 0xc3, 0xc3];
+        let other = write_com_fixture("dos-helper-after-call", &helper_caller(&after));
+        let other_image = crate::image::Image::open(&other).unwrap();
+        let after_inputs = callee_reads::real_mode_inputs(&other_image, 0x10a, row).unwrap();
+        assert!(!after_inputs.inputs.iter().any(|i| i.name == "edx"), "{after_inputs:?}");
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn real_mode_helper_byte_input_stays_narrow_across_a_join() {
+        use crate::decompile::{callee_reads, profile};
+        // TEST AL,AL; JZ join; MOV DL,1; join: MOV [1234h],DL; RET.
+        // One predecessor overwrites DL, neither predecessor reads DH.
+        let helper = [0x84, 0xc0, 0x74, 0x02, 0xb2, 0x01,
+                      0x88, 0x16, 0x34, 0x12, 0xc3];
+        let path = write_com_fixture("dos-helper-byte-join", &helper_caller(&helper));
+        let image = crate::image::Image::open(&path).unwrap();
+        let row = profile::profile(profile::X86_16_EXIT_TEXT_PROFILE).unwrap();
+        let inputs = callee_reads::real_mode_inputs(&image, 0x10a, row).unwrap();
+        let dx = inputs.inputs.iter().find(|input| input.name == "edx").unwrap();
+        assert_eq!((dx.low_bit, dx.bits), (0, 8), "{inputs:?}");
+        let old = profile::profile(profile::X86_16_HELPER_INPUTS_PROFILE).unwrap();
+        let legacy = callee_reads::real_mode_inputs(&image, 0x10a, old).unwrap();
+        let dx = legacy.inputs.iter().find(|input| input.name == "edx").unwrap();
+        assert_eq!((dx.low_bit, dx.bits), (0, 32), "frozen row131: {legacy:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The body of the caller under test: `mov dx,0x556; call 0x10Ah; ret`,
+    /// with a gap the helper follows.
+    fn helper_caller(helper: &[u8]) -> Vec<u8> {
+        let mut body = vec![
+            0xba, 0x56, 0x05, // mov dx, 0x556
+            0xe8, 0x04, 0x00, // call 0x10a
+            0xc3, // ret
+            0x90, 0x90, 0x90, // unreachable filler through 0x109
+        ];
+        body.extend_from_slice(helper);
+        scored_com(&body)
+    }
+
+    #[test]
+    fn helper_input_fixture_starts_at_the_declared_call_target() {
+        use crate::decompile::profile;
+        let helper = [
+            0xbb, 0x6d, 0x05, 0x8c, 0xd8, 0x8e, 0xc0, 0xb8, 0x00, 0x4b, 0xcd, 0x21, 0xc3,
+        ];
+        let path = write_com_fixture("dos-helper-debug", &helper_caller(&helper));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x10a,
+            crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .unwrap();
+        assert_eq!(graph.status, crate::analysis::AnalysisStatus::Complete);
+        let row = profile::profile(profile::X86_16_EXIT_TEXT_PROFILE).unwrap();
+        assert!(row.has_real_mode_inputs());
+        let ir = crate::ir::lift_function_for_schema(&graph, row.ir_schema);
+        let first = &ir.blocks[0].instructions[0];
+        assert_eq!(first.address, 0x10a);
+        assert_eq!(first.bytes.as_str(), "bb6d05");
+        let options = crate::decompile::ssa_build::BuildOptions {
+            interrupt_inputs: true,
+            ..Default::default()
+        };
+        let build = crate::decompile::ssa_build::build(&ir, &options);
+        assert!(build.is_ok(), "{build:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_direct_real_mode_call_keeps_the_entry_state_its_callee_reads() {
+        use crate::decompile::{callee_reads, pipeline, profile};
+        // REKO3's 08CAh shape: BX, ES and AX are set before INT 21h/AH=4Bh;
+        // DS and DX are read, and DX is the caller's `mov dx,556h`.
+        let helper = [
+            0xbb, 0x6d, 0x05, // mov bx, 0x56d
+            0x8c, 0xd8, // mov ax, ds
+            0x8e, 0xc0, // mov es, ax
+            0xb8, 0x00, 0x4b, // mov ax, 0x4b00
+            0xcd, 0x21, // int 21h
+            0xc3, // ret
+        ];
+        let path = write_com_fixture("dos-helper-inputs", &helper_caller(&helper));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+        )
+        .unwrap();
+
+        // The observation: the helper's own body reads DS and the low 16
+        // bits of DX. BX, ES and AX are written before anything reads them.
+        let row = profile::profile(profile::X86_16_EXIT_TEXT_PROFILE).unwrap();
+        let observed =
+            callee_reads::real_mode_inputs(&image, 0x10a, row).expect("the helper is closed");
+        assert_eq!(
+            observed.inputs,
+            vec![
+                callee_reads::RealModeInput {
+                    name: "ds".to_owned(),
+                    segment: true,
+                    low_bit: 0,
+                    bits: 64,
+                },
+                callee_reads::RealModeInput {
+                    name: "edx".to_owned(),
+                    segment: false,
+                    low_bit: 0,
+                    bits: 16,
+                },
+            ]
+        );
+        // Row 130 does not observe callee inputs at all.
+        let frozen = profile::profile(profile::X86_16_INTERRUPT_INPUTS_PROFILE).unwrap();
+        assert!(callee_reads::real_mode_inputs(&image, 0x10a, frozen).is_none());
+
+        let answers = HelperInputs {
+            entry: 0x10a,
+            inputs: std::sync::Arc::new(observed),
+        };
+        let output = pipeline::run_with(&graph, &pipeline::Context::current(), &answers);
+        assert_eq!(
+            profile::base_profile_id(output.profile.id),
+            profile::X86_16_LEAF_AL_EXIT_PROFILE
+        );
+        let text = output
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // The caller's `mov dx,556h` reaches the call: the observed input
+        // keeps the definition alive and is labeled as the callee's read.
+        assert!(text.contains("/* dx input */"), "{text}");
+        assert!(text.contains("0x556"), "{text}");
+        assert!(text.contains("/* ds_base input */"), "{text}");
+        // The observation is a lower bound, so the list stays open.
+        assert!(text.contains("more arguments unknown"), "{text}");
+        assert!(!text.contains("/* unknown arguments */"), "{text}");
+        // Row 140 models the direct near call as a whole boundary, so the
+        // redundant opaque note is not printed; the open argument list above
+        // is what keeps the callee's other effects unclaimed.
+        assert!(
+            !text.contains("real-mode callee effects are not modeled"),
+            "{text}"
+        );
+
+        // Row 130 keeps its output: the call lists no input, and the DX write
+        // stays dead because nothing observed reads it.
+        let old = pipeline::run_with(&graph, &pipeline::Context::for_profile(frozen), &answers);
+        assert_eq!(
+            profile::base_profile_id(old.profile.id),
+            profile::X86_16_INTERRUPT_INPUTS_PROFILE
+        );
+        let old_text = old
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Base row 130 has no explicit-arguments twin: its historical
+        // rendering may be `sub_10a()`. Compare the exact old output with
+        // and without the new source instead of assuming twin wording.
+        let baseline = pipeline::run(&graph, &pipeline::Context::for_profile(frozen));
+        let baseline_text = baseline.decompilation.lines.iter()
+            .map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert_eq!(old_text, baseline_text);
+        assert!(!old_text.contains("0x556"), "{old_text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_real_mode_callee_that_writes_dx_first_reports_no_dx_input() {
+        use crate::decompile::{callee_reads, profile};
+        // The helper sets DX before INT 21h: DX is no input of the call.
+        let helper = [
+            0xba, 0x00, 0x00, // mov dx, 0
+            0xb8, 0x00, 0x4b, // mov ax, 0x4b00
+            0xcd, 0x21, // int 21h
+            0xc3, // ret
+        ];
+        let path = write_com_fixture("dos-helper-dx-written", &helper_caller(&helper));
+        let image = crate::image::Image::open(&path).unwrap();
+        let row = profile::profile(profile::X86_16_EXIT_TEXT_PROFILE).unwrap();
+        let observed =
+            callee_reads::real_mode_inputs(&image, 0x10a, row).expect("the helper is closed");
+        assert!(
+            !observed.inputs.iter().any(|input| input.name == "edx"),
+            "{:?}",
+            observed.inputs
+        );
+        assert!(observed.inputs.iter().any(|input| input.name == "ds"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_unmodeled_or_indirect_real_mode_callee_reports_no_inputs() {
+        use crate::decompile::{callee_reads, pipeline, profile};
+        let row = profile::profile(profile::X86_16_EXIT_TEXT_PROFILE).unwrap();
+        // INT3 is opaque, so the helper's body is not fully modeled.
+        let helper = [0xcc, 0xc3];
+        let path = write_com_fixture("dos-helper-opaque", &helper_caller(&helper));
+        let image = crate::image::Image::open(&path).unwrap();
+        assert!(callee_reads::real_mode_inputs(&image, 0x10a, row).is_none());
+        std::fs::remove_file(path).unwrap();
+
+        // An indirect call names no target to read: the caller keeps the
+        // unknown list it printed before the layer.
+        let path = write_com_fixture("dos-helper-indirect", &scored_com(&[
+            0xff, 0x17, // call word [bx]
+            0xc3, // ret
+        ]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        let output = pipeline::run(&graph, &pipeline::Context::current());
+        assert_eq!(
+            profile::base_profile_id(output.profile.id),
+            profile::X86_16_LEAF_AL_EXIT_PROFILE
+        );
+        let text = output
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("/* unknown arguments */"), "{text}");
+        assert!(!text.contains("input */"), "{text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn current_decompile_names_interrupt_results_and_row_129_stays_frozen() {
+        use crate::decompile::{pipeline, profile};
+        // mov ah,0; int 16h; cmp al,0Dh; jne 0102h; ret. The read of AL
+        // after the interrupt is the handler's value in AX, not a fresh
+        // unknown of the instruction.
+        let bytes = scored_com(&[
+            0xb4, 0x00, // mov ah, 0
+            0xcd, 0x16, // int 0x16
+            0x3c, 0x0d, // cmp al, 0x0d
+            0x75, 0xfa, // jne 0x102
+            0xc3, // ret
+        ]);
+        let path = write_com_fixture("dos-int-16-results", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(
+            &image,
+            0x100,
+            crate::analysis::Limits {
+                max_instructions: 32,
+                max_blocks: 8,
+            },
+        )
+        .unwrap();
+        let current = pipeline::run(&graph, &pipeline::Context::current());
+        assert_eq!(
+            profile::base_profile_id(current.profile.id),
+            profile::X86_16_LEAF_AL_EXIT_PROFILE
+        );
+        let text = current
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("__result_ax()"), "{text}");
+        assert!(!text.contains("unknown_ax_"), "{text}");
+        // The vector is still the IVT load, and the AH=0 input is kept.
+        assert!(text.contains("0x58"), "{text}");
+        assert!(text.contains("__insert8_into16_at8(ax, 0)"), "{text}");
+
+        // Row 129 has neither the input nor the result relation: the same
+        // read stays the instruction's unknown.
+        let frozen = profile::profile(profile::X86_16_MEMORY_EXCHANGE_PROFILE).unwrap();
+        let old = pipeline::run(&graph, &pipeline::Context::for_profile(frozen));
+        assert_eq!(
+            profile::base_profile_id(old.profile.id),
+            profile::X86_16_MEMORY_EXCHANGE_PROFILE
+        );
+        let old_text = old
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(old_text.contains("unknown_eax_102"), "{old_text}");
+        assert!(!old_text.contains("__result_"), "{old_text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn live_interrupt_vector_uses_zero_base_without_inventing_segment_state() {
+        use crate::decompile::{pipeline, profile};
+        let path = write_com_fixture("dos-ivt-zero", &scored_com(&[
+            0xb4, 0x09, 0xcd, 0x21, 0xb4, 0x09, 0xcd, 0x21, 0xc3,
+        ]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 }).unwrap();
+        for live in [true, false] {
+            let context = if live { pipeline::Context::current() } else {
+                pipeline::Context::for_profile(profile::profile(
+                    profile::X86_16_MEMORY_EXCHANGE_PROFILE).unwrap())
+            };
+            let output = pipeline::run(&graph, &context);
+            let text = output.decompilation.lines.iter().map(|line| line.text.as_str())
+                .collect::<Vec<_>>().join("\n");
+            assert_eq!(text.contains("0_base"), !live, "{text}");
+            if live {
+                assert!(text.contains("*(uint32_t*)0x84"), "{text}");
+                assert!(text.contains("__result_ds_base()"), "{text}");
+                assert!(!text.contains("unknown_ds_base_102"), "{text}");
+                // Row 140 models `INT imm8` as Ghidra's `call [intloc]`
+                // boundary, so the redundant opaque note is not printed
+                // there; the frozen row keeps the note.
+                assert!(!text.contains("interrupt handler effects are not modeled"), "{text}");
+            } else {
+                assert!(text.contains("interrupt handler effects are not modeled"), "{text}");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn interrupt_branch_reads_the_calls_symbolic_flags() {
+        use crate::decompile::{pipeline, profile};
+        let path = write_com_fixture("dos-int-flags", &scored_com(&[
+            0xb4, 0x48, 0xcd, 0x21, // mov ah,48h; int21h
+            0x72, 0x01, 0xc3, 0xc3, // jc 107h; ret; ret
+        ]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 }).unwrap();
+        for (row, related) in [(profile::X86_16_INTERRUPT_INPUTS_PROFILE, true),
+            (profile::X86_16_MEMORY_EXCHANGE_PROFILE, false)] {
+            let context = if related { pipeline::Context::current() } else {
+                pipeline::Context::for_profile(profile::profile(row).unwrap())
+            };
+            let output = pipeline::run(&graph, &context);
+            let text = output.decompilation.lines.iter().map(|line| line.text.as_str())
+                .collect::<Vec<_>>().join("\n");
+            assert_eq!(text.contains("__result_flags()"), related, "{text}");
+            assert_eq!(text.contains("unknown_flags_102"), !related, "{text}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn real_mode_helper_branch_reads_the_calls_symbolic_flags() {
+        use crate::decompile::{pipeline, profile};
+        let path = write_com_fixture("dos-call-flags", &scored_com(&[
+            0xe8, 0x04, 0x00, // call 107h
+            0x72, 0x01, 0xc3, 0xc3, // jc 106h; ret; ret
+            0xf9, 0xc3, // helper: stc; ret
+        ]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 }).unwrap();
+        for related in [true, false] {
+            let context = if related { pipeline::Context::current() } else {
+                pipeline::Context::for_profile(profile::profile(
+                    profile::X86_16_MEMORY_EXCHANGE_PROFILE).unwrap())
+            };
+            let output = pipeline::run(&graph, &context);
+            let text = output.decompilation.lines.iter().map(|line| line.text.as_str())
+                .collect::<Vec<_>>().join("\n");
+            assert_eq!(text.contains("__result_flags()"), related, "{text}");
+            assert_eq!(text.contains("unknown_flags_100"), !related, "{text}");
+            assert!(!text.contains("__result_eax()"), "no register ABI was established: {text}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn indirect_real_mode_call_register_consumer_keeps_poststate_relation() {
+        use crate::decompile::{pipeline, profile};
+        let path = write_com_fixture("dos-indirect-result", &scored_com(&[
+            0xff, 0x17, // call word [bx]
+            0x0a, 0xc0, // or al,al
+            0x74, 0xfa, // je 100h
+            0xc3,
+        ]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 }).unwrap();
+        for related in [true, false] {
+            let context = if related { pipeline::Context::current() } else {
+                pipeline::Context::for_profile(profile::profile(
+                    profile::X86_16_MEMORY_EXCHANGE_PROFILE).unwrap())
+            };
+            let output = pipeline::run(&graph, &context);
+            let text = output.decompilation.lines.iter().map(|line| line.text.as_str())
+                .collect::<Vec<_>>().join("\n");
+            assert_eq!(text.contains("__result_ax()"), related, "{text}");
+            assert_eq!(text.contains("unknown_eax_100"), !related, "{text}");
+            // Row 140 models the indirect call as the same real-mode call
+            // boundary as the near/far forms, so the redundant opaque note
+            // goes away there and stays in the frozen row.
+            assert_eq!(
+                text.contains("real-mode callee effects are not modeled"),
+                !related,
+                "{text}"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn real_mode_call_state_relation_requires_the_lifter_marker_and_a_call() {
+        use crate::decompile::{pipeline, profile, ssa_build::BuildOptions, calls::NoCallees};
+        // The same `call word [bx]; or al,al; ...` graph the relation test
+        // uses: the plain real-mode call, then a read of AL.
+        let path = write_com_fixture("dos-indirect-result-gate", &scored_com(&[
+            0xff, 0x17, // call word [bx]
+            0x0a, 0xc0, // or al,al
+            0x74, 0xfa, // je 100h
+            0xc3,
+        ]));
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 }).unwrap();
+        // This test supplies lifted IR directly, bypassing the live graph
+        // dispatcher. Select its DOS row explicitly rather than lifting
+        // x86_16 under the generic current schema61.
+        let current = profile::profile(profile::X86_16_INTERRUPT_INPUTS_PROFILE).unwrap();
+        let ir = crate::ir::lift_function_for_profile(&graph, current);
+        assert_eq!(ir.schema_version,
+            crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION);
+        let render = |ir: &crate::ir::FunctionIr,
+                      row: &'static profile::SemanticProfile| {
+            // The raw native test API takes options explicitly; unlike
+            // pipeline::run, it does not derive them from the profile.
+            let options = BuildOptions {
+                interrupt_inputs: row.has_interrupt_inputs(),
+                interrupt_results: row.has_interrupt_results(),
+                ..BuildOptions::default()
+            };
+            let output = pipeline::native(ir.clone(),
+                Some(pipeline::GraphSideInfo::from_graph(&graph)), row, &options, &NoCallees);
+            output.decompilation.lines.iter().map(|line| line.text.as_str())
+                .collect::<Vec<_>>().join("\n")
+        };
+        // Control: the lifter's own effects carry the relation.
+        let baseline = render(&ir, current);
+        assert!(baseline.contains("__result_eax()"), "{baseline}");
+
+        // Row 129 lifts the same schema 105 IR but keeps no result relation:
+        // the read stays the call's unknown.
+        let frozen = profile::profile(profile::X86_16_MEMORY_EXCHANGE_PROFILE).unwrap();
+        let old = render(&ir, frozen);
+        assert!(!old.contains("__result_"), "{old}");
+        assert!(old.contains("unknown_eax_"), "{old}");
+
+        fn call_effects(ir: &mut crate::ir::FunctionIr) -> &mut Vec<crate::ir::Effect> {
+            &mut ir.blocks.iter_mut().flat_map(|block| &mut block.instructions)
+                .find(|instruction| instruction.effects.iter()
+                    .any(|effect| matches!(effect, crate::ir::Effect::Call { .. })))
+                .expect("the indirect call lifts as a call")
+                .effects
+        }
+        // An opaque effect with any reason other than the real-mode lifter's
+        // marker does not acquire the call-result relation.
+        let mut unrelated = ir.clone();
+        call_effects(&mut unrelated).push(crate::ir::Effect::Opaque {
+            reason: "unmodeled side effect".to_owned(),
+        });
+        let text = render(&unrelated, current);
+        assert!(!text.contains("__result_eax()"), "{text}");
+        assert!(text.contains("unknown_eax_"), "{text}");
+
+        // Without a `Call` effect there is no call whose post-state a later
+        // read could observe, even with the exact marker retained.
+        let mut no_call = ir.clone();
+        call_effects(&mut no_call)
+            .retain(|effect| !matches!(effect, crate::ir::Effect::Call { .. }));
+        let text = render(&no_call, current);
+        assert!(!text.contains("__result_eax()"), "{text}");
+        assert!(text.contains("unknown_eax_"), "{text}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn table_write_audit_keeps_aliases_and_detects_partial_word_overlap() {
+        let bytes = scored_com(&[
+            0x2e, 0xa3, 0x87, 0x06, // CS word store at 0687 overlaps table byte 0688
+            0x2e, 0xa3, 0x90, 0x06, // CS word store outside audited table
+            0xa3, 0x88, 0x06, // DS direct store: segment alias unresolved
+            0xaa, // STOSB: ES:DI unresolved
+            0x2e, 0xa3, 0xff, 0xff, // word wraps to offset zero
+            0xc3,
+        ]);
+        let path = write_com_fixture("table-write-audit", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 64, max_blocks: 16 }).unwrap();
+        let audit = crate::dos_switch::write_audit(&graph, 0x688, 0x689);
+        assert_eq!(audit.direct_cs_overlaps, vec![0x100]);
+        assert!(audit.unresolved_sites.contains(&0x108));
+        assert!(audit.unresolved_sites.contains(&0x10b));
+        assert_eq!(crate::dos_switch::write_audit(&graph, 0, 0).direct_cs_overlaps, vec![0x10c]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn callee_ds_summary_refuses_writes_nested_calls_and_unresolved_paths() {
+        for (name, body, preserves) in [
+            ("leaf", vec![0x40, 0xc3], true), // inc ax; ret
+            ("writes-ds", vec![0x8e, 0xd8, 0xc3], false), // mov ds,ax; ret
+            ("pop-ds", vec![0x1f, 0xc3], false),
+            ("nested-call", vec![0xe8, 0x01, 0x00, 0xc3, 0xc3], false),
+            ("interrupt", vec![0xcd, 0x21, 0xc3], false),
+            ("indirect", vec![0xff, 0xe0], false), // jmp ax
+            ("branch-ds-write", vec![0x74, 0x02, 0x8e, 0xd8, 0xc3], false),
+        ] {
+            let path = write_com_fixture(name, &scored_com(&body));
+            let image = crate::image::Image::open(&path).unwrap();
+            assert_eq!(crate::dos_service::function_preserves_ds(&image, 0x100), preserves, "{name}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn cross_block_service_facts_require_agreement_on_all_predecessors() {
+        for (name, body, fallthrough, reachable) in [
+            ("known", vec![0xb4, 0x4c, 0xeb, 0x00, 0xcd, 0x21, 0x90, 0xc3], 0x106, false),
+            // One arm sets AH=4Ch, the other sets AH=09h. Both enter 010Ah.
+            ("disagree", vec![0x74, 0x04, 0xb4, 0x4c, 0xeb, 0x04,
+                0xb4, 0x09, 0xeb, 0x00, 0xcd, 0x21, 0x90, 0xc3], 0x10c, true),
+            // The arm that falls through a call cannot keep the earlier AH.
+            ("call-clobber", vec![0xb4, 0x4c, 0x74, 0x03,
+                0xe8, 0x04, 0x00, 0xcd, 0x21, 0x90, 0xc3, 0xc3], 0x109, true),
+        ] {
+            let path = write_com_fixture(name, &scored_com(&body));
+            let image = crate::image::Image::open(&path).unwrap();
+            let graph = crate::analysis::analyze_function(
+                &image, 0x100, crate::analysis::Limits { max_instructions: 64, max_blocks: 16 },
+            ).unwrap();
+            let has = graph.blocks.iter().flat_map(|block| &block.instructions)
+                .any(|instruction| instruction.address == fallthrough);
+            assert_eq!(has, reachable, "{name}: {:?}", graph.warnings);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn discovery_does_not_invent_a_registration_at_a_call_fallthrough_join() {
+        let bytes = scored_com(&[
+            0xb8, 0x1b, 0x25, // 0100h: mov ax,251bh
+            0xba, 0x0d, 0x01, // 0103h: mov dx,010dh (valid executable RET)
+            0x74, 0x03, // 0106h: jz 010bh, known registration arguments
+            0xe8, 0x02, 0x00, // 0108h: call 010dh, invalidates arguments
+            0xcd, 0x21, // 010bh: join; AH is not unanimous
+            0xc3, // 010dh: return
+        ]);
+        let path = write_com_fixture("dos-call-join-registration", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        for max_instructions in [5, 128] {
+            let result = crate::discovery::discover(&image,
+                crate::discovery::DiscoveryLimits {
+                    max_instructions,
+                    ..crate::discovery::DiscoveryLimits::default()
+                });
+            assert!(!result.candidates.iter().flat_map(|candidate| &candidate.evidence)
+                .any(|evidence| matches!(evidence,
+                    crate::discovery::CandidateEvidence::DosVectorRegistration { .. })),
+                "budget {max_instructions}: missing call-fallthrough predecessor manufactured a registration");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dos_probe_rejection_is_not_reported_as_fixed_point_nonconvergence() {
+        let bytes = scored_com(&[
+            0xff, 0xd3, // call bx: unresolved handler/callee
+            0xb4, 0x09, 0xcd, 0x21, 0xc3,
+        ]);
+        let path = write_com_fixture("dos-probe-rejection", &bytes);
+        let image = crate::image::Image::open(&path).unwrap();
+        let result = crate::discovery::discover(
+            &image, crate::discovery::DiscoveryLimits::default());
+        assert!(result.warnings.iter().any(|w| w.contains("indirect calls have unresolved targets")));
+        assert!(result.warnings.iter().any(|w| w.contains("DOS service probe was rejected")),
+            "{:?}", result.warnings);
+        assert!(!result.warnings.iter().any(|w| w.contains("did not settle")),
+            "{:?}", result.warnings);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Optional historical inventory probe; resources and saves are excluded
+    /// from the active reverse-engineering scope at the user's request.
+    /// This is not part of the executable-code acceptance run.
+    /// Previously classified the directory by header bytes rather than extensions.
+    ///
+    /// `MZ` at offset 0 is a DOS executable. A `.COM` name with no header is
+    /// the headerless form DOS loads whole at 0x100. `REM ` at offset 0 is a
+    /// text script, and `LS11`/`Ls11` is the resource signature of the `.R3`
+    /// graphics files. A signature found *inside* a file is not a header:
+    /// `NE` and `LX` occur by chance in bitmap data. Everything else here is
+    /// data.
+    #[test]
+    #[ignore = "requires local F:/test/SGYJ DOS corpus"]
+    fn local_sgyj_directory_inventory() {
+        let root = std::path::Path::new("F:/test/SGYJ");
+        let mut entries = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut executable = 0;
+        let mut text = 0;
+        let mut data = 0;
+        for entry in &entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let head = bytes
+                .iter()
+                .take(12)
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let verdict = if bytes.starts_with(b"MZ") {
+                executable += 1;
+                "dos MZ executable"
+            } else if name.to_ascii_uppercase().ends_with(".COM") && bytes.len() <= 0x10000 {
+                executable += 1;
+                "dos COM image (headerless, loads at 0x100)"
+            } else if bytes.starts_with(b"REM ") {
+                text += 1;
+                "text script"
+            } else if bytes.starts_with(b"LS11") || bytes.starts_with(b"Ls11") {
+                data += 1;
+                "LS11 resource"
+            } else {
+                data += 1;
+                "data"
+            };
+            println!(
+                "INVENTORY {name} size={} head=[{head}] {verdict}",
+                bytes.len()
+            );
+        }
+        println!(
+            "TOTAL files={} executable={executable} text={text} data={data}",
+            entries.len()
+        );
+        assert_eq!(entries.len(), 69);
+        assert_eq!(executable, 8);
+        assert_eq!(text, 1);
+
+        // INSTALL.SYS is the installer's script, not a resident driver: its
+        // first line is `REM`, it carries the script's own commands, and
+        // INSTALL.EXE names it. A loadable driver would start with a header.
+        let install_sys = std::fs::read(root.join("INSTALL.SYS")).unwrap();
+        assert!(install_sys.starts_with(b"REM "));
+        for command in [b"GOTO".as_slice(), b"Set ", b"IF "] {
+            assert!(
+                install_sys.windows(command.len()).any(|window| window == command),
+                "INSTALL.SYS lacks {:?}",
+                String::from_utf8_lossy(command)
+            );
+        }
+        let printable = install_sys
+            .iter()
+            .filter(|&&byte| {
+                (0x20..0x7f).contains(&byte) || matches!(byte, b'\r' | b'\n' | b'\t')
+            })
+            .count();
+        assert!(
+            printable * 4 > install_sys.len(),
+            "{printable} of {} bytes printable",
+            install_sys.len()
+        );
+        let install_exe = std::fs::read(root.join("INSTALL.EXE")).unwrap();
+        assert!(
+            install_exe
+                .windows(b"INSTALL.SYS".len())
+                .any(|window| window == b"INSTALL.SYS")
+        );
+
+        // The two `.16P` files are 16-dot glyph data: no executable header at
+        // offset 0, no `int 21h` anywhere in them, and no program here names
+        // either file. INSTALL.16P's first bytes are `0xFF` padding, then a
+        // glyph row; ZIKU.16P holds 16x16 bitmap rows throughout.
+        for name in ["INSTALL.16P", "ZIKU.16P"] {
+            let bytes = std::fs::read(root.join(name)).unwrap();
+            assert!(!bytes.starts_with(b"MZ"), "{name}");
+            assert!(
+                !bytes.windows(2).any(|window| window == [0xcd, 0x21]),
+                "{name} holds a DOS call"
+            );
+            if name == "ZIKU.16P" {
+                assert!(
+                    bytes.windows(6).any(|window| window == [0x08, 0x08, 0x7f, 0x7f, 0x08, 0x08]),
+                    "a 16x16 glyph row"
+                );
+            }
+        }
+        for probe in [
+            "REKO3.COM",
+            "TFDED.COM",
+            "SBOPL2.COM",
+            "END.EXE",
+            "MAIN.EXE",
+            "INSTALL.EXE",
+            "OPEN.EXE",
+            "GRPDRV.EXE",
+        ] {
+            let bytes = std::fs::read(root.join(probe)).unwrap();
+            assert!(
+                !bytes.windows(3).any(|window| window == b"16P"),
+                "{probe} names a .16P file"
             );
         }
     }

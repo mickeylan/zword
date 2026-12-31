@@ -1334,3 +1334,272 @@ pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
     }
     own || !entry
 }
+
+/// Whether the bits `low .. low + len` of `value` are ones the function
+/// produced on every path: the register's entry value and an unbound value
+/// cover no bit, both halves of a join must cover the range, and an insert
+/// covers only the bits it writes. A partial write therefore does not count
+/// as having produced a wider range, and a caller is never told more than
+/// the body wrote.
+pub fn returned_slice(function: &Function, value: ValueId, low: u16, len: u16) -> bool {
+    if len == 0 || low.checked_add(len).is_none_or(|end| end > function.value(value).bits) {
+        return false;
+    }
+    let mut work: smallvec::SmallVec<[(ValueId, u16, u16, u8); 16]> =
+        smallvec::smallvec![(value, low, len, 0)];
+    let mut visits = 0usize;
+    while let Some((id, at, width, depth)) = work.pop() {
+        visits += 1;
+        // Repeated states are not proofs: conservatively refuse cycles or
+        // excessive shared walks rather than accepting a closed phi cycle.
+        if depth > 32 || visits > 256 {
+            return false;
+        }
+        match &function.value(id).op {
+            // Entry state and a value the body does not determine are not
+            // produced by this function, whichever variable they belong to.
+            // A call's result is the callee's, not this body's write.
+            Op::LiveIn(_) | Op::Unknown { .. } | Op::CallResult { .. } => return false,
+            Op::Phi { inputs, .. } => {
+                if inputs.is_empty() || work.len().saturating_add(inputs.len()) > 256 {
+                    return false;
+                }
+                work.extend(
+                    inputs
+                        .iter()
+                        .map(|&(_, input)| (input, at, width, depth + 1)),
+                );
+            }
+            Op::Extract { lo, v } => {
+                let start = u16::from(*lo) + at;
+                if start
+                    .checked_add(width)
+                    .is_none_or(|end| end > function.value(*v).bits)
+                {
+                    return false;
+                }
+                work.push((*v, start, width, depth + 1));
+            }
+            Op::Insert { lo, into, v } => {
+                let inserted = function.value(*v).bits;
+                let inside = u16::from(*lo);
+                if function.value(*into).bits != function.value(id).bits
+                    || inside
+                        .checked_add(inserted)
+                        .is_none_or(|end| end > function.value(id).bits)
+                {
+                    return false;
+                }
+                let (start, end) = (at, at + width);
+                let inside_end = inside + inserted;
+                if start >= inside && end <= inside_end {
+                    work.push((*v, at - inside, width, depth + 1));
+                } else if end <= inside || start >= inside_end {
+                    work.push((*into, at, width, depth + 1));
+                } else {
+                    if start < inside {
+                        work.push((*into, start, inside - start, depth + 1));
+                    }
+                    if end > inside_end {
+                        work.push((*into, inside_end, end - inside_end, depth + 1));
+                    }
+                    let covered_start = start.max(inside);
+                    let covered_end = end.min(inside_end);
+                    work.push((
+                        *v,
+                        covered_start - inside,
+                        covered_end - covered_start,
+                        depth + 1,
+                    ));
+                }
+            }
+            // Both arms of a select reach the range.
+            Op::Select { t, f, .. } => {
+                work.push((*t, at, width, depth + 1));
+                work.push((*f, at, width, depth + 1));
+            }
+            Op::Const(_) | Op::Load { .. } => {}
+            Op::Ext { signed: false, v } => {
+                let source_bits = function.value(*v).bits;
+                if at < source_bits {
+                    work.push((*v, at, width.min(source_bits - at), depth + 1));
+                }
+            }
+            // Simplification lowers partial-register inserts to masked ORs.
+            // Follow only the operand that contributes to the requested bits.
+            Op::Bin(crate::ir::BinaryOp::Or, a, b) if at + width <= 128 => {
+                let mask = if width == 128 { u128::MAX }
+                    else { ((1u128 << width) - 1) << at };
+                let zero = |id| match &function.value(id).op {
+                    Op::Const(c) => c.get() & mask == 0,
+                    Op::Bin(crate::ir::BinaryOp::And, x, y) => [x, y].iter().any(|id| {
+                        matches!(&function.value(**id).op, Op::Const(c) if c.get() & mask == 0)
+                    }),
+                    _ => false,
+                };
+                if zero(*a) { work.push((*b, at, width, depth + 1)); }
+                else if zero(*b) { work.push((*a, at, width, depth + 1)); }
+                else { return false; }
+            }
+            Op::Bin(crate::ir::BinaryOp::And, a, b) if at + width <= 128 => {
+                let mask = if width == 128 { u128::MAX }
+                    else { ((1u128 << width) - 1) << at };
+                let mut proved = false;
+                for (constant, other) in [(*a, *b), (*b, *a)] {
+                    if let Op::Const(c) = &function.value(constant).op {
+                        if c.get() & mask == 0 { proved = true; break; }
+                        if c.get() & mask == mask {
+                            work.push((other, at, width, depth + 1));
+                            proved = true; break;
+                        }
+                    }
+                }
+                if !proved { return false; }
+            }
+            // The zero idioms define the full destination independently.
+            Op::Bin(crate::ir::BinaryOp::Xor | crate::ir::BinaryOp::Subtract, a, b)
+                if a == b || (function.value(*a).bits == function.value(*b).bits
+                    && matches!((&function.value(*a).op, &function.value(*b).op),
+                        (Op::Extract { lo: a_lo, v: a_v }, Op::Extract { lo: b_lo, v: b_v })
+                            if a_lo == b_lo && a_v == b_v)) => {}
+            // Intrinsic results may contain unchanged register lanes (for
+            // example IN AL returns a merged EAX). A whole-width result
+            // alone proves no write coverage. Other operations need their
+            // own bit-dependency rule before they can certify an exit.
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What a bit range of an exit value is, when the register's own entry value
+/// may stand for it (the row-140 machine-state observation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotOrigin {
+    /// Not proved: some path leaves the range unbound or outside the rules.
+    Unproved,
+    /// Every path leaves the register's entry value in the range, and no path
+    /// computes it.
+    Entry,
+    /// Every path leaves the entry value or a value this body computes, and
+    /// at least one path computes it.
+    EntryOrBody,
+}
+
+/// Whether the bits `low .. low + len` of `value` are the register's entry
+/// value on every path, or that value on some paths and a computation of this
+/// body on others (with at least one such computation).
+///
+/// This is the narrower question [`returned_slice`] cannot answer: it admits
+/// a path on which the body left the register alone, so it can observe a
+/// register a body writes on one branch only. It admits no more than that.
+/// A join must carry the range in every input, an insert covers only the bits
+/// it writes, and an operation counts as the body's own only when it defines
+/// the whole range (`Const`, `Bin`, `Not`, `Neg`, `Ext`, `Cmp`). A load, a
+/// call's result, an intrinsic or its result, an unmodeled value, a store, a
+/// flag value and a value the walk cannot bound are all refused: the range
+/// must be the register's entry value or arithmetic this body performed.
+pub fn entry_derived_slice(
+    function: &Function,
+    value: ValueId,
+    low: u16,
+    len: u16,
+) -> SlotOrigin {
+    if len == 0 || low.checked_add(len).is_none_or(|end| end > function.value(value).bits) {
+        return SlotOrigin::Unproved;
+    }
+    let mut work: smallvec::SmallVec<[(ValueId, u16, u16, u8); 16]> =
+        smallvec::smallvec![(value, low, len, 0)];
+    let mut visits = 0usize;
+    let mut entry = false;
+    let mut body = false;
+    while let Some((id, at, width, depth)) = work.pop() {
+        visits += 1;
+        if depth > 32 || visits > 256 {
+            return SlotOrigin::Unproved;
+        }
+        match &function.value(id).op {
+            // The register's own value at entry: allowed here, and the only
+            // provenance the range may have besides the body's.
+            Op::LiveIn(_) => entry = true,
+            // An operation of this width defines the whole range it covers.
+            Op::Const(_) | Op::Bin(..) | Op::Not(_) | Op::Neg(_) | Op::Cmp { .. } => body = true,
+            Op::Phi { inputs, .. } => {
+                if inputs.is_empty() || work.len().saturating_add(inputs.len()) > 256 {
+                    return SlotOrigin::Unproved;
+                }
+                work.extend(
+                    inputs
+                        .iter()
+                        .map(|&(_, input)| (input, at, width, depth + 1)),
+                );
+            }
+            Op::Extract { lo, v } => {
+                let start = u16::from(*lo) + at;
+                if start
+                    .checked_add(width)
+                    .is_none_or(|end| end > function.value(*v).bits)
+                {
+                    return SlotOrigin::Unproved;
+                }
+                work.push((*v, start, width, depth + 1));
+            }
+            Op::Insert { lo, into, v } => {
+                let inserted = function.value(*v).bits;
+                let inside = u16::from(*lo);
+                if function.value(*into).bits != function.value(id).bits
+                    || inside
+                        .checked_add(inserted)
+                        .is_none_or(|end| end > function.value(id).bits)
+                {
+                    return SlotOrigin::Unproved;
+                }
+                let (start, end) = (at, at + width);
+                let inside_end = inside + inserted;
+                if start >= inside && end <= inside_end {
+                    work.push((*v, at - inside, width, depth + 1));
+                } else if end <= inside || start >= inside_end {
+                    work.push((*into, at, width, depth + 1));
+                } else {
+                    if start < inside {
+                        work.push((*into, start, inside - start, depth + 1));
+                    }
+                    if end > inside_end {
+                        work.push((*into, inside_end, end - inside_end, depth + 1));
+                    }
+                    let covered_start = start.max(inside);
+                    let covered_end = end.min(inside_end);
+                    work.push((
+                        *v,
+                        covered_start - inside,
+                        covered_end - covered_start,
+                        depth + 1,
+                    ));
+                }
+            }
+            // Both arms of a select reach the range.
+            Op::Select { t, f, .. } => {
+                work.push((*t, at, width, depth + 1));
+                work.push((*f, at, width, depth + 1));
+            }
+            // The extension's own bits are the body's; the source range it
+            // copies is asked of the value it copies.
+            Op::Ext { v, .. } => {
+                body = true;
+                let source_bits = function.value(*v).bits;
+                if at < source_bits {
+                    work.push((*v, at, width.min(source_bits - at), depth + 1));
+                }
+            }
+            // A load, a call's result, an intrinsic, an unmodeled value, a
+            // store, a flag value: none is the entry value or the body's
+            // arithmetic over the range, so none may stand for it.
+            _ => return SlotOrigin::Unproved,
+        }
+    }
+    match (entry, body) {
+        (_, true) => SlotOrigin::EntryOrBody,
+        (true, false) => SlotOrigin::Entry,
+        (false, false) => SlotOrigin::Unproved,
+    }
+}

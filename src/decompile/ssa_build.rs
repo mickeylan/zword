@@ -102,6 +102,64 @@ pub struct BuildOptions {
     /// loaded in the same way, and the result is stored to the same
     /// address. Without it the text shows no operand at all.
     pub x86_memory_operands: bool,
+    /// Keep the pre-instruction inputs of an `INT imm8` call as explicit
+    /// call arguments (`profile::DOS_INTERRUPT_INPUTS`): `AX` for every vector,
+    /// and the `DS:DX`/`ES:BX` pairs for `INT 21h`. These reads keep writes that
+    /// define the inputs alive. They are a conservative, source-less
+    /// contract, not a service ABI.
+    pub interrupt_inputs: bool,
+    /// Name the register values a later instruction reads after an `INT
+    /// imm8` call as that call's results (`profile::DOS_INTERRUPT_RESULTS`),
+    /// printed `__result_<register>()`. The value is still not determined:
+    /// this records where the definition comes from, the handler the call
+    /// transfers to, not what the handler leaves there. Registers and FLAGS
+    /// are named; memory and segment bases stay unknown as before.
+    pub interrupt_results: bool,
+    /// Consume profile-qualified, byte-proved untouched near-leaf state.
+    pub real_mode_leaf_state: bool,
+    /// Keep the proved bit ranges of each register from before a real-mode
+    /// call and merge them into the call's symbolic result (row 137).
+    pub real_mode_leaf_slices: bool,
+    /// Observe the low 16 bits of EAX at a real-mode near return as machine
+    /// exit state (`RetLoc::Machine`) when this body wrote them on every
+    /// path (`profile::DOS_REAL_MODE_EXIT_STATE`). Not a result and not an ABI.
+    pub real_mode_exit_state: bool,
+    /// Also observe the low 8 bits of EAX at a real-mode near return
+    /// (`RetLoc::MachineAl`) when every path leaves `AL` as the entry value or
+    /// as arithmetic this body performed on it, and leaves `AH` as the entry
+    /// value, in a complete exact near leaf
+    /// (`profile::DOS_REAL_MODE_AL_EXIT`, row 140). Not a result and not an ABI.
+    pub real_mode_al_exit: bool,
+    /// The entry registers and segment bases each direct near callee's own
+    /// body was observed to read (`callee_reads::real_mode_inputs`), by the
+    /// callee's address (`profile::DOS_REAL_MODE_INPUTS`). These become the
+    /// call's explicit arguments. A callee missing from the map leaves the
+    /// call as it was.
+    pub real_mode_callee_inputs:
+        std::collections::BTreeMap<u64, std::sync::Arc<super::callee_reads::RealModeInputs>>,
+    /// Accept several deferred memory stores from one instruction (`PUSHA`)
+    /// as one definition of the coarse memory slot instead of treating the
+    /// second effect as a conflicting scalar write (row 140).
+    pub real_mode_multi_store: bool,
+    /// `INT 21h` may read the low 16 bits of ECX (for example the count of
+    /// AH=40h write), so keep that definition live as an interrupt input
+    /// (row 140). This is a possible machine read, not a service contract.
+    pub real_mode_interrupt_cx: bool,
+    /// A direct near real-mode call is a complete call boundary even when its
+    /// callee's effects stay unknown: the call's own `Unknowns::All` already
+    /// models every post-call state a later instruction reads, so a redundant
+    /// opaque effect must not mark a call site with no live result as
+    /// unresolved (row 140).
+    pub real_mode_call_model: bool,
+    /// Real 8086/8088 general registers are 16-bit: represent the eight
+    /// real-mode roots at 16 bits instead of keeping a 32-bit container with
+    /// non-existent high halves (row 140).
+    pub real_mode_16bit_registers: bool,
+    /// Forward a segment register copy through an adjacent stack transfer
+    /// (`push Sreg; pop Sreg2`) or general register (`mov r16,Sreg;
+    /// mov Sreg2,r16`) instead of leaving the selector shift in memory or a
+    /// register (row 140).
+    pub real_mode_segment_copy: bool,
 }
 
 /// An x86 effect whose explicit memory operand is a value of its own.
@@ -225,8 +283,208 @@ impl Default for BuildOptions {
             memory_order: None,
             late_float_results: false,
             x86_memory_operands: false,
+            interrupt_inputs: false,
+            interrupt_results: false,
+            real_mode_leaf_state: false,
+            real_mode_leaf_slices: false,
+            real_mode_exit_state: false,
+            real_mode_al_exit: false,
+            real_mode_callee_inputs: Default::default(),
+            real_mode_multi_store: false,
+            real_mode_interrupt_cx: false,
+            real_mode_call_model: false,
+            real_mode_16bit_registers: false,
+            real_mode_segment_copy: false,
         }
     }
+}
+
+fn stack_pointer_slice(slice: &RegisterSlice) -> bool {
+    slice.root == "esp" && slice.low_bit == 0 && slice.bits == 16
+}
+
+fn stack_slot_address(address: &EffectiveAddress, displacement: i64) -> bool {
+    address.segment.as_deref() == Some("ss")
+        && address.index.is_none()
+        && address.displacement == displacement
+        && address.address_bits == 16
+        && address.base.as_ref().is_some_and(stack_pointer_slice)
+}
+
+fn adjusts_stack_pointer(value: &Value, op: BinaryOp, bytes: u64) -> bool {
+    let Value::Binary {
+        op: found,
+        left,
+        right,
+        bits: 16,
+    } = value
+    else {
+        return false;
+    };
+    *found == op
+        && matches!(left.as_ref(), Value::Read { location }
+            if matches!(location.as_ref(), Location::Register { slice }
+                if stack_pointer_slice(slice)))
+        && matches!(right.as_ref(), Value::Constant { value, bits: 16 }
+            if *value == bytes)
+}
+
+fn shifted_segment_selector_source(value: &Value) -> Option<&str> {
+    let Value::Binary {
+        op: BinaryOp::ShiftRight,
+        left,
+        right,
+        bits: 64,
+    } = value
+    else {
+        return None;
+    };
+    if !matches!(
+        right.as_ref(),
+        Value::Constant { value: 4, bits: 64 }
+    ) {
+        return None;
+    }
+    let Value::Read { location } = left.as_ref() else {
+        return None;
+    };
+    let Location::SegmentBase { segment } = location.as_ref() else {
+        return None;
+    };
+    Some(segment.as_str())
+}
+
+fn selector_base_source(value: &Value) -> Option<&Location> {
+    let Value::Binary {
+        op: BinaryOp::ShiftLeft,
+        left,
+        right,
+        bits: 32,
+    } = value
+    else {
+        return None;
+    };
+    if !matches!(
+        right.as_ref(),
+        Value::Constant { value: 4, bits: 32 }
+    ) {
+        return None;
+    }
+    let Value::Read { location } = left.as_ref() else {
+        return None;
+    };
+    Some(location.as_ref())
+}
+
+fn pushed_segment_source(previous: &InstructionIr) -> Option<&str> {
+    let [Effect::Write {
+        destination: Location::Memory { address, bits: 16 },
+        value,
+        ..
+    }, Effect::Write {
+        destination: Location::Register { slice },
+        value: sp_value,
+        ..
+    }] = previous.effects.as_slice()
+    else {
+        return None;
+    };
+    if !stack_slot_address(address, -2)
+        || !stack_pointer_slice(slice)
+        || !adjusts_stack_pointer(sp_value, BinaryOp::Subtract, 2)
+    {
+        return None;
+    }
+    shifted_segment_selector_source(value)
+}
+
+fn rewrite_popped_segment(current: &InstructionIr, source: &str) -> Option<Vec<Effect>> {
+    let [Effect::Write {
+        destination: Location::Register { slice },
+        value: sp_value,
+        ..
+    }, Effect::Write { value, .. }] = current.effects.as_slice()
+    else {
+        return None;
+    };
+    if !stack_pointer_slice(slice) || !adjusts_stack_pointer(sp_value, BinaryOp::Add, 2) {
+        return None;
+    }
+    let Location::Memory { address, bits: 16 } = selector_base_source(value)? else {
+        return None;
+    };
+    if !stack_slot_address(address, 0) {
+        return None;
+    }
+    let mut effects = current.effects.clone();
+    let Effect::Write {
+        value: destination,
+        ..
+    } = &mut effects[1]
+    else {
+        return None;
+    };
+    *destination = Value::Read {
+        location: Box::new(Location::SegmentBase {
+            segment: source.to_owned(),
+        }),
+    };
+    Some(effects)
+}
+
+fn read_segment_into_register(previous: &InstructionIr) -> Option<(&str, &RegisterSlice)> {
+    let [Effect::Write {
+        destination: Location::Register { slice },
+        value,
+        ..
+    }] = previous.effects.as_slice()
+    else {
+        return None;
+    };
+    if slice.bits != 16 {
+        return None;
+    }
+    Some((shifted_segment_selector_source(value)?, slice))
+}
+
+fn rewrite_segment_move(
+    current: &InstructionIr,
+    source: &str,
+    register: &RegisterSlice,
+) -> Option<Vec<Effect>> {
+    let [Effect::Write { value, .. }] = current.effects.as_slice() else {
+        return None;
+    };
+    let Location::Register { slice } = selector_base_source(value)? else {
+        return None;
+    };
+    if slice != register {
+        return None;
+    }
+    let mut effects = current.effects.clone();
+    let Effect::Write {
+        value: destination,
+        ..
+    } = &mut effects[0]
+    else {
+        return None;
+    };
+    *destination = Value::Read {
+        location: Box::new(Location::SegmentBase {
+            segment: source.to_owned(),
+        }),
+    };
+    Some(effects)
+}
+
+fn forward_real_mode_segment_copy(previous: &InstructionIr, current: &InstructionIr) -> Option<Vec<Effect>> {
+    if let Some(source) = pushed_segment_source(previous)
+        && let Some(effects) = rewrite_popped_segment(current, source)
+    {
+        return Some(effects);
+    }
+    let (source, register) = read_segment_into_register(previous)?;
+    rewrite_segment_move(current, source, register)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1168,6 +1426,28 @@ trait Sink {
         convention: CallConvention,
         target: &ControlTarget,
     ) -> Result<Vec<Arg>, Stop>;
+    /// `BuildOptions::interrupt_inputs`: lower an `INT imm8` call with the
+    /// inputs its handler may read.
+    fn interrupt_inputs(&self) -> bool;
+    /// `BuildOptions::real_mode_interrupt_cx`: `INT 21h` also keeps the low
+    /// 16 bits of ECX as a possible handler input.
+    fn interrupt_cx(&self) -> bool;
+    /// `BuildOptions::real_mode_call_model`: a direct near call models its
+    /// unknown callee effects through the call itself instead of emitting a
+    /// redundant opaque effect.
+    fn real_mode_call_model(&self) -> bool;
+    /// Represent the eight real-mode GPR roots at their real 16-bit width
+    /// (`BuildOptions::real_mode_16bit_registers`).
+    fn real_mode_16bit_registers(&self) -> bool;
+    /// The entry reads a direct callee's own body was observed to make
+    /// (`BuildOptions::real_mode_callee_inputs`), by its address. None
+    /// leaves the call without inputs of its own.
+    fn real_mode_callee_inputs(
+        &self,
+        _address: u64,
+    ) -> Option<&super::callee_reads::RealModeInputs> {
+        None
+    }
     fn intrinsic(&mut self, def: impl FnOnce() -> IntrinsicDef) -> IntrinsicId;
     fn symbol(&mut self, text: &str) -> Symbol;
     fn assumption(&mut self, kind: AssumptionKind) -> AssumptionId;
@@ -1196,6 +1476,12 @@ fn check_load_width(bits: u16) -> Result<(), Stop> {
 
 fn register(root: &str) -> Variable {
     Variable::Register { root: root.into() }
+}
+
+/// The eight real-mode GPR roots that a 32-bit container had named after
+/// 32-bit registers. Real 8086 has only their 16-bit forms.
+fn is_real_mode_16bit_root(root: &str) -> bool {
+    matches!(root, "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi" | "ebp" | "esp")
 }
 
 fn is_go_internal(convention: CallConvention) -> bool {
@@ -1271,6 +1557,11 @@ struct Lower<'s, S: Sink> {
     x86_memory_operands: bool,
     /// `BuildOptions::arm32_part_reads`.
     part_reads: bool,
+    /// The vector of the current `INT imm8`, when it is one
+    /// (`x86_16_ir::interrupt_vector`).
+    interrupt_vector: Option<u8>,
+    /// Only the exact unprefixed near CALL form is eligible for observed inputs.
+    real_mode_near_call: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -1436,8 +1727,14 @@ impl<S: Sink> Lower<'_, S> {
         }
     }
 
-    fn check_slice(slice: &RegisterSlice) -> Result<u16, Stop> {
-        let root = u16::from(slice.root_bits());
+    fn check_slice(&self, slice: &RegisterSlice) -> Result<u16, Stop> {
+        let root = if self.sink.real_mode_16bit_registers()
+            && is_real_mode_16bit_root(&slice.root)
+        {
+            16
+        } else {
+            u16::from(slice.root_bits())
+        };
         if slice.bits == 0 || u16::from(slice.low_bit) + u16::from(slice.bits) > root {
             return Err(Stop::Malformed);
         }
@@ -1445,7 +1742,7 @@ impl<S: Sink> Lower<'_, S> {
     }
 
     fn read_slice(&mut self, slice: &RegisterSlice) -> Result<Val, Stop> {
-        let root_bits = Self::check_slice(slice)?;
+        let root_bits = self.check_slice(slice)?;
         let var = self.sink.register(&slice.root)?;
         let root = self.sink.read(var)?;
         if slice.low_bit == 0 && u16::from(slice.bits) == root_bits {
@@ -1468,7 +1765,7 @@ impl<S: Sink> Lower<'_, S> {
         value: Val,
         zero_upper: bool,
     ) -> Result<(), Stop> {
-        let root_bits = Self::check_slice(slice)?;
+        let root_bits = self.check_slice(slice)?;
         let bits = u16::from(slice.bits);
         let value = self.fit(value, bits)?;
         let var = self.sink.register(&slice.root)?;
@@ -1727,6 +2024,13 @@ impl<S: Sink> Lower<'_, S> {
         let linear = u16::from(address.linear_bits.unwrap_or(64));
         if !matches!(linear, 16 | 32 | 64) {
             return Err(Stop::Malformed);
+        }
+        // The frozen INT lift labels its IVT address with segment "0".
+        // Under the live interrupt layer this denotes literal zero, not a
+        // mutable register that an earlier handler can clobber. Restrict
+        // this interpretation to INT itself; real segment inputs stay live.
+        if segment == "0" && self.interrupt_vector.is_some() && self.sink.interrupt_inputs() {
+            return self.fit(offset, linear);
         }
         let var = self.sink.var(&Variable::SegmentBase {
             segment: segment.clone(),
@@ -2379,6 +2683,7 @@ impl<S: Sink> Lower<'_, S> {
         convention: Option<CallConvention>,
         link_address: Option<u64>,
         exact_link: bool,
+        interrupt_inputs: Vec<Arg>,
     ) -> Result<(), Stop> {
         let through = target;
         let target = match target {
@@ -2408,7 +2713,11 @@ impl<S: Sink> Lower<'_, S> {
                 }]
             }
             (Some(convention), _) => self.sink.call_args(convention, through)?,
-            (None, _) => Vec::new(),
+            // An `INT imm8` call's inputs come from its own contract. A
+            // plain real-mode call has none of those; it takes the entry
+            // state its callee's body was observed to read.
+            (None, _) if !interrupt_inputs.is_empty() => interrupt_inputs,
+            (None, _) => self.real_mode_call_args(&target)?,
         };
         let memory = if convention == Some(CallConvention::MipsO32) {
             self.sink.flush_stores()?;
@@ -2456,6 +2765,160 @@ impl<S: Sink> Lower<'_, S> {
             self.sink.write(var, link)?;
         }
         Ok(())
+    }
+
+    /// The pre-instruction inputs of the current `INT imm8` call
+    /// (`profile::DOS_INTERRUPT_INPUTS`). Every vector keeps `AX`; `INT 21h`
+    /// also keeps the `DS:DX` and `ES:BX` pointer pairs. These are source-less,
+    /// conservative reads: the handler may read more, and no individual
+    /// service's meaning (such as `AH=09h`'s `$`-terminated string) is
+    /// claimed. The vector itself stays in the call target, the 32-bit
+    /// pointer read from `0:4*vector`.
+    fn interrupt_call_args(&mut self) -> Result<Vec<Arg>, Stop> {
+        let Some(vector) = self.interrupt_vector else {
+            return Ok(Vec::new());
+        };
+        if !self.sink.interrupt_inputs() {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::new();
+        let ax = RegisterSlice {
+            root: "eax".into(),
+            low_bit: 0,
+            bits: 16,
+        };
+        let value = self.read_slice(&ax)?;
+        let var = self.sink.register("eax")?;
+        args.push(Arg {
+            loc: ArgLoc::Register(var),
+            value: value.id,
+            written: false,
+            spare: false,
+                declared: Declared::No,
+                pointer: false,
+        });
+        if vector == 0x21 {
+            let var = self.sink.var(&Variable::SegmentBase {
+                segment: "ds".into(),
+            })?;
+            let value = self.sink.read(var)?;
+            args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value: value.id,
+                written: false,
+                spare: false,
+                    declared: Declared::No,
+                    pointer: false,
+            });
+            let dx = RegisterSlice {
+                root: "edx".into(),
+                low_bit: 0,
+                bits: 16,
+            };
+            let value = self.read_slice(&dx)?;
+            let var = self.sink.register("edx")?;
+            args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value: value.id,
+                written: false,
+                spare: false,
+                    declared: Declared::No,
+                    pointer: false,
+            });
+            // Keep the second pointer pair as well. REKO3's EXEC helper
+            // sets ES=DS and BX=056Dh before INT21h; treating only DS:DX
+            // as observable discarded both definitions. These are potential
+            // handler inputs, not a service-specific C argument signature.
+            let var = self.sink.var(&Variable::SegmentBase {
+                segment: "es".into(),
+            })?;
+            let value = self.sink.read(var)?;
+            args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value: value.id,
+                written: false,
+                spare: false,
+                    declared: Declared::No,
+                    pointer: false,
+            });
+            let value = self.read_slice(&RegisterSlice {
+                root: "ebx".into(),
+                low_bit: 0,
+                bits: 16,
+            })?;
+            let var = self.sink.register("ebx")?;
+            args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value: value.id,
+                written: false,
+                spare: false,
+                    declared: Declared::No,
+                    pointer: false,
+            });
+            if self.sink.interrupt_cx() {
+                let value = self.read_slice(&RegisterSlice {
+                    root: "ecx".into(),
+                    low_bit: 0,
+                    bits: 16,
+                })?;
+                let var = self.sink.register("ecx")?;
+                args.push(Arg {
+                    loc: ArgLoc::Register(var),
+                    value: value.id,
+                    written: false,
+                    spare: false,
+                        declared: Declared::No,
+                        pointer: false,
+                });
+            }
+        }
+        Ok(args)
+    }
+
+    /// The entry state a direct near callee's own body was observed to read
+    /// (`profile::DOS_REAL_MODE_INPUTS`, `callee_reads::real_mode_inputs`), as
+    /// the call's explicit arguments. This is a machine observation of that
+    /// body under this schema, not a calling convention: only a callee whose
+    /// answer was recorded contributes, and the answer is a lower bound.
+    fn real_mode_call_args(&mut self, target: &Target) -> Result<Vec<Arg>, Stop> {
+        if !self.real_mode_near_call {
+            return Ok(Vec::new());
+        }
+        let Target::Direct { address } = *target else {
+            return Ok(Vec::new());
+        };
+        let Some(inputs) = self
+            .sink
+            .real_mode_callee_inputs(address)
+            .map(|inputs| inputs.inputs.clone())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut args = Vec::new();
+        for input in inputs {
+            let (var, value) = if input.segment {
+                let var = self.sink.var(&Variable::SegmentBase {
+                    segment: input.name.clone(),
+                })?;
+                (var, self.sink.read(var)?.id)
+            } else {
+                let value = self.read_slice(&RegisterSlice {
+                    root: input.name.clone().into(),
+                    low_bit: input.low_bit,
+                    bits: input.bits,
+                })?;
+                (self.sink.register(&input.name)?, value.id)
+            };
+            args.push(Arg {
+                loc: ArgLoc::Register(var),
+                value,
+                written: false,
+                spare: false,
+                    declared: Declared::No,
+                    pointer: false,
+            });
+        }
+        Ok(args)
     }
 
     /// The destination of a transfer: the value a pointer authentication
@@ -3112,8 +3575,12 @@ impl<S: Sink> Lower<'_, S> {
                 Some(*convention),
                 *link_address,
                 *convention == CallConvention::GoInternalArm64,
+                Vec::new(),
             ),
-            Effect::Call { target } => self.call(target, None, None, false),
+            Effect::Call { target } => {
+                let inputs = self.interrupt_call_args()?;
+                self.call(target, None, None, false, inputs)
+            }
             Effect::X86BitTest {
                 target,
                 index,
@@ -3269,6 +3736,16 @@ impl<S: Sink> Lower<'_, S> {
         }
     }
 
+    /// The vector of the current instruction when the profile keeps
+    /// interrupt inputs and the instruction is an `INT imm8`. Otherwise
+    /// `None`, so a graph that does not ask for the layer decodes nothing.
+    fn interrupt_vector_of(&self, instruction: &InstructionIr) -> Option<u8> {
+        self.sink
+            .interrupt_inputs()
+            .then(|| crate::ir::interrupt_vector(instruction))
+            .flatten()
+    }
+
     /// Lower every effect of an instruction whose results are modeled.
     fn full(
         &mut self,
@@ -3276,6 +3753,9 @@ impl<S: Sink> Lower<'_, S> {
         schema_version: u32,
     ) -> Result<ControlValues, Stop> {
         let mut values = ControlValues::default();
+        self.interrupt_vector = self.interrupt_vector_of(instruction);
+        self.real_mode_near_call = schema_version == crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+            && instruction.bytes.as_str().starts_with("e8");
         for (index, effect) in instruction.effects.iter().enumerate() {
             self.effect_index = index;
             self.effect(effect, &mut values, schema_version)?;
@@ -3293,16 +3773,33 @@ impl<S: Sink> Lower<'_, S> {
         reason: &str,
     ) -> Result<ControlValues, Stop> {
         let mut values = ControlValues::default();
+        self.interrupt_vector = self.interrupt_vector_of(instruction);
+        // Unknown callee effects use this path even for a modeled near
+        // call. Keep the same eligibility gate as full lowering; under the
+        // real-mode call model a far call (`9a`), an indirect call (`ff`) or
+        // `INT imm8` (Ghidra's `call [intloc]`) is the same boundary with
+        // the default near/far prototype and an unknown target.
+        let call_shape = instruction.effects.iter().all(|effect| matches!(effect,
+            Effect::Write { .. } | Effect::Call { .. }
+        ) || matches!(effect, Effect::Opaque { reason }
+            if reason == "real-mode callee effects are not modeled"
+                || reason == "interrupt handler effects are not modeled"));
+        self.real_mode_near_call = call_shape
+            && (instruction.bytes.as_str().starts_with("e8")
+                || self.sink.real_mode_call_model());
         for effect in &instruction.effects {
             self.nodes = 0;
             match effect {
-                Effect::Call { target } => self.call(target, None, None, false)?,
+                Effect::Call { target } => {
+                    let inputs = self.interrupt_call_args()?;
+                    self.call(target, None, None, false, inputs)?;
+                }
                 Effect::AbiCall {
                     target,
                     convention: CallConvention::MipsO32,
                     ..
                 } => {
-                    self.call(target, None, None, false)?;
+                    self.call(target, None, None, false, Vec::new())?;
                 }
                 Effect::AbiCall {
                     target,
@@ -3310,14 +3807,16 @@ impl<S: Sink> Lower<'_, S> {
                     link_address,
                     ..
                 } => {
-                    self.call(target, Some(*convention), *link_address, false)?;
+                    self.call(target, Some(*convention), *link_address, false, Vec::new())?;
                 }
                 _ => {
                     self.control(effect, &mut values)?;
                 }
             }
         }
-        self.opaque(instruction, reason)?;
+        if !(self.real_mode_near_call && self.sink.real_mode_call_model()) {
+            self.opaque(instruction, reason)?;
+        }
         Ok(values)
     }
 
@@ -4751,6 +5250,9 @@ fn return_kind(instruction: &InstructionIr) -> Option<ReturnKind> {
 
 #[derive(Debug, Clone, Default)]
 struct Plan {
+    /// Keep unknown CALL lowering (including its stack boundary), but bound
+    /// the post-state kills using a complete leaf certificate.
+    real_mode_leaf: bool,
     darwin_stack_check: Option<u64>,
     unknowns: Option<Unknowns>,
     /// Reason the instruction's results are unknown although its shape is not.
@@ -4761,6 +5263,9 @@ struct Plan {
     defs: VarList,
     /// Bounded opaque writes or observed additional call clobbers.
     bounded: Vec<VarId>,
+    /// Per changed register, the bit ranges a complete near-leaf certificate
+    /// proved untouched: the call keeps these from before it.
+    real_mode_kept: Vec<(VarId, Vec<(u8, u8)>)>,
     /// Go's stack-growth call, whose continuation restarts the function:
     /// what follows it keeps nothing the call could have changed.
     restarts: bool,
@@ -4814,6 +5319,7 @@ fn register_slot(root: &str) -> Option<usize> {
 
 struct Vars {
     register_slots: [VarId; REGISTER_SLOTS],
+    real_mode_16bit: bool,
     /// Keyed by the shared register name: no string is made per variable.
     registers: BTreeMap<crate::ir::RegisterName, VarId>,
     other: BTreeMap<Variable, VarId>,
@@ -4825,6 +5331,7 @@ impl Default for Vars {
     fn default() -> Self {
         Self {
             register_slots: [NO_VAR; REGISTER_SLOTS],
+            real_mode_16bit: false,
             registers: BTreeMap::new(),
             other: BTreeMap::new(),
             list: Vec::new(),
@@ -4877,7 +5384,11 @@ impl Vars {
         } else {
             self.registers
                 .insert(crate::ir::RegisterName::new(root), id);
-            root_bits(root)
+            if self.real_mode_16bit && is_real_mode_16bit_root(root) {
+                16
+            } else {
+                root_bits(root)
+            }
         };
         self.list.push(Var {
             variable: register(root),
@@ -4919,12 +5430,28 @@ struct Recorder<'a> {
     /// Track the register a C convention returns in, so that a call's
     /// result reaches a return even when no instruction names the register.
     call_results: bool,
+    /// `BuildOptions::interrupt_inputs`: record the reads of an `INT imm8`
+    /// call's inputs so liveness keeps their definitions.
+    interrupt_inputs: bool,
     /// The XMM registers (bit N for XMM N) a Microsoft x64 call at this
     /// instruction lists as candidate arguments (`FloatSites`).
     float_arguments: u8,
     /// The registers the callee of this instruction reads beside its
     /// arguments (`FloatSites::entry_inputs`).
     entry_inputs: &'a [&'static str],
+    /// `BuildOptions::real_mode_callee_inputs`: record the reads of a direct
+    /// real-mode call's observed inputs so liveness keeps their definitions.
+    real_mode_inputs:
+        &'a std::collections::BTreeMap<u64, std::sync::Arc<super::callee_reads::RealModeInputs>>,
+    /// `BuildOptions::real_mode_multi_store`: one instruction may stage
+    /// several memory writes chained into one new memory state.
+    multi_store_memory: bool,
+    /// `BuildOptions::real_mode_interrupt_cx`: keep the low 16 bits of ECX
+    /// live at `INT 21h`.
+    interrupt_cx: bool,
+    /// `BuildOptions::real_mode_call_model`: do not emit the redundant opaque
+    /// effect of a modeled direct near call.
+    real_mode_call_model: bool,
 }
 
 impl Recorder<'_> {
@@ -4999,14 +5526,15 @@ impl Sink for Recorder<'_> {
     fn defer_store(&mut self, effect: usize, _address: Val, _value: Val) -> Result<(), Stop> {
         let var = self.var(&Variable::Memory)?;
         self.read(var)?;
-        match self.store_effect {
-            Some(previous) if previous == effect => {}
-            // Two effects of one instruction write memory.
-            Some(_) => self.conflict = true,
-            None => {
-                self.write(var, self.dummy(var))?;
-                self.store_effect = Some(effect);
-            }
+        // One instruction may store several words (`PUSHA`): the deferred
+        // stores are emitted in order into one new memory state, so this is
+        // a single definition of the coarse memory slot, not a conflicting
+        // write. The builder itself ignores the effect number.
+        if self.store_effect.is_none() {
+            self.write(var, self.dummy(var))?;
+            self.store_effect = Some(effect);
+        } else if !self.multi_store_memory {
+            self.conflict = true;
         }
         Ok(())
     }
@@ -5064,6 +5592,31 @@ impl Sink for Recorder<'_> {
             self.read(var)?;
         }
         Ok(Vec::new())
+    }
+
+    fn interrupt_inputs(&self) -> bool {
+        self.interrupt_inputs
+    }
+
+    fn interrupt_cx(&self) -> bool {
+        self.interrupt_cx
+    }
+
+    fn real_mode_call_model(&self) -> bool {
+        self.real_mode_call_model
+    }
+
+    fn real_mode_16bit_registers(&self) -> bool {
+        self.vars.real_mode_16bit
+    }
+
+    fn real_mode_callee_inputs(
+        &self,
+        address: u64,
+    ) -> Option<&super::callee_reads::RealModeInputs> {
+        self.real_mode_inputs
+            .get(&address)
+            .map(|inputs| &**inputs)
     }
 
     fn intrinsic(&mut self, _def: impl FnOnce() -> IntrinsicDef) -> IntrinsicId {
@@ -5142,6 +5695,78 @@ struct Builder<'a> {
     last_call: Option<ValueId>,
 }
 
+/// A real-mode CALL or `INT imm8` whose only unmodeled part is the callee or
+/// handler: `Some(true)` for an interrupt, `Some(false)` for a call.
+fn real_mode_call_boundary(instruction: &InstructionIr) -> Option<bool> {
+    if instruction.status != crate::ir::LiftStatus::Partial {
+        return None;
+    }
+    let interrupt = crate::ir::interrupt_vector(instruction).is_some();
+    let reason = if interrupt {
+        "interrupt handler effects are not modeled"
+    } else {
+        "real-mode callee effects are not modeled"
+    };
+    let (mut call, mut opaque) = (false, false);
+    for effect in &instruction.effects {
+        match effect {
+            Effect::Write { .. } => {}
+            Effect::Call { .. } => call = true,
+            Effect::Opaque { reason: known } if known == reason => opaque = true,
+            _ => return None,
+        }
+    }
+    (call && opaque).then_some(interrupt)
+}
+
+fn decode_real_mode_instruction(
+    instruction: &InstructionIr,
+) -> Option<iced_x86::Instruction> {
+    let bytes = crate::ir::decode_hex(instruction.bytes.as_str())?;
+    let decoded = iced_x86::Decoder::with_ip(
+        16,
+        &bytes,
+        instruction.address,
+        iced_x86::DecoderOptions::NONE,
+    )
+    .decode();
+    (!decoded.is_invalid() && decoded.len() == bytes.len()).then_some(decoded)
+}
+
+/// Classifies the DOS service of the interrupt at `position` from the
+/// straight-line instructions earlier in the same block, when their IR bytes
+/// decode and establish `AH`/`AL`/`DX` (row 140). Returns `None` when the
+/// block does not prove a service.
+fn real_mode_interrupt_service(
+    instructions: &[InstructionIr],
+    position: usize,
+) -> Option<crate::dos_service::Service> {
+    let current = instructions.get(position)?;
+    let mut arguments = crate::dos_service::Arguments::default();
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    for instruction in &instructions[..position] {
+        let decoded = decode_real_mode_instruction(instruction)?;
+        arguments.step(&decoded, &mut info);
+    }
+    let decoded = decode_real_mode_instruction(current)?;
+    Some(crate::dos_service::classify(&decoded, &arguments))
+}
+
+/// Whether `instruction` is the unprefixed 16-bit near return a real-mode
+/// machine-exit observation is certified at (`c3`, or `c2 imm16`). A far
+/// return, an interrupt return and a 32-bit operand-size return are not.
+fn near_real_mode_return(instruction: &InstructionIr) -> bool {
+    let Some(bytes) = crate::ir::decode_hex(instruction.bytes.as_str()) else {
+        return false;
+    };
+    let decoded = iced_x86::Decoder::with_ip(16, &bytes, instruction.address,
+        iced_x86::DecoderOptions::NONE).decode();
+    !decoded.is_invalid()
+        && decoded.len() == bytes.len()
+        && decoded.mnemonic() == iced_x86::Mnemonic::Ret
+        && (bytes.as_slice() == [0xc3] || (bytes.len() == 3 && bytes[0] == 0xc2))
+}
+
 impl<'a> Builder<'a> {
     fn new(
         ir: &'a FunctionIr,
@@ -5163,7 +5788,10 @@ impl<'a> Builder<'a> {
             callee_overwrites_preserved,
             float_sites: &NO_FLOAT_SITES,
             budget,
-            vars: Vars::default(),
+            vars: Vars {
+                real_mode_16bit: options.real_mode_16bit_registers,
+                ..Vars::default()
+            },
             plans: Vec::new(),
             block_first: Vec::with_capacity(blocks),
             insns: Vec::new(),
@@ -5397,6 +6025,19 @@ impl<'a> Builder<'a> {
                 None => (0, 0),
             };
             for (offset, instruction) in self.instructions(block).iter().enumerate() {
+                let rewritten = (self.options.real_mode_segment_copy && offset > 0)
+                    .then(|| {
+                        forward_real_mode_segment_copy(
+                            &self.instructions(block)[offset - 1],
+                            instruction,
+                        )
+                    })
+                    .flatten()
+                    .map(|effects| InstructionIr {
+                        effects,
+                        ..instruction.clone()
+                    });
+                let instruction = rewritten.as_ref().unwrap_or(instruction);
                 let index = self.insns.len() as InsnIx;
                 let mut plan = Plan::default();
                 let shape = unknowns_of(instruction, self.ir.schema_version);
@@ -5413,7 +6054,12 @@ impl<'a> Builder<'a> {
                     go_call: false,
                     store_effect: None,
                     call_results: self.options.call_results,
+                    interrupt_inputs: self.options.interrupt_inputs,
                     float_arguments: self.float_sites.listed(instruction.address),
+                    real_mode_inputs: &self.options.real_mode_callee_inputs,
+                    multi_store_memory: self.options.real_mode_multi_store,
+                    interrupt_cx: self.options.real_mode_interrupt_cx,
+                    real_mode_call_model: self.options.real_mode_call_model,
                     entry_inputs: self
                         .float_sites
                         .entry_inputs
@@ -5447,6 +6093,8 @@ impl<'a> Builder<'a> {
                         svc_registers: self.options.arm32_svc_registers,
                         x86_memory_operands: self.options.x86_memory_operands,
                         part_reads: self.options.arm32_part_reads,
+                        interrupt_vector: None,
+                        real_mode_near_call: false,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -5478,6 +6126,8 @@ impl<'a> Builder<'a> {
                         svc_registers: false,
                         x86_memory_operands: false,
                         part_reads: false,
+                        interrupt_vector: None,
+                        real_mode_near_call: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -5551,7 +6201,8 @@ impl<'a> Builder<'a> {
         // function, and an AAPCS64 call preserves the low half of v8-v15.
         let mut index = 0;
         for block in 0..self.cfg.nodes.len() {
-            for instruction in self.instructions(block) {
+            let instructions = self.instructions(block);
+            for (position, instruction) in instructions.iter().enumerate() {
                 self.budget.spend(1)?;
                 let plan = &mut self.plans[index];
                 index += 1;
@@ -5627,6 +6278,120 @@ impl<'a> Builder<'a> {
                         }
                     }
                     _ => {}
+                }
+                if self.options.real_mode_leaf_state
+                    && self.ir.schema_version == crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+                    && plan.unknowns == Some(Unknowns::All)
+                    && plan.downgraded.is_none() && !plan.control_failed
+                    && super::callee_reads::local_read_near_call(instruction)
+                {
+                    let answer = instruction.effects.iter().find_map(|e| match e {
+                        Effect::Call { target: ControlTarget::Direct { address } } =>
+                            self.options.real_mode_callee_inputs.get(address),
+                        _ => None,
+                    });
+                    if let Some(answer) = answer.filter(|a| !a.preserved.is_empty()) {
+                        plan.real_mode_leaf = true;
+                        plan.unknowns = Some(Unknowns::Bounded);
+                        plan.bounded = self.vars.list.iter().enumerate().filter_map(|(i,var)| {
+                            let kept = answer.preserved.iter().any(|p| match &var.variable {
+                                Variable::Register { root } => !p.segment && p.name == *root
+                                    && matches!(root.as_str(), "eax"|"ebx"|"ecx"|"edx"|"esi"|"edi"|"ebp")
+                                    && p.low_bit == 0 && u16::from(p.bits) == var.bits,
+                                Variable::SegmentBase { segment } => p.segment && p.name == *segment
+                                    && matches!(segment.as_str(), "ds"|"es"|"fs"|"gs")
+                                    && p.low_bit == 0 && p.bits == 32,
+                                Variable::DirectionFlag => !p.segment && p.name == "df"
+                                    && p.low_bit == 0 && p.bits == 1,
+                                _ => false,
+                            });
+                            (!kept).then_some(i as VarId)
+                        }).collect();
+                        if self.options.real_mode_leaf_slices {
+                            plan.real_mode_kept = plan.bounded.iter().filter_map(|&var| {
+                                let Variable::Register { root } =
+                                    &self.vars.list[usize::from(var)].variable
+                                else {
+                                    return None;
+                                };
+                                let width = self.vars.list[usize::from(var)].bits;
+                                let slices: Vec<(u8, u8)> = answer.preserved.iter()
+                                    .filter(|p| !p.segment && p.name == *root
+                                        && matches!(root.as_str(), "eax"|"ebx"|"ecx"|"edx"|"esi"|"edi"|"ebp")
+                                        && p.bits > 0
+                                        && u16::from(p.low_bit) + u16::from(p.bits) <= width
+                                        && (p.low_bit != 0 || u16::from(p.bits) != width))
+                                    .map(|p| (p.low_bit, p.bits))
+                                    .collect();
+                                (!slices.is_empty()).then_some((var, slices))
+                            }).collect();
+                            // The call reads the ranges it keeps, so the
+                            // definition before it stays live.
+                            for (var, _) in &plan.real_mode_kept {
+                                if !plan.uses.contains(var) {
+                                    plan.uses.push(*var);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Row 140: a returning real-mode CALL or INT is a call
+                // boundary, not an instruction that forgets all state. Under
+                // the stated assumption (`AssumptionKind::RealModeCallState`)
+                // the state Ghidra's x86-16 `__cdecl16near`/`__cdecl16far`
+                // list as unaffected (SP, BP, SI, DI, DS, CS, ES, SS, DF)
+                // keeps its pre-call value across a CALL; across an INT only
+                // what a returning handler restores (SP, SS, CS) does: DOS
+                // services may return DS (INT 21/AH=1Fh, 32h) or flags. The
+                // net SP is the pre-call SP: the pushed return frame is
+                // popped by the return. Everything else stays the call's
+                // unknown post-state.
+                if self.options.real_mode_call_model
+                    && self.ir.schema_version == crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+                    && plan.downgraded.is_none()
+                    && !plan.control_failed
+                    && (plan.real_mode_leaf || plan.unknowns == Some(Unknowns::All))
+                    && let Some(interrupt) = real_mode_call_boundary(instruction)
+                {
+                    let interrupt_service = interrupt
+                        .then(|| real_mode_interrupt_service(instructions, position))
+                        .flatten();
+                    let kept: &[&str] = if interrupt {
+                        match interrupt_service {
+                            Some(service)
+                                if service.preserves_ds() && service.preserves_es() =>
+                            {
+                                &["esp", "ss", "cs", "ds", "es"]
+                            }
+                            Some(service) if service.preserves_ds() => {
+                                &["esp", "ss", "cs", "ds"]
+                            }
+                            Some(service) if service.preserves_es() => {
+                                &["esp", "ss", "cs", "es"]
+                            }
+                            _ => &["esp", "ss", "cs"],
+                        }
+                    } else {
+                        &["esp", "ebp", "esi", "edi", "ds", "es", "ss", "cs", "df"]
+                    };
+                    if !plan.real_mode_leaf {
+                        plan.real_mode_leaf = true;
+                        plan.unknowns = Some(Unknowns::Bounded);
+                        plan.bounded = (0..self.vars.list.len()).map(|i| i as VarId).collect();
+                    }
+                    plan.bounded.retain(|&var| {
+                        !match &self.vars.list[usize::from(var)].variable {
+                            Variable::Register { root } => kept.contains(&root.as_str()),
+                            Variable::SegmentBase { segment } => kept.contains(&segment.as_str()),
+                            Variable::DirectionFlag => kept.contains(&"df"),
+                            _ => false,
+                        }
+                    });
+                    let kind = AssumptionKind::RealModeCallState;
+                    if !self.function.assumptions.iter().any(|known| known.kind == kind) {
+                        let id = self.function.assumptions.len() as AssumptionId;
+                        self.function.assumptions.push(Assumption { id, kind });
+                    }
                 }
             }
         }
@@ -5791,6 +6556,30 @@ impl<'a> Builder<'a> {
                     .is_some_and(|last| self.float_sites.float_alone.alone.contains(&last.address));
                 if let Some(var) = integer.filter(|_| !float_alone) {
                     result.push((RetLoc::Integer(var), var));
+                }
+                // The low 16 bits of EAX at a real-mode near return, when
+                // this body wrote them on every path
+                // (`profile::DOS_REAL_MODE_EXIT_STATE`): machine state a 16-bit
+                // caller may read, not a result. The value's provenance is
+                // kept; `observed` drops it when the slice is not produced.
+                if self.options.real_mode_exit_state
+                    && kind == ReturnKind::Register
+                    && self.instructions(block).last().is_some_and(near_real_mode_return)
+                    && let Some(var) = lookup("eax")
+                {
+                    // The full word (row 139) when the body produced all 16
+                    // bits on every path, and the narrower `AL` role (row 140)
+                    // for the same register when it did not. `observed`
+                    // materializes the shared value and `prune_machine_exits`
+                    // keeps at most one of the two roles per return.
+                    if !result.iter().any(|(_, seen)| *seen == var) {
+                        result.push((RetLoc::Machine(var), var));
+                    }
+                    if self.options.real_mode_al_exit
+                        && !result.iter().any(|(loc, _)| matches!(loc, RetLoc::MachineAl(_)))
+                    {
+                        result.push((RetLoc::MachineAl(var), var));
+                    }
                 }
                 // The second integer return register at a return of a
                 // function that leaves a value it wrote there (the
@@ -6118,9 +6907,12 @@ impl<'a> Builder<'a> {
         keeps_writes: bool,
         objc_arc_call: Option<ObjcArcRegister>,
         keeps_unwritten: bool,
+        interrupt_call: Option<ValueId>,
+        real_mode_state_call: Option<ValueId>,
     ) -> Result<(), Stop> {
         let pending = std::mem::take(&mut self.pending);
         let plan_bounded = self.plans[self.current as usize].bounded.clone();
+        let plan_kept = self.plans[self.current as usize].real_mode_kept.clone();
         let restarts = self.plans[self.current as usize].restarts;
         let darwin_stack_check = self.plans[self.current as usize]
             .darwin_stack_check
@@ -6234,6 +7026,73 @@ impl<'a> Builder<'a> {
                 let result =
                     self.emit(Op::CallResult { call, loc }, bits, class, Basis::Assumed)?;
                 self.push_definition(id, Reach::Value(result.id));
+                continue;
+            }
+            // An `INT imm8` handler leaves the general registers changed (the
+            // interrupt saves only FLAGS, CS and IP). A later read of one is a
+            // value the call defined, not a separate unknown of the
+            // instruction. The stack pointer is excluded: a returning handler
+            // restores it. The value itself stays undetermined.
+            // A handler may also change the saved FLAGS image before
+            // returning. Relate the post-call flags to this call without
+            // asserting any particular condition or preserved bit. The
+            // tracked direction flag and segment bases are post-call state
+            // in the same way: an INT may change them (DS and ES, for
+            // example), so their later reads observe the handler's result
+            // rather than an unrelated unknown of the INT instruction.
+            let state_call = match &self.var_list()[var].variable {
+                Variable::Flags => interrupt_call.or(real_mode_state_call),
+                Variable::DirectionFlag | Variable::SegmentBase { .. }
+                    if self.options.real_mode_call_model =>
+                {
+                    interrupt_call.or(real_mode_state_call)
+                }
+                Variable::Register { root }
+                    if !matches!(root.as_str(), "esp" | "rsp" | "sp") =>
+                {
+                    // A later register read observes the callee's post-state,
+                    // even without a known ABI or a resolved indirect target.
+                    // This does not choose a C return register or value.
+                    interrupt_call.or(real_mode_state_call)
+                }
+                _ => None,
+            };
+            if let Some(call) = state_call {
+                let info = &self.var_list()[var];
+                let (bits, class) = (info.bits, info.class);
+                let result =
+                    self.emit(Op::CallResult { call, loc: RetLoc::Live(id) }, bits, class, Basis::Derived)?;
+                // Ranges the callee's own body proved untouched keep the
+                // value from before the call; the rest is the call's symbolic
+                // result. The result is a masked definition, not a whole
+                // register the callee returned.
+                let kept = plan_kept.iter()
+                    .find(|(kept, _)| *kept == id)
+                    .map(|(_, slices)| slices.as_slice());
+                let merged = match kept {
+                    Some(slices) => {
+                        let previous = self.materialize(id)?;
+                        self.record_read(id, Reach::Value(previous));
+                        let mut merged = result.id;
+                        for &(lo, slice_bits) in slices {
+                            let piece = self.emit(
+                                Op::Extract { lo, v: previous },
+                                u16::from(slice_bits),
+                                class,
+                                Basis::Derived,
+                            )?;
+                            merged = self.emit(
+                                Op::Insert { lo, into: merged, v: piece.id },
+                                bits,
+                                class,
+                                Basis::Derived,
+                            )?.id;
+                        }
+                        merged
+                    }
+                    None => result.id,
+                };
+                self.push_definition(id, Reach::Value(merged));
                 continue;
             }
             // Both x86-64 conventions return with the direction flag clear
@@ -6400,10 +7259,14 @@ impl<'a> Builder<'a> {
                 Some(Reach::Lazy { .. })
             );
             // Candidate state left unknown by a call or an unmodeled
+            // Candidate state left unknown by a call or an unmodeled
             // instruction is not created just to be listed, but for the
-            // callee that reads it.
+            // callee that reads it (`Self::handed_by_jump`).
             if lazy
-                && matches!(loc, RetLoc::Live(_))
+                && matches!(
+                    loc,
+                    RetLoc::Live(_) | RetLoc::Machine(_) | RetLoc::MachineAl(_)
+                )
                 && !self.options.observe_all_exits
                 && !self.handed_by_jump(last, var)
             {
@@ -6413,6 +7276,21 @@ impl<'a> Builder<'a> {
                 {
                     bindings.exit_reads.push((self.current, var, reach));
                 }
+                continue;
+            }
+            // Machine exit state is observed only when the body produced
+            // every one of the low 16 bits on every path. The check waits
+            // until `finish` fills the phi operands (`prune_machine_exits`);
+            // here the entry state alone is refused without creating a value.
+            // The row-140 `AL` role shares this gate: a register the body
+            // never wrote on any path has no value to observe, and creating
+            // its entry value here would add a definition nothing keeps.
+            if matches!(loc, RetLoc::Machine(_) | RetLoc::MachineAl(_))
+                && !matches!(
+                    self.stacks[usize::from(var)].last(),
+                    Some(Reach::Value(_))
+                )
+            {
                 continue;
             }
             let value = self.materialize(var)?;
@@ -6438,6 +7316,14 @@ impl<'a> Builder<'a> {
         let mut control_failed = false;
         self.body.clear();
         for (offset, instruction) in instructions.iter().enumerate() {
+            let rewritten = (self.options.real_mode_segment_copy && offset > 0)
+                .then(|| forward_real_mode_segment_copy(&instructions[offset - 1], instruction))
+                .flatten()
+                .map(|effects| InstructionIr {
+                    effects,
+                    ..instruction.clone()
+                });
+            let instruction = rewritten.as_ref().unwrap_or(instruction);
             self.current = first + offset as InsnIx;
             self.origin = self.function.origins.single(self.current);
             if let Some(Effect::MipsDelaySlot { transfer_address }) = instruction.effects.first()
@@ -6470,7 +7356,7 @@ impl<'a> Builder<'a> {
             let svc_registers = self.options.arm32_svc_registers;
             let x86_memory_operands = self.options.x86_memory_operands;
             let part_reads = self.options.arm32_part_reads;
-            let values = if unknowns != Unknowns::All {
+            let values = if unknowns != Unknowns::All && !self.plans[self.current as usize].real_mode_leaf {
                 Lower {
                     sink: self,
                     nodes: 0,
@@ -6482,6 +7368,8 @@ impl<'a> Builder<'a> {
                     svc_registers,
                     x86_memory_operands,
                     part_reads,
+                    interrupt_vector: None,
+                    real_mode_near_call: false,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -6496,6 +7384,8 @@ impl<'a> Builder<'a> {
                     svc_registers: false,
                     x86_memory_operands: false,
                     part_reads: false,
+                    interrupt_vector: None,
+                    real_mode_near_call: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -6511,6 +7401,8 @@ impl<'a> Builder<'a> {
                     svc_registers: false,
                     x86_memory_operands: false,
                     part_reads: false,
+                    interrupt_vector: None,
+                    real_mode_near_call: false,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };
@@ -6525,8 +7417,13 @@ impl<'a> Builder<'a> {
                 control = values;
                 control_failed = failed;
             }
+            let modeled_real_call = self.options.real_mode_call_model
+                && downgraded.is_none()
+                && !failed
+                && super::callee_reads::modeled_real_call(instruction);
             let fate = match unknowns {
-                Unknowns::All => Fate::Opaque,
+                Unknowns::All if !modeled_real_call => Fate::Opaque,
+                Unknowns::All => Fate::Lowered,
                 _ if self.body.len() == before
                     && self.pending.is_empty()
                     && control_of(instruction) == Control::None =>
@@ -6541,7 +7438,7 @@ impl<'a> Builder<'a> {
             };
             self.insns[self.current as usize].fate = fate;
             match unknowns {
-                Unknowns::All => {
+                Unknowns::All if !modeled_real_call => {
                     let kind = match downgraded {
                         Some("conflicting writes") => IssueKind::ConflictingWrites,
                         Some(_) => IssueKind::MalformedEffect,
@@ -6558,7 +7455,7 @@ impl<'a> Builder<'a> {
                             .iter()
                             .filter(|effect| matches!(effect, Effect::BoundedOpaque { .. }))
                             .all(profiling_clobber) => {}
-                Unknowns::Bounded => {
+                Unknowns::Bounded if !modeled_real_call => {
                     self.add_issue(IssueKind::UnmodeledInstruction, Some(instruction.address));
                 }
                 _ => {}
@@ -6599,12 +7496,37 @@ impl<'a> Builder<'a> {
                 }
                 _ => false,
             };
+            // The call this instruction makes is the definition of the
+            // registers the handler leaves behind. Only an `INT imm8` gets
+            // the relation here; a call without `INTERRUPT_RESULTS` keeps
+            // the instruction's plain unknown.
+            let interrupt_call = self
+                .options
+                .interrupt_results
+                .then(|| crate::ir::interrupt_vector(instruction))
+                .flatten()
+                .and(self.last_call);
+            // Plain real-mode calls have no inferred ABI, but register and
+            // FLAGS reads afterward still observe their post-state. The real-mode
+            // lifter's explicit unknown-callee marker is retained; unrelated
+            // opaque effects must not acquire a call-result relation.
+            let real_mode_state_call = (self.options.interrupt_results
+                && schema_version == crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+                && instruction.effects.iter().any(|effect| matches!(effect, Effect::Call { .. }))
+                && instruction.effects.iter().all(|effect| match effect {
+                    Effect::Write { .. } | Effect::Call { .. } => true,
+                    Effect::Opaque { reason } => reason == "real-mode callee effects are not modeled",
+                    _ => false,
+                }))
+                .then_some(self.last_call).flatten();
             self.commit(
                 block,
                 unknowns,
                 keeps_writes,
                 objc_arc_call,
                 keeps_unwritten,
+                interrupt_call,
+                real_mode_state_call,
             )?;
         }
         // The terminator belongs to the last instruction, or to the block
@@ -7141,8 +8063,11 @@ impl<'a> Builder<'a> {
 
     /// A call's speculative arguments and the registers a leaving edge may
     /// pass on are listed only where they hold a value. A proved ARC input
+    /// A call's speculative arguments and the registers a leaving edge may
+    /// pass on are listed only where they hold a value. A proved ARC input
     /// is a real read even when its value is unknown, and so is a register
-    /// a callee is known to read (`Self::handed_by_jump`).
+    /// a callee is known to read (`Self::handed_by_jump`), or an explicit
+    /// interrupt input is a real read even when unknown.
     fn drop_unread_unknowns(&mut self) -> Result<(), LimitHit> {
         let unknown: Vec<bool> = self
             .function
@@ -7214,7 +8139,12 @@ impl<'a> Builder<'a> {
                             .first()
                             .and_then(|&instruction| self.function.insns.get(instruction as usize))
                             .is_some_and(|insn| self.objc_arc_calls.contains_key(&insn.address));
-                if !proved {
+                // Without an ABI these arguments are explicit interrupt
+                // reads, not speculative ABI candidates. Preserve their
+                // positions and symbolic values after earlier handlers.
+                let explicit_inputs = self.options.interrupt_inputs
+                    && site.convention.is_none();
+                if !proved && !explicit_inputs {
                     site.args.retain(|arg| {
                         let ArgLoc::Register(register) = arg.loc;
                         !unknown[arg.value as usize]
@@ -7347,14 +8277,110 @@ impl<'a> Builder<'a> {
         Ok(id)
     }
 
+    /// Drop a machine exit-state observation whose low 16 bits the body did
+    /// not produce on every path. Phi operands are only filled by
+    /// `resolve_phis`, so the slice walk waits until here: a partial `AL` or
+    /// `AH` write, the entry value, a call's result and a join with an
+    /// unwritten path all fail it.
+    ///
+    /// The row-140 `AL` role asks the narrower question described at
+    /// `summary::entry_derived_slice`: `AL` is the entry value or this body's
+    /// arithmetic (at least one path computing it), `AH` is the entry value on
+    /// every path, the function is a complete exact near leaf, and no
+    /// full-word proof holds for the same return. One role is kept per
+    /// return, never both.
+    fn prune_machine_exits(&mut self) -> Result<(), LimitHit> {
+        if !self.options.real_mode_exit_state {
+            return Ok(());
+        }
+        let leaf = self.options.real_mode_al_exit && self.exact_real_mode_near_leaf();
+        let mut drops: Vec<(usize, usize)> = Vec::new();
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            let Terminator::Return { values, .. } = &block.term else {
+                continue;
+            };
+            let whole = self.options.real_mode_al_exit
+                && values.iter().any(|&(loc, value)| {
+                    matches!(loc, RetLoc::Machine(_))
+                        && super::summary::returned_slice(&self.function, value, 0, 16)
+                });
+            for (at, &(loc, value)) in values.iter().enumerate() {
+                match loc {
+                    RetLoc::Machine(_) => {
+                        let ok = super::summary::returned_slice(&self.function, value, 0, 16);
+                        if !ok {
+                            drops.push((index, at));
+                        }
+                    }
+                    RetLoc::MachineAl(_) => {
+                        let ok = !whole
+                            && leaf
+                            && super::summary::entry_derived_slice(
+                                &self.function,
+                                value,
+                                0,
+                                8,
+                            ) == super::summary::SlotOrigin::EntryOrBody
+                            && super::summary::entry_derived_slice(
+                                &self.function,
+                                value,
+                                8,
+                                8,
+                            ) == super::summary::SlotOrigin::Entry;
+                        if !ok {
+                            drops.push((index, at));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (block, at) in drops.into_iter().rev() {
+            if let Terminator::Return { values, .. } = &mut self.function.blocks[block].term {
+                values.remove(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every instruction of the body is an exact lift that neither
+    /// calls nor writes memory, and no block is missing instructions: the
+    /// complete real-mode near leaf whose exit state can be named without
+    /// claiming anything about a call, a store, or an instruction the decode
+    /// does not resolve.
+    fn exact_real_mode_near_leaf(&self) -> bool {
+        self.ir.blocks.iter().all(|block| {
+            block.instructions.iter().all(|instruction| {
+                instruction.status == LiftStatus::Exact
+                    && !instruction.effects.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            Effect::Call { .. }
+                                | Effect::Opaque { .. }
+                                | Effect::Write {
+                                    destination: Location::Memory { .. },
+                                    ..
+                                }
+                        )
+                    })
+            })
+        })
+    }
+
     fn finish(mut self) -> Result<Build, LimitHit> {
         self.budget.enter(Stage::Taint);
         self.resolve_phis()?;
+        self.prune_machine_exits()?;
         self.drop_unread_unknowns()?;
         self.function
             .recount_charging(|steps| self.budget.spend(steps))?;
 
-        if self.ir.status != AnalysisStatus::Complete {
+        let modeled_real_calls = self.options.real_mode_call_model
+            && self.ir.blocks.iter().flat_map(|block| &block.instructions).all(|instruction| {
+                instruction.status == LiftStatus::Exact
+                    || super::callee_reads::modeled_real_call(instruction)
+            });
+        if self.ir.status != AnalysisStatus::Complete && !modeled_real_calls {
             self.add_issue(IssueKind::SourcePartial, None);
         }
         if self.cfg.missing_successor {
@@ -7751,6 +8777,32 @@ impl Sink for Builder<'_> {
             }
         }
         Ok(args)
+    }
+
+    fn interrupt_inputs(&self) -> bool {
+        self.options.interrupt_inputs
+    }
+
+    fn interrupt_cx(&self) -> bool {
+        self.options.real_mode_interrupt_cx
+    }
+
+    fn real_mode_call_model(&self) -> bool {
+        self.options.real_mode_call_model
+    }
+
+    fn real_mode_16bit_registers(&self) -> bool {
+        self.options.real_mode_16bit_registers
+    }
+
+    fn real_mode_callee_inputs(
+        &self,
+        address: u64,
+    ) -> Option<&super::callee_reads::RealModeInputs> {
+        self.options
+            .real_mode_callee_inputs
+            .get(&address)
+            .map(|inputs| &**inputs)
     }
 
     fn intrinsic(&mut self, def: impl FnOnce() -> IntrinsicDef) -> IntrinsicId {

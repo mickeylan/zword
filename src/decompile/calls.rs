@@ -159,6 +159,10 @@ pub enum Source {
     AbiDefault,
     /// A guess from the caller's instructions.
     Heuristic,
+    /// Inputs the call itself takes from the state before it, recorded by
+    /// the lowering (an `INT imm8` call's `AX` and `DS:DX`). These are not
+    /// an inferred arity: the values are the ones the call reads.
+    Inputs,
     Unknown,
 }
 
@@ -892,6 +896,21 @@ pub trait CalleeSource {
         _address: u64,
         _profile: &'static super::profile::SemanticProfile,
     ) -> Option<std::sync::Arc<super::library_types::BodySignature>> {
+        None
+    }
+
+    /// The entry registers and segment bases the real-mode function at
+    /// `address` reads before writing them, as `callee_reads` observed them
+    /// in its own body under `profile` (the helper-inputs layer, see
+    /// `callee_reads::real_mode_inputs`). Asked only for a direct near call
+    /// under a profile with `profile::DOS_REAL_MODE_INPUTS`. This is a machine
+    /// observation of that body, not a calling convention: a callee that is
+    /// unresolved, partially lifted or not analyzed has no answer.
+    fn real_mode_inputs(
+        &self,
+        _address: u64,
+        _profile: &'static super::profile::SemanticProfile,
+    ) -> Option<std::sync::Arc<super::callee_reads::RealModeInputs>> {
         None
     }
 
@@ -2781,6 +2800,13 @@ pub struct RecoveredCall {
     /// the text says so even when the list is empty.
     #[serde(skip)]
     pub(super) inferred_arity: bool,
+    /// The arguments are the entry registers and segment bases the callee's
+    /// own body was observed to read before writing them
+    /// (`profile::DOS_REAL_MODE_INPUTS`), not a convention's argument list. The
+    /// text labels each one as a machine observation, and the list stays
+    /// open: the observation is a lower bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observed_inputs: bool,
     /// XMM argument registers (bit N for XMM N) that hold a value the
     /// function computed and may equally be a temporary, at a position
     /// whose integer register may be the argument instead
@@ -5611,7 +5637,27 @@ fn arguments(
     stack: &mut StackEvidence<'_>,
 ) -> (Vec<RecoveredArg>, Source) {
     let Some(convention) = site.convention else {
-        return (Vec::new(), Source::Unknown);
+        // Lowered call inputs (an `INT imm8` call's `AX` and `DS:DX`) are
+        // explicit reads, not a guess at an arity. Older HIR has no such
+        // args and keeps the empty `Unknown` answer.
+        if site.args.is_empty() {
+            return (Vec::new(), Source::Unknown);
+        }
+        let args = site
+            .args
+            .iter()
+            .map(|arg| {
+                let ArgLoc::Register(var) = arg.loc;
+                RecoveredArg {
+                    place: ArgPlace::Register(var),
+                    float: None,
+                    value: narrow_argument(function, arg.value, calls_at),
+                    confidence: Confidence::Medium,
+                    unknown: false,
+                }
+            })
+            .collect();
+        return (args, Source::Inputs);
     };
     if let CallConvention::I386(call) = convention {
         let words: &[ValueId] = if tail {
@@ -7858,8 +7904,19 @@ fn describe(
         });
     let words_unmet = words.is_some_and(|words| args.len() < usize::from(words.parameters));
     let pair_unmet = stack.pair_open && arity != Source::Prototype;
+    // The helper-inputs layer: a direct near call whose arguments are the
+    // entry state its callee's own body was observed to read. Those are
+    // machine observations of that body, not a convention's list, and the
+    // list stays open: the observation is a lower bound. An `INT imm8`
+    // call's inputs (row 130) are not of this kind.
+    let observed_inputs = explicit_call_arguments
+        && site.convention.is_none()
+        && matches!(site.target, Target::Direct { .. })
+        && !args.is_empty()
+        && arity == Source::Inputs;
     let incomplete_arguments = explicit_call_arguments
-        && (stack.incomplete
+        && (observed_inputs
+            || stack.incomplete
             || pair_unmet
             || missing_arguments
             || (!tail && unplaced_sysv_slots != 0)
@@ -7938,6 +7995,7 @@ fn describe(
         args,
         arity,
         inferred_arity,
+        observed_inputs,
         signature_evidence: prototype.and_then(|prototype| match (arc_contracts, prototype.row) {
             (true, row) if row == u32::MAX - 1 => Some(SignatureEvidence::ObjcArcRuntimeContract),
             (true, row) if row == u32::MAX - 2 => Some(SignatureEvidence::DarwinRuntimeDeclaration),

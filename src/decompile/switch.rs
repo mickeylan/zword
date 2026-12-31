@@ -48,6 +48,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::ir::BinaryOp;
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
+use crate::ssa::Variable;
 
 use super::hir::{BlockId, Function, IntrinsicDef, Op, Pred, Terminator, ValueId};
 use super::id_hash::IdMap;
@@ -231,6 +232,11 @@ struct Evaluate<'a> {
     /// (`x`, where the selector is `x - 97`), as a byte table right after
     /// its jump is: that value and the constant added to it.
     unbiased: Option<(ValueId, u128)>,
+    /// For a guarded 16-bit DOS MZ CS-relative table: the segment base the
+    /// loader assigns to the code block. The target expression adds the
+    /// symbolic `cs_base` live-in; that variable reads this base here, the
+    /// same base the evidence's linear addresses use.
+    segment_base: Option<u64>,
 }
 
 /// The value and constant whose sum `sel` is.
@@ -439,6 +445,14 @@ impl Evaluate<'_> {
                     self.eval(*f)?
                 }
             }
+            Op::LiveIn(var)
+                if self.segment_base.is_some()
+                    && self.function.vars.get(usize::from(*var)).is_some_and(|var| {
+                        matches!(&var.variable, Variable::SegmentBase { segment } if segment == "cs")
+                    }) =>
+            {
+                u128::from(self.segment_base?)
+            }
             Op::Load { mem, addr } if self.stored(*mem, *addr, bits).is_some() => {
                 let stored = self.stored(*mem, *addr, bits)?;
                 self.eval(stored)?
@@ -586,6 +600,9 @@ fn recover_one(
         Op::Load { mem, addr } if reloads => Some((mem, addr)),
         _ => None,
     };
+    let segment_base = (evidence.encoding == crate::dos_switch::ENCODING_GUARDED)
+        .then_some(evidence.target_base)
+        .flatten();
     let mut read = BTreeMap::new();
     let mut reloaded = None;
     let mut cases = Vec::new();
@@ -611,6 +628,7 @@ fn recover_one(
             selects: clamped || clamps,
             unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
                 .and_then(|_| unbiased(function, sel)),
+            segment_base,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -698,6 +716,7 @@ fn recover_masked(
             memo: Default::default(),
             selects: false,
             unbiased: None,
+            segment_base: None,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;

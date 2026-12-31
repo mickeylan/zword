@@ -1698,7 +1698,28 @@ fn run_lifted_forked(
         };
     }
     debug_assert!(profile.passes.contains(PassSet::PRUNED_SSA));
-    let options = build_options(profile);
+    let options = BuildOptions {
+        interrupt_inputs: profile.has_interrupt_inputs(),
+        interrupt_results: profile.has_interrupt_results(),
+        real_mode_leaf_state: matches!(profile::base_profile_id(profile.id),
+            profile::X86_16_LEAF_STATE_PROFILE | profile::X86_16_LEAF_SLICES_PROFILE
+                | profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE
+                | profile::X86_16_MACHINE_EXIT_STATE_PROFILE
+                | profile::X86_16_LEAF_AL_EXIT_PROFILE),
+        real_mode_leaf_slices: matches!(profile::base_profile_id(profile.id),
+            profile::X86_16_LEAF_SLICES_PROFILE | profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE
+                | profile::X86_16_MACHINE_EXIT_STATE_PROFILE
+                | profile::X86_16_LEAF_AL_EXIT_PROFILE),
+        real_mode_exit_state: profile.has_real_mode_exit_state(),
+        real_mode_al_exit: profile.has_real_mode_al_exit(),
+        real_mode_callee_inputs: real_mode_callee_inputs(&ir, side.as_ref(), profile, callees),
+        real_mode_multi_store: profile.has_real_mode_al_exit(),
+        real_mode_interrupt_cx: profile.has_real_mode_al_exit(),
+        real_mode_call_model: profile.has_real_mode_al_exit(),
+        real_mode_16bit_registers: profile.has_real_mode_al_exit(),
+        real_mode_segment_copy: profile.has_real_mode_al_exit(),
+        ..build_options(profile)
+    };
     let mut output = match fork {
         Some(fork) => native_forked(ir, side, profile, &options, callees, Some(fork)),
         None => native(ir, side, profile, &options, callees),
@@ -1706,6 +1727,69 @@ fn run_lifted_forked(
     super::resource_calls::annotate(&mut output, callees);
     output
 }
+
+/// Direct near calls a 16-bit DOS function makes, with the entry state each
+/// callee's own body reads under `profile` (the helper-inputs layer,
+/// `profile::DOS_REAL_MODE_INPUTS`). Only a direct near call of a graph whose
+/// instructions are all lifted exactly contributes, and only
+/// `MAX_REAL_MODE_CALLEES` targets are read.
+fn real_mode_callee_inputs(
+    ir: &FunctionIr,
+    side: Option<&GraphSideInfo>,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> std::collections::BTreeMap<u64, std::sync::Arc<super::callee_reads::RealModeInputs>> {
+    let mut found = std::collections::BTreeMap::new();
+    if !profile.has_real_mode_inputs() {
+        return found;
+    }
+    let Some(side) = side else {
+        return found;
+    };
+    if side.architecture != crate::dos::ARCHITECTURE || !crate::dos::is_format(&side.format) {
+        return found;
+    }
+    let mut targets: Vec<u64> = Vec::new();
+    for block in &ir.blocks {
+        for instruction in &block.instructions {
+            // A near call is `e8`; a far call pushes a selector and is not
+            // the callee's own body's question, and an indirect call names
+            // no target to read.
+            // Real-mode CALL remains Partial solely because its callee
+            // effects are unknown; this input observation does not remove
+            // that boundary or require the call itself to become Exact.
+            let modeled_call = instruction.status == LiftStatus::Exact
+                || (instruction.status == LiftStatus::Partial
+                    && instruction.effects.iter().all(|effect| matches!(effect,
+                        Effect::Write { .. } | Effect::Call { .. }
+                    ) || matches!(effect, Effect::Opaque { reason }
+                        if reason == "real-mode callee effects are not modeled")));
+            if !modeled_call || !instruction.bytes.as_str().starts_with("e8")
+            {
+                continue;
+            }
+            for effect in &instruction.effects {
+                if let Effect::Call {
+                    target: crate::ir::ControlTarget::Direct { address },
+                } = effect
+                    && !targets.contains(address)
+                {
+                    targets.push(*address);
+                }
+            }
+        }
+    }
+    targets.truncate(MAX_REAL_MODE_CALLEES);
+    for target in targets {
+        if let Some(inputs) = callees.real_mode_inputs(target, profile) {
+            found.insert(target, inputs);
+        }
+    }
+    found
+}
+
+/// Real-mode callee bodies one function's calls are analyzed for.
+const MAX_REAL_MODE_CALLEES: usize = 64;
 
 fn ssa_status(status: Status) -> SsaStatus {
     match status {

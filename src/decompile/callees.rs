@@ -5063,6 +5063,14 @@ impl CalleeSource for CalleeNames {
         )
     }
 
+    fn real_mode_inputs(
+        &self,
+        address: u64,
+        profile: &'static super::profile::SemanticProfile,
+    ) -> Option<std::sync::Arc<super::callee_reads::RealModeInputs>> {
+        self.reads.as_ref()?.real_mode_inputs(address, profile)
+    }
+
     fn unread_result_handed_on(
         &self,
         address: u64,

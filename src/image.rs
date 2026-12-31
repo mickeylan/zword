@@ -957,6 +957,7 @@ pub(crate) enum RuntimeStartSource {
     PeExceptionDirectory,
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeStarts {
     pub source: RuntimeStartSource,
     pub entries: Vec<RuntimeStart>,
@@ -973,6 +974,7 @@ pub(crate) struct RuntimeStarts {
     pub skipped_removed: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeStart {
     pub address: u64,
     pub size: Option<u64>,

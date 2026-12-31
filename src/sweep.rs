@@ -1109,6 +1109,13 @@ fn is_sealed_profile(name: &str) -> bool {
             | DOS_ROTATE_CARRY_SWEEP_PROFILE
             | DOS_FAR_POINTER_SWEEP_PROFILE
             | DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+            | DOS_SERVICES_SWEEP_PROFILE
+            | DOS_CALL_STATE_SWEEP_PROFILE
+            | DOS_HELPER_INPUTS_SWEEP_PROFILE | DOS_NARROW_INPUTS_SWEEP_PROFILE | DOS_LOCAL_INPUTS_SWEEP_PROFILE | DOS_EXIT_TEXT_SWEEP_PROFILE
+            | DOS_SERVICE_NOTES_SWEEP_PROFILE | DOS_LEAF_STATE_SWEEP_PROFILE | DOS_LEAF_SLICES_SWEEP_PROFILE
+            | DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE
+            | DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE
+            | DOS_LEAF_AL_EXIT_SWEEP_PROFILE
             | DOS_ENTER_GROUPED_SWEEP_PROFILE
             | DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE
             | DOS_IRET_JUMP_SWEEP_PROFILE
@@ -1827,6 +1834,61 @@ const DOS_ENTER_GROUPED_SWEEP_PROFILE: &str =
 /// schema 104. v135 retains row 125 / schema 103 replay.
 const DOS_MEMORY_EXCHANGE_SWEEP_PROFILE: &str =
     concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1010");
+
+/// Sweep v1011: shared DOS service classification ends normal terminating
+/// calls and discovers registrations only from proven DS:DX arguments.
+/// Instruction IR is unchanged: profile 129 / schema 105, as in v1010.
+/// v1010 retains its pre-service CFG and discovery for replay.
+const DOS_SERVICES_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1011");
+
+/// Live DOS call-state inputs/results over schema105. A new plan identity
+/// keeps v1011's row129 output replayable; v1010 and older are unchanged.
+const DOS_CALL_STATE_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1012");
+
+/// Live DOS helper inputs over schema105: a direct near call keeps the
+/// entry registers its callee's own body reads (row 131). v1012 keeps row
+/// 130's call text replayable; v1011 and older are unchanged.
+const DOS_HELPER_INPUTS_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1013");
+/// Keep consumed input widths through SSA joins; v1013 remains row131.
+const DOS_NARROW_INPUTS_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1014");
+/// Local reads in helpers containing a direct near call; row132 stays frozen.
+const DOS_LOCAL_INPUTS_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1015");
+/// Locally proven AH4Ch termination text; row133 remains replayable.
+const DOS_EXIT_TEXT_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1016");
+/// Source-backed normal-DOS service notes at locally proven AH sites (row
+/// 135). The lift, CFG, discovery and schema105 are v1016's; only the
+/// appended comments differ. v1016 keeps row134's text replayable.
+const DOS_SERVICE_NOTES_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1017");
+/// Byte-proved untouched near-leaf state; v1017 remains frozen at row135.
+const DOS_LEAF_STATE_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1018");
+/// Bit-range leaf certificates: a complete near leaf that writes only `AL`
+/// keeps AH from before the call. Row 137 / schema105; v1018 keeps row 136's
+/// whole-register text replayable.
+const DOS_LEAF_SLICES_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1019");
+/// Row 138: a modeled load's address operand is an entry read. The lift,
+/// CFG, discovery and schema105 are v1019's; v1019 keeps row 137 replayable.
+const DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1020");
+/// Row 139: the low 16 bits of EAX at a real-mode near return are observed
+/// as machine exit state (a labeled comment, not a result). The lift, CFG,
+/// discovery and schema105 are v1020's; v1020 keeps row 138 replayable.
+const DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1021");
+/// Row 140: the low 8 bits of EAX at a real-mode near return are observed as
+/// machine exit state when only that much of the word is the body's own (a
+/// labeled comment, not a result). The lift, CFG, discovery and schema105 are
+/// v1021's; v1021 keeps row 139 replayable.
+const DOS_LEAF_AL_EXIT_SWEEP_PROFILE: &str =
+    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1022");
 
 fn newest_key(key: ProfileKey) -> ProfileKey {
     if let Some(name) = macho_successor(&key.name) {
@@ -5264,6 +5326,9 @@ fn profile(name: &str) -> ProfileKey {
         }
         DOS_ENTER_GROUPED_SWEEP_PROFILE => crate::ir::X86_16_ENTER_GROUPED_IR_SCHEMA_VERSION,
         DOS_MEMORY_EXCHANGE_SWEEP_PROFILE => crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION,
+        DOS_SERVICES_SWEEP_PROFILE | DOS_CALL_STATE_SWEEP_PROFILE | DOS_HELPER_INPUTS_SWEEP_PROFILE | DOS_NARROW_INPUTS_SWEEP_PROFILE | DOS_LOCAL_INPUTS_SWEEP_PROFILE | DOS_EXIT_TEXT_SWEEP_PROFILE | DOS_SERVICE_NOTES_SWEEP_PROFILE | DOS_LEAF_STATE_SWEEP_PROFILE | DOS_LEAF_SLICES_SWEEP_PROFILE | DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE | DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE | DOS_LEAF_AL_EXIT_SWEEP_PROFILE => {
+            crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+        }
         LEGACY_V44_SWEEP_PROFILE => AARCH64_PACKED_FP_IR_SCHEMA_VERSION,
         LEGACY_V43_SWEEP_PROFILE => AARCH64_ARITHMETIC_IR_SCHEMA_VERSION,
         LEGACY_V42_SWEEP_PROFILE => AARCH64_ROUNDING_IR_SCHEMA_VERSION,
@@ -5381,7 +5446,56 @@ fn profile(name: &str) -> ProfileKey {
             semantic_profiles::profile(semantic_profiles::X86_16_ENTER_GROUPED_PROFILE)
                 .expect("frozen DOS ENTER-grouped profile")
         }
+        DOS_CALL_STATE_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_INTERRUPT_INPUTS_PROFILE)
+                .expect("DOS call-state profile")
+        }
+        DOS_HELPER_INPUTS_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_HELPER_INPUTS_PROFILE)
+                .expect("frozen DOS helper-inputs profile")
+        }
+        DOS_NARROW_INPUTS_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_NARROW_INPUTS_PROFILE)
+                .expect("frozen DOS narrow-inputs profile")
+        }
+        DOS_LOCAL_INPUTS_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_LOCAL_INPUTS_PROFILE)
+                .expect("frozen DOS local-inputs profile")
+        }
+        DOS_EXIT_TEXT_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_EXIT_TEXT_PROFILE)
+                .expect("DOS exit-text profile")
+        }
+        DOS_SERVICE_NOTES_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_SERVICE_NOTES_PROFILE)
+                .expect("DOS service-notes profile")
+        }
+        DOS_LEAF_STATE_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_LEAF_STATE_PROFILE)
+                .expect("DOS leaf-state profile")
+        }
+        DOS_LEAF_SLICES_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_LEAF_SLICES_PROFILE)
+                .expect("DOS leaf-slices profile")
+        }
+        DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_LOAD_ADDRESS_INPUTS_PROFILE)
+                .expect("DOS load-address-inputs profile")
+        }
+        DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_MACHINE_EXIT_STATE_PROFILE)
+                .expect("DOS machine-exit-state profile")
+        }
+        DOS_LEAF_AL_EXIT_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_LEAF_AL_EXIT_PROFILE)
+                .expect("DOS leaf-AL-exit profile")
+        }
         DOS_MEMORY_EXCHANGE_SWEEP_PROFILE => semantic_profiles::x86_16_real_mode(),
+        // v1011 changes CFG/discovery, not instruction IR: frozen row 129.
+        DOS_SERVICES_SWEEP_PROFILE => {
+            semantic_profiles::profile(semantic_profiles::X86_16_MEMORY_EXCHANGE_PROFILE)
+                .expect("frozen DOS memory-exchange profile")
+        }
         DOS_IRET_JUMP_SWEEP_PROFILE => {
             semantic_profiles::profile(semantic_profiles::X86_16_IRET_JUMP_PROFILE)
                 .expect("frozen DOS IRET and indirect-jump profile")
@@ -6681,7 +6795,9 @@ fn snapshot_sweep_profile_for_id(
             Some(0x8664) => x86(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
             Some(0xaa64) => ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
             _ if snapshot_is_pe32_i386(&mut file) => x86(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
-            _ if snapshot_is_dos_mz(&mut file) => ordinary(DOS_MEMORY_EXCHANGE_SWEEP_PROFILE),
+            _ if snapshot_is_dos_mz(&mut file) => {
+                ordinary(DOS_LEAF_AL_EXIT_SWEEP_PROFILE)
+            }
             _ => ordinary(SWEEP_PROFILE),
         };
     }
@@ -6698,6 +6814,14 @@ fn snapshot_sweep_profile_for_id(
         }
         Some(0xaa64) => return ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
         _ => {}
+    }
+    // COM has no header. Reuse the loader's bounded, name-dependent
+    // detector, including the extension recorded beside input.bin. A name
+    // hint alone must not promote arbitrary data into executable code.
+    if crate::dos::com::has_extension(crate::store::analysis_file_name(path).as_deref())
+        && matches!(crate::artifact::kind(path), Ok(crate::artifact::ArtifactKind::DosCom))
+    {
+        return ordinary(DOS_LEAF_AL_EXIT_SWEEP_PROFILE);
     }
     if file.read_exact(&mut header[4..8]).is_err() {
         return ordinary(SWEEP_PROFILE);
@@ -7103,6 +7227,13 @@ fn prepare_sweep_plan<'a, T>(
                     },
                     arm32_thumb_calls: profile.discovery.as_deref()
                         == Some(ARM32_THUMB_CALLS_DISCOVERY),
+                    dos_services: matches!(profile.name.as_str(),
+                        DOS_SERVICES_SWEEP_PROFILE | DOS_CALL_STATE_SWEEP_PROFILE
+                            | DOS_HELPER_INPUTS_SWEEP_PROFILE | DOS_NARROW_INPUTS_SWEEP_PROFILE | DOS_LOCAL_INPUTS_SWEEP_PROFILE | DOS_EXIT_TEXT_SWEEP_PROFILE
+                            | DOS_SERVICE_NOTES_SWEEP_PROFILE | DOS_LEAF_STATE_SWEEP_PROFILE
+                            | DOS_LEAF_SLICES_SWEEP_PROFILE | DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE
+                            | DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE
+                            | DOS_LEAF_AL_EXIT_SWEEP_PROFILE),
                     arm32_literal_pools: matches!(
                         profile.name.as_str(),
                         RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
@@ -8821,7 +8952,9 @@ impl SweepRunner {
             Some(LEGACY_V15_SWEEP_PROFILE) => AnalysisProfile::ElfTables,
             Some(LEGACY_V14_SWEEP_PROFILE) => AnalysisProfile::X86Tables,
             // A 16-bit DOS plan decodes with the same profile a single
-            // `analyze_function` call uses.
+            // `analyze_function` call uses, except that a plan from v130 to
+            // v136 reads no DOS service number.
+            Some(DOS_SERVICES_SWEEP_PROFILE | DOS_CALL_STATE_SWEEP_PROFILE | DOS_HELPER_INPUTS_SWEEP_PROFILE | DOS_NARROW_INPUTS_SWEEP_PROFILE | DOS_LOCAL_INPUTS_SWEEP_PROFILE | DOS_EXIT_TEXT_SWEEP_PROFILE | DOS_SERVICE_NOTES_SWEEP_PROFILE | DOS_LEAF_STATE_SWEEP_PROFILE | DOS_LEAF_SLICES_SWEEP_PROFILE | DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE | DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE | DOS_LEAF_AL_EXIT_SWEEP_PROFILE) => AnalysisProfile::DosServices,
             Some(
                 DOS_SWEEP_PROFILE
                 | DOS_ROTATE_CARRY_SWEEP_PROFILE
@@ -11343,6 +11476,14 @@ fn decode_sweep_manifest(
                         | DOS_FAR_POINTER_SWEEP_PROFILE
                         | DOS_STRING_SEGMENT_SWEEP_PROFILE
                         | DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+                        | DOS_SERVICES_SWEEP_PROFILE
+                        | DOS_CALL_STATE_SWEEP_PROFILE
+                        | DOS_HELPER_INPUTS_SWEEP_PROFILE | DOS_NARROW_INPUTS_SWEEP_PROFILE | DOS_LOCAL_INPUTS_SWEEP_PROFILE | DOS_EXIT_TEXT_SWEEP_PROFILE
+                        | DOS_SERVICE_NOTES_SWEEP_PROFILE | DOS_LEAF_STATE_SWEEP_PROFILE
+                        | DOS_LEAF_SLICES_SWEEP_PROFILE
+                        | DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE
+                        | DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE
+                        | DOS_LEAF_AL_EXIT_SWEEP_PROFILE
                         | DOS_ENTER_GROUPED_SWEEP_PROFILE
                         | DOS_ENTER_FRAMES_OVERLAP_SWEEP_PROFILE
                         | DOS_IRET_JUMP_SWEEP_PROFILE
@@ -25546,32 +25687,203 @@ user-definitions
     }
 
     #[test]
+    fn a_com_snapshot_plans_live_real_mode_semantics_instead_of_generic_ir() {
+        let bytes = [0xba, 0xd2, 0x05, 0xb4, 0x09, 0xcd, 0x21, 0xc3,
+            0xb4, 0x09, 0xcd, 0x21, b'H', b'i', b'$'];
+        let fixture = Fixture::build_with_bytes(&bytes);
+        let snapshot = crate::store::open_snapshot(&fixture.root, &fixture.binary_id).unwrap();
+        // Headerless bytes alone must not select DOS: retain the import's
+        // existing name-dependent format rule rather than guessing from code.
+        assert_ne!(snapshot_sweep_profile(&fixture.root, &snapshot).unwrap().0,
+            super::DOS_SERVICES_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&fixture.root, &snapshot).unwrap().0,
+            super::DOS_CALL_STATE_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&fixture.root, &snapshot).unwrap().0,
+            super::DOS_EXIT_TEXT_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&fixture.root, &snapshot).unwrap().0,
+            super::DOS_LEAF_STATE_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&fixture.root, &snapshot).unwrap().0,
+            super::DOS_LEAF_SLICES_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&fixture.root, &snapshot).unwrap().0,
+            super::DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE);
+        // A sidecar alone must not make arbitrary data a COM program.
+        let data = Fixture::build_with_bytes(&[0x90; 16]);
+        let data_snapshot = crate::store::open_snapshot(&data.root, &data.binary_id).unwrap();
+        std::fs::write(data_snapshot.parent().unwrap().join("input.ext"), b"com").unwrap();
+        assert_ne!(snapshot_sweep_profile(&data.root, &data_snapshot).unwrap().0,
+            super::DOS_CALL_STATE_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&data.root, &data_snapshot).unwrap().0,
+            super::DOS_EXIT_TEXT_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&data.root, &data_snapshot).unwrap().0,
+            super::DOS_LEAF_STATE_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&data.root, &data_snapshot).unwrap().0,
+            super::DOS_LEAF_SLICES_SWEEP_PROFILE);
+        assert_ne!(snapshot_sweep_profile(&data.root, &data_snapshot).unwrap().0,
+            super::DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE);
+        std::fs::write(snapshot.parent().unwrap().join("input.ext"), b"com").unwrap();
+        let (name, _, _) = snapshot_sweep_profile(&fixture.root, &snapshot).unwrap();
+        let key = super::profile(name);
+        assert_eq!(key.ir_schema_version, crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION);
+        assert_eq!(key.semantic_profile,
+            crate::decompile::profile::X86_16_LEAF_AL_EXIT_PROFILE);
+        assert!(super::is_sealed_profile(name));
+        // v1019 stays a plan a reader accepts, on row 137's bit-range
+        // certificate.
+        let frozen_slices = super::profile(super::DOS_LEAF_SLICES_SWEEP_PROFILE);
+        assert_eq!(frozen_slices.semantic_profile,
+            crate::decompile::profile::X86_16_LEAF_SLICES_PROFILE);
+        assert!(super::is_sealed_profile(super::DOS_LEAF_SLICES_SWEEP_PROFILE));
+        // v1018 stays a plan a reader accepts, on row 136's whole-register
+        // certificate.
+        let frozen_leaf = super::profile(super::DOS_LEAF_STATE_SWEEP_PROFILE);
+        assert_eq!(frozen_leaf.semantic_profile,
+            crate::decompile::profile::X86_16_LEAF_STATE_PROFILE);
+        assert!(super::is_sealed_profile(super::DOS_LEAF_STATE_SWEEP_PROFILE));
+        let image = crate::image::Image::open(&snapshot).unwrap();
+        let graph = crate::analysis::analyze_function(&image, 0x100,
+            crate::analysis::Limits { max_instructions: 32, max_blocks: 8 }).unwrap();
+        let row = super::semantic_profile_of(Some(&key));
+        let output = crate::decompile::pipeline::run(&graph,
+            &crate::decompile::pipeline::Context::for_profile(row));
+        let text = output.decompilation.lines.iter().map(|line| line.text.as_str())
+            .collect::<Vec<_>>().join("\n");
+        assert!(!text.contains("unsupported instruction architecture"), "{text}");
+        assert!(text.contains("0x5d2") && text.contains("__insert8_into16_at8(ax, 9)"), "{text}");
+        // The live identity names the service the arguments prove; the
+        // frozen v1016 identity keeps the same lift and call text without it.
+        assert!(text.contains("DOS convention AH=09h"), "{text}");
+        // Row 140 models the interrupt as the same unknown-handler call
+        // boundary as the other real-mode transfers, so the redundant
+        // opaque note is not printed there.
+        assert!(!text.contains("interrupt handler effects are not modeled"), "{text}");
+        let frozen = super::profile(super::DOS_EXIT_TEXT_SWEEP_PROFILE);
+        assert_eq!(frozen.ir_schema_version, crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION);
+        assert_eq!(frozen.semantic_profile,
+            crate::decompile::profile::X86_16_EXIT_TEXT_PROFILE);
+        let old = crate::decompile::pipeline::run(&graph,
+            &crate::decompile::pipeline::Context::for_profile(
+                super::semantic_profile_of(Some(&frozen))));
+        let old_text = old.decompilation.lines.iter().map(|line| line.text.as_str())
+            .collect::<Vec<_>>().join("\n");
+        assert!(!old_text.contains("DOS convention"), "{old_text}");
+        assert!(old_text.contains("0x5d2") && old_text.contains("0x900"), "{old_text}");
+    }
+
+    #[test]
     fn a_dos_mz_snapshot_plans_the_dos_sweep_profile() {
         // A DOS executable: MZ with `e_lfanew` zero, so no newer header.
+        // Both DOS formats select the live v1022 leaf-AL-exit identity; v1021
+        // stays readable on row139, v1020 on row138 and v1019 on row137.
         let path = write_sweep_input("dos-mz", &mz_image(0, b""));
         assert_eq!(
             snapshot_sweep_profile(path.parent().unwrap(), &path).unwrap().0,
-            super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+            super::DOS_LEAF_AL_EXIT_SWEEP_PROFILE
         );
+        assert_eq!(super::profile(super::DOS_LEAF_STATE_SWEEP_PROFILE).semantic_profile,
+            crate::decompile::profile::X86_16_LEAF_STATE_PROFILE);
+        assert!(super::DOS_SERVICE_NOTES_SWEEP_PROFILE.ends_with("+image-sweep-v1017"));
+        // v1016 stays a plan a reader accepts, so an old sweep replays row
+        // 134's text without service notes.
+        let exit_text = super::profile(super::DOS_EXIT_TEXT_SWEEP_PROFILE);
+        assert_eq!(exit_text.ir_schema_version, crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION);
+        assert_eq!(
+            exit_text.semantic_profile,
+            crate::decompile::profile::X86_16_EXIT_TEXT_PROFILE
+        );
+        assert!(super::is_sealed_profile(super::DOS_EXIT_TEXT_SWEEP_PROFILE));
+        let previous = super::profile(super::DOS_LOCAL_INPUTS_SWEEP_PROFILE);
+        assert_eq!(previous.semantic_profile, crate::decompile::profile::X86_16_LOCAL_INPUTS_PROFILE);
+        assert!(super::is_sealed_profile(super::DOS_LOCAL_INPUTS_SWEEP_PROFILE));
+        let old = super::profile(super::DOS_NARROW_INPUTS_SWEEP_PROFILE);
+        assert_eq!(old.semantic_profile, crate::decompile::profile::X86_16_NARROW_INPUTS_PROFILE);
+        assert!(super::is_sealed_profile(super::DOS_NARROW_INPUTS_SWEEP_PROFILE));
+        let frozen = super::profile(super::DOS_HELPER_INPUTS_SWEEP_PROFILE);
+        assert_eq!(frozen.semantic_profile, crate::decompile::profile::X86_16_HELPER_INPUTS_PROFILE);
+        assert!(super::is_sealed_profile(super::DOS_HELPER_INPUTS_SWEEP_PROFILE));
         // `e_lfanew` past the end is still a DOS program.
         let path = write_sweep_input("dos-mz-far", &mz_image(0x4000, b""));
         assert_eq!(
             snapshot_sweep_profile(path.parent().unwrap(), &path).unwrap().0,
-            super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+            super::DOS_LEAF_AL_EXIT_SWEEP_PROFILE
         );
         // A DOS stub in front of a newer container is not a DOS program.
         for signature in [b"PE\0\0".as_slice(), b"NE", b"LE", b"LX"] {
             let path = write_sweep_input("container", &mz_image(0x40, signature));
             assert_ne!(
                 snapshot_sweep_profile(path.parent().unwrap(), &path).unwrap().0,
-                super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE,
+                super::DOS_LEAF_AL_EXIT_SWEEP_PROFILE,
                 "{signature:?} must keep its own profile"
             );
         }
+        // The v1012 identity stays a plan a reader accepts, so a sweep of it
+        // replays row 130's call text.
+        assert!(super::is_sealed_profile(
+            super::DOS_CALL_STATE_SWEEP_PROFILE
+        ));
+        // The v136 identity stays a plan a reader accepts, so a sweep of it
+        // replays under the CFG and discovery it was built with.
+        assert!(super::is_sealed_profile(
+            super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE
+        ));
     }
 
     #[test]
     fn the_dos_sweep_key_uses_the_newest_real_mode_row_and_schema() {
+        // v1011 reads the DOS service number: new CFG/discovery,
+        // the same profile 129 / schema 105 for instruction lifting.
+        let services = super::profile(super::DOS_SERVICES_SWEEP_PROFILE);
+        assert!(super::DOS_SERVICES_SWEEP_PROFILE.ends_with("+image-sweep-v1011"));
+        assert_eq!(
+            services.semantic_profile,
+            crate::decompile::profile::X86_16_MEMORY_EXCHANGE_PROFILE
+        );
+        assert_eq!(
+            services.ir_schema_version,
+            crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION
+        );
+        assert!(super::is_sealed_profile(
+            super::DOS_SERVICES_SWEEP_PROFILE
+        ));
+        // v1017 appends locally proven service notes: the row changes, the
+        // lift and schema 105 do not, and v1016 keeps row 134.
+        let live = super::profile(super::DOS_LEAF_AL_EXIT_SWEEP_PROFILE);
+        assert_eq!(live.semantic_profile,
+            crate::decompile::profile::X86_16_LEAF_AL_EXIT_PROFILE);
+        assert_eq!(live.ir_schema_version, services.ir_schema_version);
+        assert!(super::DOS_LEAF_AL_EXIT_SWEEP_PROFILE.ends_with("+image-sweep-v1022"));
+        assert!(super::is_sealed_profile(super::DOS_LEAF_AL_EXIT_SWEEP_PROFILE));
+        // v1021 stays a plan a reader accepts on row 139's full-word exit
+        // state, so a frozen sweep still replays its text.
+        let previous_exit = super::profile(super::DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE);
+        assert_eq!(previous_exit.semantic_profile,
+            crate::decompile::profile::X86_16_MACHINE_EXIT_STATE_PROFILE);
+        assert_eq!(previous_exit.ir_schema_version, services.ir_schema_version);
+        assert!(super::DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE.ends_with("+image-sweep-v1021"));
+        assert!(super::is_sealed_profile(super::DOS_MACHINE_EXIT_STATE_SWEEP_PROFILE));
+        assert_eq!(super::profile(super::DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE).semantic_profile,
+            crate::decompile::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE);
+        assert!(super::DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE.ends_with("+image-sweep-v1020"));
+        assert!(super::is_sealed_profile(super::DOS_LOAD_ADDRESS_INPUTS_SWEEP_PROFILE));
+        let slices = super::profile(super::DOS_LEAF_SLICES_SWEEP_PROFILE);
+        assert_eq!(slices.semantic_profile, crate::decompile::profile::X86_16_LEAF_SLICES_PROFILE);
+        assert_eq!(slices.ir_schema_version, services.ir_schema_version);
+        assert!(super::DOS_LEAF_SLICES_SWEEP_PROFILE.ends_with("+image-sweep-v1019"));
+        assert!(super::is_sealed_profile(super::DOS_LEAF_SLICES_SWEEP_PROFILE));
+        let leaf = super::profile(super::DOS_LEAF_STATE_SWEEP_PROFILE);
+        assert_eq!(leaf.semantic_profile, crate::decompile::profile::X86_16_LEAF_STATE_PROFILE);
+        assert_eq!(leaf.ir_schema_version, services.ir_schema_version);
+        assert!(super::DOS_LEAF_STATE_SWEEP_PROFILE.ends_with("+image-sweep-v1018"));
+        assert!(super::is_sealed_profile(super::DOS_LEAF_STATE_SWEEP_PROFILE));
+        let notes = super::profile(super::DOS_SERVICE_NOTES_SWEEP_PROFILE);
+        assert!(super::DOS_SERVICE_NOTES_SWEEP_PROFILE.ends_with("+image-sweep-v1017"));
+        assert_eq!(
+            notes.semantic_profile,
+            crate::decompile::profile::X86_16_SERVICE_NOTES_PROFILE
+        );
+        assert_eq!(notes.ir_schema_version, services.ir_schema_version);
+        assert!(super::is_sealed_profile(
+            super::DOS_SERVICE_NOTES_SWEEP_PROFILE
+        ));
         let key = super::profile(super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE);
         assert_eq!(key.name, super::DOS_MEMORY_EXCHANGE_SWEEP_PROFILE);
         assert_eq!(

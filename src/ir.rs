@@ -43,6 +43,7 @@ pub(crate) use mz_ir::{
 mod x86_16_ir;
 #[path = "x86_16_ne_ir.rs"]
 mod x86_16_ne_ir;
+pub(crate) use x86_16_ir::interrupt_vector;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
 #[path = "x86_byte_order.rs"]

@@ -29,6 +29,8 @@ use std::mem::Discriminant;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
+
 use crate::analysis::Limits;
 use crate::image::{Image, OwnedSnapshot};
 use crate::ir::{BinaryOp, CallConvention, Effect, X86SystemOp};
@@ -37,8 +39,8 @@ use crate::ssa::Variable;
 use super::a64_first_look;
 use super::calls::{CalleeSource, UsedReads, argument_registers};
 use super::hir::{
-    ArgLoc, CondCode, Function, IntrinsicDef, IssueKind, Op, Target, Terminator, Value, ValueId,
-    VarId,
+    ArgLoc, Class, CondCode, Function, IntrinsicDef, IssueKind, Op, Target, Terminator, Value,
+    ValueId, VarId,
 };
 use super::id_hash::{keep, make_room};
 use super::library_types::{BodyReturn, BodySignature};
@@ -53,6 +55,588 @@ use super::shown_arguments::{self, Shown};
 use super::ssa_build::{self, BuildOptions};
 use super::tailcall;
 use super::void_callees::{self, Left, LeftBody, OwnLeft, Place};
+
+/// One register or segment base a real-mode callee's own body reads before
+/// writing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealModeInput {
+    /// A register root such as `edx`, or a segment name such as `ds`.
+    pub name: String,
+    /// The name is a segment base, not a general register.
+    pub segment: bool,
+    pub low_bit: u8,
+    pub bits: u8,
+}
+
+/// The entry state a real-mode callee reads, as its own HIR shows it.
+///
+/// This is a lower bound over explicit modeled reads. Unsupported partial
+/// lifts refuse an answer; accepted INT/near-call boundaries remain unknown
+/// and do not imply that registers omitted here are never read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealModeInputs {
+    pub inputs: Vec<RealModeInput>,
+    /// Whole state proved untouched by a complete near leaf, not an ABI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved: Vec<RealModeInput>,
+}
+
+/// The explicit entry-state reads of a fully traversed function, when the
+/// profile keeps those reads as call inputs.
+///
+/// The body is analysed with the DOS analyzer and lifted to `profile`'s
+/// schema, then built with the `INT imm8` input contract so an interrupt's
+/// explicit argument reads are in the HIR. Only a complete graph and
+/// supported lifts answer; INT effects and (from row133) direct near
+/// callee effects may remain unknown. Only explicit reads count: a return's
+/// observed registers and unmodeled effects do not establish input reads.
+pub fn real_mode_inputs(
+    image: &Image,
+    entry: u64,
+    profile: &super::profile::SemanticProfile,
+) -> Option<RealModeInputs> {
+    if !profile.has_real_mode_inputs() {
+        return None;
+    }
+    let graph = crate::analysis::analyze_function(image, entry, LIMITS).ok()?;
+    if graph.status != crate::analysis::AnalysisStatus::Complete {
+        return None;
+    }
+    let ir = crate::ir::lift_function_for_schema(&graph, profile.ir_schema);
+    let base = super::profile::base_profile_id(profile.id);
+    let local_calls = matches!(base,
+        super::profile::X86_16_LOCAL_INPUTS_PROFILE | super::profile::X86_16_EXIT_TEXT_PROFILE | super::profile::X86_16_SERVICE_NOTES_PROFILE | super::profile::X86_16_LEAF_STATE_PROFILE | super::profile::X86_16_LEAF_SLICES_PROFILE | super::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE | super::profile::X86_16_MACHINE_EXIT_STATE_PROFILE | super::profile::X86_16_LEAF_AL_EXIT_PROFILE);
+    // Interrupts deliberately remain Partial: only their explicit input
+    // reads are evidence, never the unmodeled handler effects. Row133 also
+    // admits the modeled direct-near boundary; other partial lifts refuse.
+    if ir.blocks.iter().flat_map(|block| &block.instructions).any(|instruction| {
+        instruction.status != crate::ir::LiftStatus::Exact
+            && !(instruction.status == crate::ir::LiftStatus::Partial
+                && crate::ir::interrupt_vector(instruction).is_some())
+            && !(local_calls && local_read_near_call(instruction))
+    })
+    {
+        return None;
+    }
+    let options = BuildOptions {
+        interrupt_inputs: true,
+        real_mode_16bit_registers: base == super::profile::X86_16_LEAF_AL_EXIT_PROFILE,
+        real_mode_segment_copy: base == super::profile::X86_16_LEAF_AL_EXIT_PROFILE,
+        ..BuildOptions::default()
+    };
+    let build = ssa_build::build(&ir, &options).ok()?;
+    let mut answer = entry_reads(&build.function,
+        matches!(base,
+            super::profile::X86_16_NARROW_INPUTS_PROFILE | super::profile::X86_16_LOCAL_INPUTS_PROFILE
+                | super::profile::X86_16_EXIT_TEXT_PROFILE | super::profile::X86_16_SERVICE_NOTES_PROFILE | super::profile::X86_16_LEAF_STATE_PROFILE | super::profile::X86_16_LEAF_SLICES_PROFILE | super::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE | super::profile::X86_16_MACHINE_EXIT_STATE_PROFILE | super::profile::X86_16_LEAF_AL_EXIT_PROFILE),
+        matches!(base,
+            super::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE
+                | super::profile::X86_16_MACHINE_EXIT_STATE_PROFILE
+                | super::profile::X86_16_LEAF_AL_EXIT_PROFILE));
+    if base == super::profile::X86_16_LEAF_STATE_PROFILE {
+        answer.preserved = untouched_near_leaf(&ir).unwrap_or_default();
+    } else if base == super::profile::X86_16_LEAF_AL_EXIT_PROFILE {
+        answer.preserved = near_leaf_slices(&ir).unwrap_or_default();
+    } else if matches!(base,
+        super::profile::X86_16_LEAF_SLICES_PROFILE | super::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE
+            | super::profile::X86_16_MACHINE_EXIT_STATE_PROFILE)
+    {
+        answer.preserved = untouched_near_leaf_slices(&ir).unwrap_or_default();
+    }
+    Some(answer)
+}
+
+/// A modeled direct near CALL with an explicitly unknown callee boundary.
+/// This permits observing the surrounding body's own reads, not the callee's
+/// inputs, return values, preservation, or universal return.
+pub(crate) fn local_read_near_call(instruction: &crate::ir::InstructionIr) -> bool {
+    instruction.status == crate::ir::LiftStatus::Partial
+        && instruction.bytes.as_str().starts_with("e8")
+        && instruction.effects.iter().any(|effect| matches!(effect,
+            Effect::Call { target: crate::ir::ControlTarget::Direct { .. } }))
+        && instruction.effects.iter().any(|effect| matches!(effect,
+            Effect::Opaque { reason } if reason == "real-mode callee effects are not modeled"))
+        && instruction.effects.iter().all(|effect| matches!(effect,
+            Effect::Write { .. } | Effect::Call { target: crate::ir::ControlTarget::Direct { .. } }
+        ) || matches!(effect, Effect::Opaque { reason }
+            if reason == "real-mode callee effects are not modeled"))
+}
+
+/// A modeled direct real-mode CALL with an explicitly unknown callee
+/// boundary: near (`e8`) as [`local_read_near_call`], or far (`9a`), whose
+/// failure frame is Ghidra `x86-16.cspec`'s `__cdecl16far`/`__stdcall16far`
+/// (stackshift 4, same unaffected list as the near prototypes). Under the
+/// same default prototypes an indirect near or far CALL (`ff` forms) is the
+/// same call boundary with an unknown target, and `INT imm8`, which Ghidra
+/// lifts as `call [intloc]` (`ia.sinc:3703`), is the same call through the
+/// interrupt vector with an unknown handler.
+pub(crate) fn modeled_real_call(instruction: &crate::ir::InstructionIr) -> bool {
+    local_read_near_call(instruction)
+        || (instruction.status == crate::ir::LiftStatus::Partial
+            && instruction.effects.iter().any(|effect| matches!(effect,
+                Effect::Call { .. }))
+            && instruction.effects.iter().any(|effect| matches!(effect,
+                Effect::Opaque { reason } if real_mode_transfer_marker(reason)))
+            && instruction.effects.iter().all(|effect| matches!(effect,
+                Effect::Write { .. } | Effect::Call { .. }
+            ) || matches!(effect, Effect::Opaque { reason }
+                if real_mode_transfer_marker(reason))))
+}
+
+/// The lifter's explicit unknown-handler markers for a real-mode CALL or
+/// `INT imm8` boundary.
+fn real_mode_transfer_marker(reason: &str) -> bool {
+    reason == "real-mode callee effects are not modeled"
+        || reason == "interrupt handler effects are not modeled"
+}
+
+/// A bit range `[lo, hi)` of one value or variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    lo: u8,
+    hi: u8,
+}
+
+impl Span {
+    fn full(bits: u16) -> Self {
+        Self {
+            lo: 0,
+            hi: bits.min(255) as u8,
+        }
+    }
+
+    fn shifted(self, by: u8, width: u16) -> Self {
+        let hi = u16::from(self.hi) + u16::from(by);
+        Self {
+            lo: by.saturating_add(self.lo),
+            hi: hi.min(width).min(255) as u8,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+
+    fn covered_by(self, lo: u8, bits: u8) -> bool {
+        self.lo >= lo && self.hi <= lo.saturating_add(bits)
+    }
+}
+
+/// The entry state `function` reads: a backward walk from its side-effecting
+/// operations and branch conditions to the `LiveIn` values they consume.
+/// Row 138 also seeds a modeled load's address operand, an explicit machine
+/// read even when the value loaded through it does not survive.
+fn entry_reads(function: &Function, narrow_joins: bool, load_address_reads: bool) -> RealModeInputs {
+    let mut observed: Vec<Option<Span>> = vec![None; function.values.len()];
+    let mut vars: Vec<Option<Span>> = vec![None; function.vars.len()];
+    let mut work: Vec<(ValueId, Span)> = Vec::new();
+    let observe = |id: ValueId,
+                   span: Span,
+                   observed: &mut Vec<Option<Span>>,
+                   work: &mut Vec<(ValueId, Span)>| {
+        let Some(slot) = observed.get_mut(id as usize) else {
+            return;
+        };
+        let merged = match *slot {
+            Some(old) if old.lo <= span.lo && old.hi >= span.hi => return,
+            Some(old) => old.union(span),
+            None => span,
+        };
+        *slot = Some(merged);
+        work.push((id, merged));
+    };
+    // A call, store or other side effect is an observation of its operands;
+    // a branch condition is one too. A return's observed state is not: it
+    // names registers the callee may never have read.
+    for block in &function.blocks {
+        for &id in &block.body {
+            let Some(value) = function.values.get(id as usize) else {
+                continue;
+            };
+            match &value.op {
+                Op::Call(site) => {
+                    if let Target::Indirect { value } = site.target {
+                        observe(value, Span::full(function.value(value).bits), &mut observed, &mut work);
+                    }
+                    for arg in &site.args {
+                        observe(arg.value, Span::full(function.value(arg.value).bits), &mut observed, &mut work);
+                    }
+                }
+                // Row 138: forming a modeled load's address reads the operands
+                // that produce it, whether or not the loaded value is used.
+                Op::Load { addr, .. } if load_address_reads => {
+                    observe(*addr, Span::full(function.value(*addr).bits), &mut observed, &mut work);
+                }
+                Op::Store { mem_in, addr, v } => {
+                    observe(*mem_in, Span::full(function.value(*mem_in).bits), &mut observed, &mut work);
+                    observe(*addr, Span::full(function.value(*addr).bits), &mut observed, &mut work);
+                    observe(*v, Span::full(function.value(*v).bits), &mut observed, &mut work);
+                }
+                Op::Intrinsic { args, .. } => {
+                    for &arg in args.iter() {
+                        observe(arg, Span::full(function.value(arg).bits), &mut observed, &mut work);
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &block.term {
+            Terminator::Branch { cond, .. } => {
+                observe(*cond, Span::full(function.value(*cond).bits), &mut observed, &mut work);
+            }
+            Terminator::Switch { sel, .. } => {
+                observe(*sel, Span::full(function.value(*sel).bits), &mut observed, &mut work);
+            }
+            Terminator::IndirectJump { target, .. } => {
+                observe(*target, Span::full(function.value(*target).bits), &mut observed, &mut work);
+            }
+            Terminator::TailCall { site, .. } => {
+                if let Target::Indirect { value } = site.target {
+                    observe(value, Span::full(function.value(value).bits), &mut observed, &mut work);
+                }
+                for arg in &site.args {
+                    observe(arg.value, Span::full(function.value(arg.value).bits), &mut observed, &mut work);
+                }
+            }
+            Terminator::Jump(_)
+            | Terminator::Return { .. }
+            | Terminator::Unrecovered { .. }
+            | Terminator::NoReturn => {}
+        }
+    }
+    while let Some((id, span)) = work.pop() {
+        let Some(value) = function.values.get(id as usize) else {
+            continue;
+        };
+        match &value.op {
+            Op::LiveIn(var) => {
+                let width = function.vars.get(usize::from(*var)).map_or(value.bits, |var| var.bits);
+                let span = Span {
+                    lo: span.lo.min(width.min(255) as u8),
+                    hi: span.hi.min(width.min(255) as u8),
+                };
+                if span.hi <= span.lo {
+                    continue;
+                }
+                if let Some(slot) = vars.get_mut(usize::from(*var)) {
+                    *slot = Some(match *slot {
+                        Some(old) => old.union(span),
+                        None => span,
+                    });
+                }
+            }
+            // A join reads the input that reached it on the path taken.
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter() {
+                    // A phi selects a value; it does not read unconsumed
+                    // bits of that value. Retain row131's historical answer.
+                    let read = if narrow_joins { span } else { Span::full(function.value(input).bits) };
+                    observe(input, read, &mut observed, &mut work);
+                }
+            }
+            // The old value of a partial write is read only where the
+            // observed bits lie outside the part that was written.
+            Op::Insert { lo, into, v } => {
+                let written = function.value(*v).bits.min(255) as u8;
+                let end = lo.saturating_add(written);
+                let start = span.lo.max(*lo);
+                let stop = span.hi.min(end);
+                if start < stop {
+                    observe(*v, Span { lo: start - lo, hi: stop - lo }, &mut observed, &mut work);
+                }
+                if span.lo < *lo {
+                    observe(*into, Span { lo: span.lo, hi: span.hi.min(*lo) }, &mut observed, &mut work);
+                }
+                if span.hi > end {
+                    observe(*into, Span { lo: span.lo.max(end), hi: span.hi }, &mut observed, &mut work);
+                }
+            }
+            Op::Extract { lo, v } => {
+                observe(
+                    *v,
+                    span.shifted(*lo, function.value(*v).bits),
+                    &mut observed,
+                    &mut work,
+                );
+            }
+            // `xor r, r` and `sub r, r` zero a register whatever it held.
+            Op::Bin(BinaryOp::Xor | BinaryOp::Subtract, a, b) if a == b => {}
+            op => {
+                op.for_each_operand(|operand| {
+                    observe(
+                        operand,
+                        Span::full(function.value(operand).bits),
+                        &mut observed,
+                        &mut work,
+                    );
+                });
+            }
+        }
+    }
+    let mut inputs = Vec::new();
+    for (index, span) in vars.iter().enumerate() {
+        let Some(span) = span else {
+            continue;
+        };
+        let Some(var) = function.vars.get(index) else {
+            continue;
+        };
+        let bits = var.bits.min(255) as u8;
+        match &var.variable {
+            // The stack pointer and stack segment are the call frame, not a
+            // value handed over: every push and return reads them, and row
+            // 130's contract likewise leaves the stack unnamed, so naming
+            // them as arguments would misstate the observation.
+            Variable::Register { root } if root == "esp" => {}
+            // CS identifies the current code/interrupt frame, not a helper
+            // data input. These observations intentionally exclude it too.
+            Variable::SegmentBase { segment } if segment == "ss" || segment == "cs" => {}
+            Variable::Register { root } if var.class == Class::Int => {
+                inputs.push(RealModeInput {
+                    name: root.clone(),
+                    segment: false,
+                    low_bit: span.lo.min(bits),
+                    bits: span.hi.saturating_sub(span.lo).min(bits),
+                });
+            }
+            Variable::SegmentBase { segment } => inputs.push(RealModeInput {
+                name: segment.clone(),
+                segment: true,
+                low_bit: 0,
+                bits,
+            }),
+            _ => {}
+        }
+    }
+    inputs.sort_by(|a, b| (&a.name, a.low_bit, a.bits).cmp(&(&b.name, b.low_bit, b.bits)));
+    RealModeInputs { inputs, ..RealModeInputs::default() }
+}
+
+/// Refuse every unmodeled lift, call, interrupt, far return and memory write.
+/// Partial writes exclude the entire root. Stack/CS/FLAGS/DF/memory are not
+/// certified. The caller must also require a complete function traversal.
+fn untouched_near_leaf(ir: &crate::ir::FunctionIr) -> Option<Vec<RealModeInput>> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register};
+    let writes = |a| matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite);
+    let candidates = [(Register::RAX,"eax"), (Register::RBX,"ebx"), (Register::RCX,"ecx"),
+        (Register::RDX,"edx"), (Register::RSI,"esi"), (Register::RDI,"edi"), (Register::RBP,"ebp"),
+        (Register::DS,"ds"), (Register::ES,"es"), (Register::FS,"fs"), (Register::GS,"gs")];
+    if ir.status != crate::analysis::AnalysisStatus::Complete { return None; }
+    let starts: std::collections::BTreeSet<u64> = ir.blocks.iter()
+        .flat_map(|b| b.instructions.iter().map(|i| i.address)).collect();
+    let mut changed = std::collections::BTreeSet::new();
+    let mut factory = InstructionInfoFactory::new();
+    let mut returns = 0;
+    for original in ir.blocks.iter().flat_map(|b| &b.instructions) {
+        if original.status != crate::ir::LiftStatus::Exact { return None; }
+        let bytes = crate::ir::decode_hex(original.bytes.as_str())?;
+        let insn = Decoder::with_ip(16, &bytes, original.address, DecoderOptions::NONE).decode();
+        if insn.is_invalid() || insn.len() != bytes.len() { return None; }
+        match insn.flow_control() {
+            FlowControl::Next if starts.contains(&insn.next_ip()) => {},
+            FlowControl::ConditionalBranch if starts.contains(&insn.near_branch_target())
+                && starts.contains(&insn.next_ip()) => {},
+            FlowControl::UnconditionalBranch if !insn.is_jmp_far()
+                && starts.contains(&insn.near_branch_target()) => {},
+            FlowControl::Return if insn.mnemonic() == Mnemonic::Ret && insn.op_count() == 0 => { returns += 1; },
+            _ => return None,
+        }
+        let info = factory.info(&insn);
+        if info.used_memory().iter().any(|m| writes(m.access())) { return None; }
+        for used in info.used_registers().iter().filter(|r| writes(r.access())) {
+            let root = used.register().full_register();
+            if root == Register::RSP && insn.mnemonic() == Mnemonic::Ret { continue; }
+            if root == Register::RSP || root == Register::SS || root == Register::CS { return None; }
+            changed.insert(root);
+        }
+    }
+    if returns == 0 { return None; }
+    Some(candidates.into_iter().filter(|(reg,_)| !changed.contains(reg))
+        .map(|(_,name)| RealModeInput { name: name.into(), segment: name.len() == 2, low_bit: 0, bits: 32 }).collect())
+}
+
+/// The bit range of one general-register operand in the 32-bit real-mode model.
+/// Any form not listed (`RAX`, `R8`) covers the whole root, so an unmodeled
+/// spelling never leaves a range falsely proved.
+fn written_range(register: iced_x86::Register) -> (u8, u8) {
+    use iced_x86::Register::*;
+    match register {
+        AL | CL | DL | BL | SPL | BPL | SIL | DIL => (0, 8),
+        AH | CH | DH | BH => (8, 8),
+        AX | CX | DX | BX | SP | BP | SI | DI => (0, 16),
+        EAX | ECX | EDX | EBX | ESP | EBP | ESI | EDI => (0, 32),
+        _ => (0, 32),
+    }
+}
+
+/// The ranges of `[0, width)` that no written range covers.
+fn untouched_ranges(written: &[(u8, u8)], width: u8) -> Vec<(u8, u8)> {
+    let mut sorted = written.to_vec();
+    sorted.sort_unstable();
+    let mut ranges = Vec::new();
+    let mut at = 0u8;
+    for (lo, bits) in sorted {
+        let end = lo.saturating_add(bits).min(width);
+        if lo > at {
+            ranges.push((at, lo - at));
+        }
+        at = at.max(end);
+        if at >= width {
+            break;
+        }
+    }
+    if at < width {
+        ranges.push((at, width - at));
+    }
+    ranges
+}
+
+/// Refuse what `untouched_near_leaf` refuses, but prove each bit range of a
+/// general register that no instruction writes instead of excluding the whole
+/// root: a leaf that writes only `AL` leaves bits 8..32 of `EAX` from before
+/// the call. A write whose range cannot be read from the decoded instruction
+/// covers the whole root. Segments stay whole; FLAGS, DF, memory and the
+/// stack are not certified. The caller must require a complete traversal.
+fn untouched_near_leaf_slices(ir: &crate::ir::FunctionIr) -> Option<Vec<RealModeInput>> {
+    near_leaf_slices_with(ir, false)
+}
+
+/// Row 140 expands the near-leaf certificate: memory writes and stack
+/// pointer adjustments are allowed, while each general register bit range,
+/// DS/ES/FS/GS and DF that no decoded instruction or exact lift writes stays
+/// proved untouched. Calls, interrupts, partial lifts and far/indirect
+/// control still refuse the whole certificate.
+fn near_leaf_slices(ir: &crate::ir::FunctionIr) -> Option<Vec<RealModeInput>> {
+    near_leaf_slices_with(ir, true)
+}
+
+fn near_leaf_slices_with(ir: &crate::ir::FunctionIr, allow_memory: bool) -> Option<Vec<RealModeInput>> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register};
+    let writes = |a| matches!(a, OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite);
+    let candidates = [("eax", Register::RAX), ("ebx", Register::RBX), ("ecx", Register::RCX),
+        ("edx", Register::RDX), ("esi", Register::RSI), ("edi", Register::RDI), ("ebp", Register::RBP)];
+    let width = if allow_memory { 16 } else { 32 };
+    if ir.status != crate::analysis::AnalysisStatus::Complete { return None; }
+    let starts: std::collections::BTreeSet<u64> = ir.blocks.iter()
+        .flat_map(|b| b.instructions.iter().map(|i| i.address)).collect();
+    // A 16-bit decoder reports IP and branch targets modulo 64K, while
+    // synthetic DOS instruction addresses are linear offsets above 0xffff.
+    // Row 140 maps a decoded 16-bit target back into the 64K window around
+    // the instruction; older rows keep their original exact-address check.
+    let known = |target: u64, from: u64| -> bool {
+        if !allow_memory {
+            return starts.contains(&target);
+        }
+        let base = from & !0xffff;
+        [base.wrapping_sub(0x10000), base, base.wrapping_add(0x10000)]
+            .into_iter()
+            .any(|window| window.checked_add(target).is_some_and(|a| starts.contains(&a)))
+    };
+    let mut written: std::collections::BTreeMap<&'static str, Vec<(u8, u8)>> =
+        candidates.iter().map(|(name, _)| (*name, Vec::new())).collect();
+    let mut segments = std::collections::BTreeSet::new();
+    let mut direction_changed = false;
+    let mut factory = InstructionInfoFactory::new();
+    let mut returns = 0;
+    for original in ir.blocks.iter().flat_map(|b| &b.instructions) {
+        if original.status != crate::ir::LiftStatus::Exact { return None; }
+        let bytes = crate::ir::decode_hex(original.bytes.as_str())?;
+        let insn = Decoder::with_ip(16, &bytes, original.address, DecoderOptions::NONE).decode();
+        if insn.is_invalid() || insn.len() != bytes.len() { return None; }
+        match insn.flow_control() {
+            FlowControl::Next if known(insn.next_ip(), original.address) => {},
+            FlowControl::ConditionalBranch if known(insn.near_branch_target(), original.address)
+                && known(insn.next_ip(), original.address) => {},
+            FlowControl::UnconditionalBranch if !insn.is_jmp_far()
+                && known(insn.near_branch_target(), original.address) => {},
+            FlowControl::Return if insn.mnemonic() == Mnemonic::Ret && insn.op_count() == 0 => { returns += 1; },
+            _ => return None,
+        }
+        let info = factory.info(&insn);
+        if !allow_memory && info.used_memory().iter().any(|m| writes(m.access())) { return None; }
+        for used in info.used_registers().iter().filter(|r| writes(r.access())) {
+            let register = used.register();
+            let root = register.full_register();
+            if root == Register::RSP && (allow_memory || insn.mnemonic() == Mnemonic::Ret) { continue; }
+            if root == Register::RSP || root == Register::SS || root == Register::CS { return None; }
+            let name = match root {
+                Register::RAX => "eax", Register::RBX => "ebx", Register::RCX => "ecx",
+                Register::RDX => "edx", Register::RSI => "esi", Register::RDI => "edi",
+                Register::RBP => "ebp",
+                Register::DS => { segments.insert("ds"); continue; }
+                Register::ES => { segments.insert("es"); continue; }
+                Register::FS => { segments.insert("fs"); continue; }
+                Register::GS => { segments.insert("gs"); continue; }
+                _ => continue,
+            };
+            let range = written_range(register);
+            if u16::from(range.0) + u16::from(range.1) > u16::from(width) {
+                return None;
+            }
+            written.get_mut(name).expect("every candidate root is listed")
+                .push(range);
+        }
+        // Both descriptions must agree that a range is untouched: union
+        // decoded (including implicit) writes with the exact lift's writes.
+        for effect in &original.effects {
+            if matches!(effect,
+                Effect::X86FlagUpdate { flag: crate::ir::X86Flag::Direction, .. }
+                    | Effect::X86PopFlags { .. })
+            {
+                direction_changed = true;
+            }
+            if let Effect::Write { destination, .. } = effect {
+                match destination {
+                    crate::ir::Location::Register { slice } => {
+                        if slice.root.as_str() == "esp" {
+                            if !allow_memory && insn.mnemonic() != Mnemonic::Ret { return None; }
+                        } else if let Some(ranges) = written.get_mut(slice.root.as_str()) {
+                            if slice.bits == 0
+                                || u16::from(slice.low_bit) + u16::from(slice.bits) > u16::from(width)
+                            {
+                                return None;
+                            }
+                            ranges.push((slice.low_bit, slice.bits));
+                        }
+                    }
+                    crate::ir::Location::Memory { .. } => {
+                        if !allow_memory { return None; }
+                    }
+                    crate::ir::Location::SegmentBase { segment } => {
+                        match segment.as_str() {
+                            "ss" | "cs" => return None,
+                            "ds" => { segments.insert("ds"); }
+                            "es" => { segments.insert("es"); }
+                            "fs" => { segments.insert("fs"); }
+                            "gs" => { segments.insert("gs"); }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if returns == 0 { return None; }
+    let mut inputs = Vec::new();
+    for (name, _) in candidates {
+        for (low_bit, bits) in untouched_ranges(&written[name], width) {
+            inputs.push(RealModeInput { name: name.into(), segment: false, low_bit, bits });
+        }
+    }
+    if allow_memory && !direction_changed {
+        inputs.push(RealModeInput { name: "df".into(), segment: false, low_bit: 0, bits: 1 });
+    }
+    for name in ["ds", "es", "fs", "gs"] {
+        if !segments.contains(name) {
+            inputs.push(RealModeInput { name: name.into(), segment: true, low_bit: 0, bits: 32 });
+        }
+    }
+    inputs.sort_by(|a, b| (&a.name, a.low_bit, a.bits).cmp(&(&b.name, b.low_bit, b.bits)));
+    Some(inputs)
+}
 
 /// Bounds of one callee's traversal: wrappers and argument checks are
 /// short, and a lower bound is all that is promised.
@@ -2700,6 +3284,9 @@ pub struct StoredReads {
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
     bodies: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    /// The registers and segment bases a real-mode callee reads, by entry
+    /// and profile.
+    real_mode: Mutex<HashMap<(u64, ProfileId), Option<Arc<RealModeInputs>>>>,
     /// Callee signatures (the callee-types layer), by entry and profile,
     /// apart for each analyzer they were read under
     /// ([`signature_partition`]).
@@ -2998,6 +3585,7 @@ impl StoredReads {
             snapshot: None,
             image: OnceLock::new(),
             bodies: Mutex::new(HashMap::new()),
+            real_mode: Mutex::new(HashMap::new()),
             signatures: Mutex::new(Partitions::default()),
             callers: Mutex::new(None),
             unread: Mutex::new(HashMap::new()),
@@ -3130,6 +3718,40 @@ impl StoredReads {
             keep(&mut bodies, MAX_CACHED, (entry, which), plain.clone());
         }
         (plain, closed)
+    }
+
+    /// The entry state the real-mode function at `entry` reads under
+    /// `profile` (see [`real_mode_inputs`]), read once per profile.
+    pub fn real_mode_inputs(
+        &self,
+        entry: u64,
+        profile: &'static super::profile::SemanticProfile,
+    ) -> Option<Arc<RealModeInputs>> {
+        let key = (entry, profile.id);
+        if let Some(known) = self
+            .real_mode
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let found = real_mode_inputs(image, entry, profile).map(Arc::new);
+        if image.capture_failure().is_some() {
+            // As in `body`: a failed read of the verified capture is not an
+            // answer worth remembering, and the sweep records nothing
+            // computed after it.
+            return found;
+        }
+        let mut answers = self
+            .real_mode
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if answers.len() < MAX_CACHED {
+            answers.insert(key, found.clone());
+        }
+        found
     }
 
     /// The signature the text of the function at `entry` gives itself under

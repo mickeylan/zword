@@ -632,6 +632,15 @@ struct Printer<'a> {
     call_site_evidence: bool,
     explicit_call_arguments: bool,
     precise_noreturn: bool,
+    dos_exit_text: bool,
+    dos_service_notes: bool,
+    /// Print the low 16 bits of EAX at a real-mode near return as a labeled
+    /// machine-exit-state comment (`profile::DOS_REAL_MODE_EXIT_STATE`). Not a
+    /// result: the return statement and the summary are unchanged.
+    machine_exit: bool,
+    /// Print the low 8 bits of EAX at such a return the same way when the
+    /// full word is not proved (`profile::DOS_REAL_MODE_AL_EXIT`, row 140).
+    machine_exit_al: bool,
     qualified_abi_header: bool,
     /// Printed number of each variable, or zero.
     names: Vec<u32>,
@@ -1517,6 +1526,64 @@ impl Printer<'_> {
             .checked_sub(1)
             .and_then(|last| self.function.insns.get(last as usize))
             .is_some_and(|insn| self.function.function_ends.contains(&insn.address))
+    }
+
+    /// Re-prove only local AH4Ch facts from original instruction bytes.
+    /// This labels an existing NoReturn path; it never removes edges or
+    /// replaces the opaque interrupt effects. Unknown incoming state and
+    /// every intervening transfer clear the shared DOS argument facts.
+    fn ends_in_dos_exit(&self, block: BlockId) -> bool {
+        if !self.dos_exit_text || self.ir.schema_version != crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION {
+            return false;
+        }
+        let block = &self.function.blocks[block as usize];
+        let mut facts = crate::dos_service::Arguments::default();
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        for index in 0..block.insn_count {
+            let Some(original) = super::original_instruction(self.ir, self.function, block.first_insn + index) else { return false; };
+            let Some(bytes) = crate::ir::decode_hex(original.bytes.as_str()) else { return false; };
+            let mut decoder = iced_x86::Decoder::with_ip(16, &bytes, original.address, iced_x86::DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            if instruction.is_invalid() || instruction.len() != bytes.len() { return false; }
+            if index + 1 == block.insn_count {
+                return crate::ir::interrupt_vector(original) == Some(0x21)
+                    && facts.ah() == Some(0x4c);
+            }
+            facts.step(&instruction, &mut info);
+        }
+        false
+    }
+
+    /// Describe the normal DOS convention, not the unknown IVT handler.
+    /// RBIL61: dos_kernel/2109.html, 2130.html, 214d.html at fd.lod.bz/rbil.
+    /// Only locally proved selectors are named; no return value or register
+    /// preservation fact is installed by this presentation-only annotation.
+    fn dos_service_note(&self, at: InsnIx) -> Option<&'static str> {
+        if !self.dos_service_notes || self.ir.schema_version != crate::ir::X86_16_MEMORY_EXCHANGE_IR_SCHEMA_VERSION {
+            return None;
+        }
+        let block = self.function.blocks.iter().find(|b|
+            at >= b.first_insn && at < b.first_insn + b.insn_count)?;
+        let mut facts = crate::dos_service::Arguments::default();
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        for index in block.first_insn..=at {
+            let original = super::original_instruction(self.ir, self.function, index)?;
+            let bytes = crate::ir::decode_hex(original.bytes.as_str())?;
+            let mut decoder = iced_x86::Decoder::with_ip(16, &bytes, original.address, iced_x86::DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            if instruction.is_invalid() || instruction.len() != bytes.len() { return None; }
+            if index == at {
+                if crate::ir::interrupt_vector(original) != Some(0x21) { return None; }
+                return match facts.ah()? {
+                    0x09 => Some(" /* DOS convention AH=09h: write '$'-terminated string at DS:DX; handler not verified */"),
+                    0x30 => Some(" /* DOS convention AH=30h: get version, returned AL=major/AH=minor; handler not verified */"),
+                    0x4d => Some(" /* DOS convention AH=4Dh: get child status, returned AL=code/AH=termination type; handler not verified */"),
+                    _ => None,
+                };
+            }
+            facts.step(&instruction, &mut info);
+        }
+        None
     }
 
     fn ends_in_call(&self, block: BlockId) -> bool {
@@ -4490,6 +4557,16 @@ impl Printer<'_> {
             // The position the notes on the arguments go by; past them all
             // for the address of the result.
             let index = place.wrapping_sub(ahead);
+            // The helper-inputs layer: each argument is the entry register or
+            // segment base the callee's own body was observed to read, and
+            // the label says so: this is a machine observation, not a
+            // declared parameter. The list stays open (see
+            // `incomplete_arguments`).
+            if call.observed_inputs {
+                if let ArgPlace::Register(var) = arg.place {
+                    let _ = write!(line.text, "/* {} input */ ", function.var_name(var));
+                }
+            }
             if arg.confidence == Confidence::Low {
                 self.stats.low_confidence_arguments += 1;
                 line.text.push_str("/*?*/ ");
@@ -4723,6 +4800,9 @@ impl Printer<'_> {
             None,
             call.assumption,
         );
+        if let Some(note) = self.dos_service_note(call.instruction) {
+            line.text.push_str(note);
+        }
         if self.valid_c {
             // An empty list says nothing more than the header's count of
             // calls with inferred arguments.
@@ -5916,6 +5996,15 @@ impl Printer<'_> {
         else {
             return None;
         };
+        // The machine-exit-state comment rides on `return;`: the elided
+        // closing `return;` cannot carry it.
+        if self.machine_exit
+            && (emit::machine_exit(self.function, values).is_some()
+                || (self.machine_exit_al
+                    && emit::machine_exit_al(self.function, values).is_some()))
+        {
+            return None;
+        }
         if emit::pac_lr_return_target(self.function, *target).is_some()
             || emit::returned(self.function, values).is_some()
             || !super::m68k_results::left_at(self.function, values).is_empty()
@@ -6394,6 +6483,36 @@ impl Printer<'_> {
                     ));
                 }
                 self.left_for_the_caller(line, values);
+                // The machine-exit-state layer: the low 16 bits of EAX a
+                // real-mode caller may read. Printed as a labeled comment so
+                // it is never mistaken for a C result.
+                if self.machine_exit
+                    && let Some((state, register)) = emit::machine_exit(function, values)
+                {
+                    let mut note = self.line(0);
+                    note.text.push_str("(uint16_t)(");
+                    self.operand(&mut note, state, TOP);
+                    note.text.push(')');
+                    let shown = note.text.replace("/*", "(").replace("*/", ")");
+                    line.text.push_str(&format!(
+                        " /* machine exit state: {register} = {shown}; not a result */"
+                    ));
+                }
+                // Row 140: the same comment for the low 8 bits, when only that
+                // much of the word is the body's own. One role is kept per
+                // return, so at most one of the two comments prints.
+                if self.machine_exit_al
+                    && let Some((state, register)) = emit::machine_exit_al(function, values)
+                {
+                    let mut note = self.line(0);
+                    note.text.push_str("(uint8_t)(");
+                    self.operand(&mut note, state, TOP);
+                    note.text.push(')');
+                    let shown = note.text.replace("/*", "(").replace("*/", ")");
+                    line.text.push_str(&format!(
+                        " /* machine exit state: {register} = {shown}; not a result */"
+                    ));
+                }
             }
             Terminator::TailCall { site, values, .. } => {
                 // In a `void` function (readable-declarations layer) the
@@ -6542,6 +6661,10 @@ impl Printer<'_> {
                     Basis::Unknown,
                 );
                 line.text.push_str(FUNCTION_END_NOTE);
+            }
+            Terminator::NoReturn if self.ends_in_dos_exit(block) => {
+                self.token(line, "__no_fallthrough", TokenKind::Keyword, origin, Basis::Derived);
+                line.text.push_str("(); /* DOS INT 21h/AH=4Ch terminates; AL above is the exit code */");
             }
             Terminator::NoReturn if self.precise_noreturn && self.ends_in_call(block) => {
                 self.token(
@@ -9202,6 +9325,16 @@ impl Printer<'_> {
         {
             parts.push("retried exclusive stores succeed".to_owned());
         }
+        if function
+            .assumptions
+            .iter()
+            .any(|known| known.kind == super::hir::AssumptionKind::RealModeCallState)
+        {
+            parts.push(
+                "real-mode calls preserve sp, bp, si, di, ds, es, ss, cs and df (cdecl16 near/far); interrupts preserve sp, ss and cs, plus DS/ES where the cited DOS service names no such output"
+                    .to_owned(),
+            );
+        }
         if !self.tree.hidden_saves.is_empty() {
             parts.push(format!(
                 "saves of {} not shown",
@@ -11577,6 +11710,12 @@ fn emit_with(
             call_site_evidence: profile.has_call_site_evidence(),
             explicit_call_arguments: profile.has_explicit_call_arguments(),
             precise_noreturn: profile.has_precise_noreturn(),
+            dos_exit_text: matches!(super::profile::base_profile_id(profile.id),
+                super::profile::X86_16_EXIT_TEXT_PROFILE | super::profile::X86_16_SERVICE_NOTES_PROFILE | super::profile::X86_16_LEAF_STATE_PROFILE | super::profile::X86_16_LEAF_SLICES_PROFILE | super::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE | super::profile::X86_16_MACHINE_EXIT_STATE_PROFILE | super::profile::X86_16_LEAF_AL_EXIT_PROFILE),
+            dos_service_notes: matches!(super::profile::base_profile_id(profile.id),
+                super::profile::X86_16_SERVICE_NOTES_PROFILE | super::profile::X86_16_LEAF_STATE_PROFILE | super::profile::X86_16_LEAF_SLICES_PROFILE | super::profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE | super::profile::X86_16_MACHINE_EXIT_STATE_PROFILE | super::profile::X86_16_LEAF_AL_EXIT_PROFILE),
+            machine_exit: profile.has_real_mode_exit_state(),
+            machine_exit_al: profile.has_real_mode_al_exit(),
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],
             numbers: Numbers {

@@ -106,6 +106,8 @@ pub mod dex_sweep;
 pub mod discovery;
 pub mod dmg;
 pub mod dos;
+pub mod dos_service;
+mod dos_switch;
 mod dyld_analysis;
 pub mod dyld_cache;
 pub mod dyld_cli;

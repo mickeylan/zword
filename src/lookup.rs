@@ -1193,13 +1193,22 @@ fn decompile_at_keeping_with_entry_sync(
             // for a word in data of a core that runs A32.
             let inferred_arm_mode =
                 inferred_arm_mode.or_else(|| image.arm32_relocated_pointer_mode(address));
-            let graph = analysis::analyze_function_with_profile(
-                &image,
-                address,
-                limits,
-                crate::rules::current().graph,
-                inferred_arm_mode,
-            )?;
+            let graph = if crate::dos::is_format(&image.info.format) {
+                // A DOS `INT 21h` is classified by the `AH` the path proves
+                // (`crate::dos_service`). The generic `Current` traversal
+                // would follow the bytes after a service that never returns
+                // (RBIL `INT 21/AH=4Ch`), so the one-call path uses the same
+                // DOS two-pass analysis as `analysis::analyze_function`.
+                analysis::analyze_function(&image, address, limits)?
+            } else {
+                analysis::analyze_function_with_profile(
+                    &image,
+                    address,
+                    limits,
+                    crate::rules::current().graph,
+                    inferred_arm_mode,
+                )?
+            };
             drop(image);
             let (saved, decompiled, cached, output) = publish_graph_and_decompilation(
                 root,
@@ -1365,6 +1374,44 @@ mod tests {
             }
             pins = Some(current);
         }
+        Ok(())
+    }
+
+    /// A one-call decompilation of a DOS image classifies `INT 21h` by the
+    /// `AH` its path proves. `INT 21/AH=4Ch` never returns (RBIL), so the
+    /// bytes behind it are data; the generic `Current` traversal decoded
+    /// them and read a result the service cannot leave.
+    #[test]
+    fn a_dos_one_call_decompilation_ends_at_a_terminating_service() -> Result<()> {
+        let scratch = fixtures::Scratch::new("quick-dos-terminate");
+        let root = &scratch.0;
+        let path = root.join("terminate.com");
+        let mut bytes = vec![
+            0xb4, 0x4c, // mov ah, 4Ch
+            0xcd, 0x21, // int 21h: TERMINATE WITH RETURN CODE
+            0x90, // nop: unreachable
+            0xb8, 0x01, 0x00, // mov ax, 1: unreachable
+        ];
+        // A COM is recognized at `ComLoader`'s score threshold; these
+        // signatures are data the analysis never reaches.
+        bytes.extend_from_slice(&[0xb4, 0x09, 0xcd, 0x21, 0xb4, 0x09, 0xcd, 0x21]);
+        bytes.extend_from_slice(b"Hello$");
+        std::fs::write(&path, &bytes)?;
+        let binary = crate::store::snapshot_input(&path, root, 1 << 20)?.binary_id;
+        let image = std::sync::Arc::new(Image::open(&store::open_snapshot(root, &binary)?)?);
+        let (outcome, _) = decompile_at_keeping(root, &binary, 0x100, 8, || Ok(Ok(image.clone())))?;
+        let QuickOutcome::Decompiled(saved) = outcome else {
+            anyhow::bail!("expected a saved decompilation");
+        };
+        let text = saved
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(saved.graph.instruction_count, 2, "{text}");
+        assert!(!text.contains("__result_"), "{text}");
         Ok(())
     }
 

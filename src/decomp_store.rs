@@ -3762,6 +3762,10 @@ mod callee_log {
         /// argument registers read. Written after the kept registers, which are
         /// then written even when empty.
         list_reads: BTreeMap<u64, u32>,
+        /// `CalleeSource::real_mode_inputs` answers (the helper-inputs
+        /// layer), by callee entry, as JSON. Encoded after the Itanium names,
+        /// which are then written even when empty, only when there is one.
+        real_mode_inputs: BTreeMap<u64, String>,
     }
 
     /// Of a packed vector-read answer: the function was asked about by
@@ -3941,6 +3945,7 @@ mod callee_log {
                 && self.reads_from.is_empty()
                 && self.kept_registers.is_empty()
                 && self.list_reads.is_empty()
+                && self.real_mode_inputs.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3976,7 +3981,10 @@ mod callee_log {
             let inputs = !self.side_registers.is_empty() || registers;
             let addresses = !self.result_addresses.is_empty() || inputs;
             let fixed = !self.fixed_prototypes.is_empty() || addresses;
-            let itanium = !self.itanium_names.is_empty() || fixed;
+            let real_mode_inputs = !self.real_mode_inputs.is_empty();
+            let itanium = !self.itanium_names.is_empty()
+                || fixed
+                || real_mode_inputs;
             let forwarded = !self.forwarded_pointers.is_empty() || itanium;
             let caller_widths = !self.caller_widths.is_empty() || forwarded;
             let structs = !self.caller_structs.is_empty() || caller_widths;
@@ -4196,6 +4204,9 @@ mod callee_log {
                         push_str(out, spelled);
                     }
                 }
+            }
+            if real_mode_inputs {
+                push_names(out, &self.real_mode_inputs, entry);
             }
             if fixed {
                 self.fixed_prototypes.encode(out, entry);
@@ -4756,6 +4767,36 @@ mod callee_log {
                     "callee answers have an empty Itanium-name section"
                 );
             }
+            let saved = input.0;
+            let real_mode_inputs = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let read = (|| -> Result<BTreeMap<u64, String>> {
+                    let entries = read_keyed(input, entry, |input| {
+                        let json = input.string()?;
+                        serde_json::from_str::<(
+                            crate::decompile::profile::ProfileId,
+                            crate::decompile::callee_reads::RealModeInputs,
+                        )>(&json)
+                        .context("callee answer has invalid real-mode inputs")?;
+                        Ok(json)
+                    })?;
+                    ensure!(
+                        !entries.is_empty(),
+                        "callee answers have an empty real-mode input section"
+                    );
+                    Ok(entries)
+                })();
+                match read {
+                    Ok(entries) => entries,
+                    Err(_) => {
+                        // Upstream 0.2.6 stores put a fixed-prototype section
+                        // here; only a valid real-mode section is consumed.
+                        input.0 = saved;
+                        BTreeMap::new()
+                    }
+                }
+            };
             let fixed_prototypes = if input.0.is_empty() {
                 FixedPrototypes::default()
             } else {
@@ -5007,6 +5048,7 @@ mod callee_log {
                 reads_from,
                 kept_registers,
                 list_reads,
+                real_mode_inputs,
             };
             ensure!(
                 !extension.is_empty(),
@@ -6157,6 +6199,17 @@ mod callee_log {
         fn names_globals(&self) -> bool {
             self.extension.names_globals
         }
+
+        fn real_mode_inputs(
+            &self,
+            address: u64,
+            profile: &'static crate::decompile::profile::SemanticProfile,
+        ) -> Option<Arc<crate::decompile::callee_reads::RealModeInputs>> {
+            let json = self.extension.real_mode_inputs.get(&address)?;
+            let (recorded, inputs): (crate::decompile::profile::ProfileId,
+                crate::decompile::callee_reads::RealModeInputs) = serde_json::from_str(json).ok()?;
+            (recorded == profile.id).then(|| Arc::new(inputs))
+        }
     }
 
     /// A callee source that records the answers of another.
@@ -6805,6 +6858,25 @@ mod callee_log {
                     .borrow_mut()
                     .extension
                     .body_signatures
+                    .insert(address, json);
+            }
+            answer
+        }
+
+        /// The callee's own entry reads, as this run's analysis gave them.
+        fn real_mode_inputs(
+            &self,
+            address: u64,
+            profile: &'static crate::decompile::profile::SemanticProfile,
+        ) -> Option<Arc<crate::decompile::callee_reads::RealModeInputs>> {
+            let answer = self.inner.real_mode_inputs(address, profile);
+            if let Some(inputs) = &answer
+                && let Ok(json) = serde_json::to_string(&(profile.id, &**inputs))
+            {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .real_mode_inputs
                     .insert(address, json);
             }
             answer
@@ -8016,6 +8088,7 @@ mod callee_log {
                 reads_from: at(0b1000),
                 kept_registers: at(0b101),
                 list_reads: at(0b11),
+                real_mode_inputs: at("[0,{\"inputs\":[]}]".to_owned()),
             }
         }
 
@@ -11511,6 +11584,155 @@ mod callee_log_tests {
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn real_mode_input_answers_replay_only_under_the_recorded_profile() -> Result<()> {
+        use crate::decompile::{callee_reads::{RealModeInput, RealModeInputs}, profile};
+        struct Inputs;
+        impl CalleeSource for Inputs {
+            fn real_mode_inputs(&self, address: u64, p: &'static profile::SemanticProfile)
+                -> Option<Arc<RealModeInputs>> {
+                (address == 0x8ca && p.has_real_mode_inputs()).then(|| Arc::new(RealModeInputs {
+                    inputs: vec![RealModeInput { name: "edx".into(), segment: false,
+                        low_bit: 0, bits: 16 }],
+                    ..RealModeInputs::default()
+                }))
+            }
+        }
+        let row = profile::profile(profile::X86_16_HELPER_INPUTS_PROFILE).unwrap();
+        let old = profile::profile(profile::X86_16_INTERRUPT_INPUTS_PROFILE).unwrap();
+        let recording = Recording::new(&Inputs);
+        let expected = recording.real_mode_inputs(0x8ca, row);
+        assert!(expected.is_some());
+        let log = recording.into_log();
+        let bytes = log.encode(0x100)?;
+        let replay = CalleeLog::decode(&bytes, 0x100)?;
+        assert_eq!(replay, log);
+        assert_eq!(replay.real_mode_inputs(0x8ca, row), expected);
+        assert!(replay.real_mode_inputs(0x8ca, old).is_none());
+        assert!(replay.real_mode_inputs(0x769, row).is_none());
+        assert!(CalleeLog::decode(&bytes[..bytes.len()-1], 0x100).is_err());
+        assert_eq!(Recording::new(&Inputs).into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn real_mode_leaf_preservation_replays_only_under_its_profile() -> Result<()> {
+        use crate::decompile::{callee_reads::{RealModeInput, RealModeInputs}, profile};
+        struct Leaf;
+        impl CalleeSource for Leaf {
+            fn real_mode_inputs(&self, address:u64, p:&'static profile::SemanticProfile) -> Option<Arc<RealModeInputs>> {
+                (address == 0x125b && profile::base_profile_id(p.id) == profile::X86_16_LEAF_STATE_PROFILE)
+                    .then(||Arc::new(RealModeInputs {inputs:Vec::new(), preserved:vec![
+                        RealModeInput {name:"edi".into(),segment:false,low_bit:0,bits:32},
+                        RealModeInput {name:"ds".into(),segment:true,low_bit:0,bits:32}]}))
+            }
+        }
+        let row=profile::profile(profile::X86_16_LEAF_STATE_PROFILE).unwrap();
+        let old=profile::profile(profile::X86_16_SERVICE_NOTES_PROFILE).unwrap();
+        let recording=Recording::new(&Leaf);
+        let expected=recording.real_mode_inputs(0x125b,row).unwrap();
+        let bytes=recording.into_log().encode(0x1266)?;
+        let replay=CalleeLog::decode(&bytes,0x1266)?;
+        assert_eq!(replay.real_mode_inputs(0x125b,row).as_deref(),Some(expected.as_ref()));
+        assert!(replay.real_mode_inputs(0x125b,old).is_none());
+        let historical:RealModeInputs=serde_json::from_str(r#"{"inputs":[]}"#)?;
+        assert!(historical.preserved.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn real_mode_leaf_slices_replay_only_under_the_recorded_profile() -> Result<()> {
+        use crate::decompile::{callee_reads::{RealModeInput, RealModeInputs}, profile};
+        struct Leaf;
+        impl CalleeSource for Leaf {
+            fn real_mode_inputs(&self, address: u64, p: &'static profile::SemanticProfile) -> Option<Arc<RealModeInputs>> {
+                (address == 0x125b && profile::base_profile_id(p.id) == profile::X86_16_LEAF_SLICES_PROFILE)
+                    .then(|| Arc::new(RealModeInputs { inputs: Vec::new(), preserved: vec![
+                        RealModeInput { name: "eax".into(), segment: false, low_bit: 8, bits: 24 },
+                        RealModeInput { name: "ds".into(), segment: true, low_bit: 0, bits: 32 },
+                    ] }))
+            }
+        }
+        let row = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        let old = profile::profile(profile::X86_16_LEAF_STATE_PROFILE).unwrap();
+        let recording = Recording::new(&Leaf);
+        let expected = recording.real_mode_inputs(0x125b, row).unwrap();
+        let bytes = recording.into_log().encode(0x1266)?;
+        let replay = CalleeLog::decode(&bytes, 0x1266)?;
+        assert_eq!(replay.real_mode_inputs(0x125b, row).as_deref(), Some(expected.as_ref()));
+        assert!(replay.real_mode_inputs(0x125b, old).is_none());
+        let old_recording = Recording::new(&Leaf);
+        assert!(old_recording.real_mode_inputs(0x125b, old).is_none());
+        let old_bytes = old_recording.into_log().encode(0x1266)?;
+        assert!(CalleeLog::decode(&old_bytes, 0x1266)?.real_mode_inputs(0x125b, row).is_none());
+        assert!(CalleeLog::decode(&bytes[..bytes.len()-1], 0x1266).is_err());
+        Ok(())
+    }
+
+    /// Row138's observed load address travels in the same profile-qualified
+    /// tuple: a v1019 recording never answers row138 and the reverse.
+    #[test]
+    fn real_mode_load_address_answers_replay_only_under_row_138() -> Result<()> {
+        use crate::decompile::{callee_reads::{RealModeInput, RealModeInputs}, profile};
+        struct Inputs;
+        impl CalleeSource for Inputs {
+            fn real_mode_inputs(&self, address: u64, p: &'static profile::SemanticProfile)
+                -> Option<Arc<RealModeInputs>> {
+                (address == 0x1266
+                    && profile::base_profile_id(p.id) == profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE)
+                    .then(|| Arc::new(RealModeInputs { inputs: vec![RealModeInput {
+                        name: "edi".into(), segment: false, low_bit: 0, bits: 16,
+                    }], preserved: Vec::new() }))
+            }
+        }
+        let row = profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap();
+        let old = profile::profile(profile::X86_16_LEAF_SLICES_PROFILE).unwrap();
+        let recording = Recording::new(&Inputs);
+        let expected = recording.real_mode_inputs(0x1266, row).unwrap();
+        let bytes = recording.into_log().encode(0x100)?;
+        let replay = CalleeLog::decode(&bytes, 0x100)?;
+        assert_eq!(replay.real_mode_inputs(0x1266, row).as_deref(), Some(expected.as_ref()));
+        assert!(replay.real_mode_inputs(0x1266, old).is_none());
+        let old_recording = Recording::new(&Inputs);
+        assert!(old_recording.real_mode_inputs(0x1266, old).is_none());
+        let old_bytes = old_recording.into_log().encode(0x100)?;
+        assert!(CalleeLog::decode(&old_bytes, 0x100)?.real_mode_inputs(0x1266, row).is_none());
+        // A tuple written before `preserved` existed still parses.
+        let historical: RealModeInputs = serde_json::from_str(
+            r#"{"inputs":[{"name":"edi","segment":false,"low_bit":0,"bits":16}]}"#)?;
+        assert!(historical.preserved.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn real_mode_machine_exit_row_keeps_input_replay_profile_qualified() -> Result<()> {
+        use crate::decompile::{callee_reads::{RealModeInput, RealModeInputs}, profile};
+        struct Inputs;
+        impl CalleeSource for Inputs {
+            fn real_mode_inputs(&self, address: u64, _: &'static profile::SemanticProfile)
+                -> Option<Arc<RealModeInputs>> {
+                (address == 0x1266).then(|| Arc::new(RealModeInputs {
+                    inputs: vec![RealModeInput {
+                        name: "edi".into(), segment: false, low_bit: 0, bits: 16,
+                    }], preserved: Vec::new(),
+                }))
+            }
+        }
+        let live = profile::profile(profile::X86_16_MACHINE_EXIT_STATE_PROFILE).unwrap();
+        let frozen = profile::profile(profile::X86_16_LOAD_ADDRESS_INPUTS_PROFILE).unwrap();
+        for (recorded, other) in [(live, frozen), (frozen, live)] {
+            let recording = Recording::new(&Inputs);
+            let expected = recording.real_mode_inputs(0x1266, recorded).unwrap();
+            let bytes = recording.into_log().encode(0x100)?;
+            let replay = CalleeLog::decode(&bytes, 0x100)?;
+            assert_eq!(replay.real_mode_inputs(0x1266, recorded).as_deref(), Some(expected.as_ref()));
+            assert!(replay.real_mode_inputs(0x1266, other).is_none());
+            assert!(replay.real_mode_inputs(0x11ca, recorded).is_none());
+        }
         Ok(())
     }
 

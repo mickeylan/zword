@@ -141,6 +141,9 @@ pub(super) fn discover_x64(
         arm32_elf_core: false,
         arm32_extra_loads: false,
         own_address_reads: false,
+        // An x64 range of an ARM64X image is not real-mode DOS code.
+        dos_pass: super::DosPass::Off,
+        dos_callee_ds: BTreeMap::new(),
         arm32_literal_pools: false,
         arm32_branches: Vec::new(),
         arm32_after_call: BTreeSet::new(),
